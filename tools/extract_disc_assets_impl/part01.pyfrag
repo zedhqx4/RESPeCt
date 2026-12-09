@@ -1,0 +1,156 @@
+    bpp = {8: 4, 9: 8, 2: 16}[flags]
+    if bpp >= 16:
+        return 1
+    clut_w = read_u16(tim, 16)
+    clut_h = read_u16(tim, 18)
+    colors = 16 if bpp == 4 else 256
+    per_row = max(1, clut_w // colors)
+    return max(1, per_row * clut_h)
+
+def decode_tim(tim: bytes, palette_index: int=0) -> tuple[int, int, bytes]:
+    if len(tim) < 20 or read_u32(tim, 0) != 16:
+        raise ExtractionError('Not a supported PS1 TIM')
+    flags = read_u32(tim, 4)
+    if flags not in (8, 9, 2):
+        raise ExtractionError(f'Unsupported TIM flags 0x{flags:X}')
+    bpp = {8: 4, 9: 8, 2: 16}[flags]
+    cursor = 8
+    clut = None
+    clut_w = clut_h = 0
+    if flags & 8:
+        clut_len = read_u32(tim, cursor)
+        clut_x, clut_y = (read_u16(tim, cursor + 4), read_u16(tim, cursor + 6))
+        clut_w, clut_h = (read_u16(tim, cursor + 8), read_u16(tim, cursor + 10))
+        if clut_len < 12 + clut_w * clut_h * 2 or cursor + clut_len > len(tim):
+            raise ExtractionError('TIM CLUT block is truncated')
+        clut = tim[cursor + 12:cursor + 12 + clut_w * clut_h * 2]
+        cursor += clut_len
+    pixel_len = read_u32(tim, cursor)
+    pixel_x, pixel_y = (read_u16(tim, cursor + 4), read_u16(tim, cursor + 6))
+    width_words, height = (read_u16(tim, cursor + 8), read_u16(tim, cursor + 10))
+    pixel_bytes = width_words * height * 2
+    if pixel_len < 12 + pixel_bytes or cursor + pixel_len > len(tim):
+        raise ExtractionError('TIM pixel block is truncated')
+    pixels = tim[cursor + 12:cursor + 12 + pixel_bytes]
+    width = width_words * 16 // bpp
+    if width <= 0 or height <= 0:
+        raise ExtractionError('TIM has invalid dimensions')
+    if bpp < 16:
+        if clut is None:
+            raise ExtractionError('Indexed TIM has no CLUT')
+        colors = 16 if bpp == 4 else 256
+        per_row = max(1, clut_w // colors)
+        total = per_row * clut_h
+        if not 0 <= palette_index < total:
+            raise ExtractionError(f'Palette {palette_index} outside {total} CLUT palettes')
+        row, slot = divmod(palette_index, per_row)
+        start = (row * clut_w + slot * colors) * 2
+        palette_bytes = clut[start:start + colors * 2]
+        if len(palette_bytes) != colors * 2:
+            raise ExtractionError('TIM palette points outside CLUT')
+        palette = [decode_ps1_color(read_u16(palette_bytes, i * 2)) for i in range(colors)]
+    else:
+        palette = []
+    rgba = bytearray(width * height * 4)
+    for i in range(width * height):
+        if bpp == 4:
+            byte = pixels[i // 2]
+            colour = palette[byte >> (i & 1) * 4 & 15]
+        elif bpp == 8:
+            colour = palette[pixels[i]]
+        else:
+            colour = decode_ps1_color(read_u16(pixels, i * 2))
+        rgba[i * 4:i * 4 + 4] = bytes(colour)
+    return (width, height, bytes(rgba))
+
+def export_tim_images(tim: bytes, base_path: Path) -> list[dict]:
+    count = tim_palette_count(tim)
+    results = []
+    for palette in range(count):
+        path = base_path if palette == 0 else base_path.with_name(f'{base_path.stem}-{palette:02d}{base_path.suffix}')
+        try:
+            width, height, rgba = decode_tim(tim, palette)
+            write_png(path, width, height, rgba)
+            results.append({'path': str(path), 'width': width, 'height': height, 'palette': palette, 'status': 'ok'})
+        except ExtractionError as exc:
+            results.append({'path': str(path), 'palette': palette, 'status': 'skipped', 'reason': str(exc)})
+    return results
+
+def lz_unpack(source: bytes) -> bytes:
+    if len(source) < 4:
+        raise ExtractionError('LZSS stream is shorter than its size word')
+    size = read_u32(source, 0)
+    if size > 16 << 20:
+        raise ExtractionError(f'LZSS output size is unreasonable: {size}')
+    out = bytearray()
+    cursor = 4
+    flags = 0
+    while len(out) < size:
+        if not flags & 256:
+            if cursor >= len(source):
+                raise ExtractionError('Truncated LZSS flag byte')
+            flags = source[cursor] | 65280
+            cursor += 1
+        if flags & 1:
+            if cursor >= len(source):
+                raise ExtractionError('Truncated LZSS literal')
+            out.append(source[cursor])
+            cursor += 1
+        else:
+            if cursor + 2 > len(source):
+                raise ExtractionError('Truncated LZSS back-reference')
+            word = source[cursor] | source[cursor + 1] << 8
+            cursor += 2
+            distance, length = (word >> 5, (word & 31) + 3)
+            if distance == 0:
+                raise ExtractionError('Invalid LZSS zero-distance reference')
+            for _ in range(length):
+                if len(out) >= size:
+                    break
+                out.append(out[-distance] if distance <= len(out) else 0)
+        flags >>= 1
+    return bytes(out)
+
+def unpack_archive_block(archive: bytes, start_sector: int, end_sector: int) -> list[tuple[int, bytes]]:
+    start, end = (start_sector * 2048, end_sector * 2048)
+    if end <= start or end > len(archive):
+        raise ExtractionError(f'Invalid archive sector range {start_sector}..{end_sector}')
+    block = archive[start:end]
+    if len(block) >= 16 and read_u32(block, 0) == 3 and (read_u32(block, 4) == 16):
+        offsets = [read_u32(block, 4), read_u32(block, 8), read_u32(block, 12), len(block)]
+        if offsets[0] < 16 or offsets[0] > offsets[1] or offsets[1] > offsets[2] or (offsets[2] > offsets[3]):
+            raise ExtractionError('Malformed split LZSS block offsets')
+        parts = []
+        for index in range(3):
+            packed = block[offsets[index]:offsets[index + 1]]
+            if not packed:
+                continue
+            parts.append((index, lz_unpack(packed)))
+        return parts
+    return [(0, lz_unpack(block))]
+
+def mapped_pc_path(path: str) -> str:
+    return 'assets/pc/' + path
+
+def write_bytes(path: Path, data: bytes) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_bytes(data)
+
+class Extractor:
+
+    def __init__(self, source: Path, output: Path, tables: dict[str, Path], include_dummy: bool=False):
+        self.files = InputFiles(source)
+        self.source = source
+        self.output = output
+        self.tables = tables
+        self.source_filter = source.name.upper() if source.name.upper() in {'B', 'M', 'X'} else None
+        self.include_dummy = include_dummy
+        self.manifest: dict = {'tool': 'extract_disc_assets.py', 'input_scope': self.source_filter or 'full-disc-or-mixed-folder', 'input': str(source.resolve()), 'output': str(output.resolve()), 'notes': ['Raw disc files are copied under raw_disc/ with original B/, M/, X/ paths.', 'TIM and HMD image primitives are converted to PNG; HMD geometry and animation remain raw assets.', 'STR streams are preserved raw; movie frame decoding and XA/VAG-to-WAV export are not part of this offline Python tool.', 'ZNULL.DAT is treated as a dummy and skipped unless --include-dummy is supplied.'], 'files': [], 'mapped_assets': [], 'images': [], 'packed_blocks': [], 'warnings': [], 'counts': {}}
+        self.raw_by_disc: dict[str, bytes] = {}
+        self.tim_count_by_disc: dict[str, int] = {}
+
+    def warn(self, message: str) -> None:
+        self.manifest['warnings'].append(message)
+        print(f'[WARN] {message}', file=sys.stderr)
+
+    def load_disc_file(self, entry: DiscFile) -> Optional[bytes]:
