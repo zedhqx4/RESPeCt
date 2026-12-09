@@ -1,0 +1,184 @@
+from __future__ import annotations
+import argparse
+import csv
+import hashlib
+import json
+import re
+import struct
+import sys
+import zlib
+from dataclasses import dataclass
+from pathlib import Path, PurePosixPath
+from typing import Optional
+SCRIPT_DIR = Path(__file__).resolve().parent
+REPO_ROOT = SCRIPT_DIR.parent
+DEFAULT_DISC_TABLE = REPO_ROOT / 'port' / 'src' / 'disc_ids.h'
+DEFAULT_PC_TABLE = REPO_ROOT / 'port' / 'src' / 'mods' / 'tables' / 'modfs_pc.h'
+DEFAULT_BMP_TABLE = REPO_ROOT / 'port' / 'src' / 'mods' / 'tables' / 'modfs_bmp.h'
+DEFAULT_PACK_TABLE = REPO_ROOT / 'port' / 'src' / 'mods' / 'tables' / 'modfs_pack.h'
+TEST_BASE = 2147926296
+ARCHIVE_TABLES = {'OBJ.DAT': 2148142296, 'EV_OBJ.DAT': 2148145500, 'ITEMDAT.DAT': 2148155100}
+DISC_RE = re.compile('\\{\\s*"([^"]+)"\\s*,\\s*(\\d+)u\\s*,\\s*(\\d+)u\\s*,\\s*(0x[0-9A-Fa-f]+)ull\\s*\\}')
+ASSET_RE = re.compile('\\{\\s*"([^"]+)"\\s*,\\s*"([^"]+)"\\s*,\\s*(\\d+)u\\s*,\\s*(\\d+)u\\s*,\\s*(0x[0-9A-Fa-f]+)u\\s*\\}')
+PACK_RE = re.compile('\\{\\s*"([^"]+)"\\s*,\\s*"([^"]+)"\\s*,\\s*(\\d+)u\\s*,\\s*(-?\\d+)\\s*,\\s*(\\d+)u\\s*,\\s*(\\d+)u\\s*,\\s*(0x[0-9A-Fa-f]+)u\\s*\\}')
+
+@dataclass(frozen=True)
+class DiscFile:
+    path: str
+    lba: int
+    size: int
+    hash64: int
+
+@dataclass(frozen=True)
+class MappedAsset:
+    output_path: str
+    disc_path: str
+    offset: int
+    size: int
+    crc32: int
+
+@dataclass(frozen=True)
+class PackedAsset:
+    output_path: str
+    disc_path: str
+    block: int
+    part: int
+    offset: int
+    size: int
+    crc32: int
+
+class ExtractionError(RuntimeError):
+    pass
+
+def read_u16(data: bytes, off: int) -> int:
+    if off < 0 or off + 2 > len(data):
+        raise ExtractionError(f'u16 read outside buffer at 0x{off:X}')
+    return struct.unpack_from('<H', data, off)[0]
+
+def read_u32(data: bytes, off: int) -> int:
+    if off < 0 or off + 4 > len(data):
+        raise ExtractionError(f'u32 read outside buffer at 0x{off:X}')
+    return struct.unpack_from('<I', data, off)[0]
+
+def safe_output_path(root: Path, relative: str) -> Path:
+    normalized = relative.replace('\\', '/')
+    pure = PurePosixPath(normalized)
+    if pure.is_absolute() or any((part in ('', '.', '..') for part in pure.parts)):
+        raise ExtractionError(f'Unsafe output path in table: {relative!r}')
+    target = root.joinpath(*pure.parts)
+    try:
+        target.resolve().relative_to(root.resolve())
+    except ValueError as exc:
+        raise ExtractionError(f'Output path escapes destination: {relative!r}') from exc
+    return target
+
+def parse_disc_table(path: Path) -> list[DiscFile]:
+    content = path.read_text(encoding='utf-8')
+    entries = [DiscFile(name, int(lba), int(size), int(h, 16)) for name, lba, size, h in DISC_RE.findall(content)]
+    if not entries:
+        raise ExtractionError(f'No disc-file entries parsed from {path}')
+    return entries
+
+def parse_asset_table(path: Path) -> list[MappedAsset]:
+    content = path.read_text(encoding='utf-8')
+    entries = [MappedAsset(pc, disc, int(off), int(size), int(crc, 16)) for pc, disc, off, size, crc in ASSET_RE.findall(content)]
+    if not entries:
+        raise ExtractionError(f'No mapped assets parsed from {path}')
+    return entries
+
+def parse_packed_table(path: Path) -> list[PackedAsset]:
+    content = path.read_text(encoding='utf-8')
+    entries = [PackedAsset(pc, disc, int(block), int(part), int(off), int(size), int(crc, 16)) for pc, disc, block, part, off, size, crc in PACK_RE.findall(content)]
+    if not entries:
+        raise ExtractionError(f'No packed assets parsed from {path}')
+    return entries
+
+class InputFiles:
+
+    def __init__(self, root: Path):
+        if not root.is_dir():
+            raise ExtractionError(f'Input directory does not exist: {root}')
+        self.root = root.resolve()
+        self.by_relative: dict[str, Path] = {}
+        self.by_name: dict[str, list[Path]] = {}
+        for path in self.root.rglob('*'):
+            if not path.is_file():
+                continue
+            rel = path.relative_to(self.root).as_posix().lower()
+            self.by_relative[rel] = path
+            self.by_name.setdefault(path.name.lower(), []).append(path)
+
+    def resolve(self, disc_path: str) -> Optional[Path]:
+        rel = disc_path.replace('\\', '/').strip('/').lower()
+        direct = self.by_relative.get(rel)
+        if direct:
+            return direct
+        tail = rel.split('/', 1)[-1] if '/' in rel else rel
+        direct = self.by_relative.get(tail)
+        if direct:
+            return direct
+        candidates = self.by_name.get(PurePosixPath(rel).name, [])
+        if len(candidates) == 1:
+            return candidates[0]
+        if candidates:
+            parent = PurePosixPath(rel).parent.name.lower()
+            matching = [p for p in candidates if p.parent.name.lower() == parent]
+            if len(matching) == 1:
+                return matching[0]
+        return None
+
+def png_chunk(kind: bytes, payload: bytes) -> bytes:
+    body = kind + payload
+    return struct.pack('>I', len(payload)) + body + struct.pack('>I', zlib.crc32(body) & 4294967295)
+
+def write_png(path: Path, width: int, height: int, rgba: bytes) -> None:
+    if width <= 0 or height <= 0 or len(rgba) != width * height * 4:
+        raise ExtractionError(f'Invalid PNG pixel buffer for {path}')
+    rows = b''.join((b'\\x00' + rgba[y * width * 4:(y + 1) * width * 4] for y in range(height)))
+    payload = b'\\x89PNG\\r\\n\\x1a\\n' + png_chunk(b'IHDR', struct.pack('>IIBBBBB', width, height, 8, 6, 0, 0, 0)) + png_chunk(b'IDAT', zlib.compress(rows, 9)) + png_chunk(b'IEND', b'')
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_bytes(payload)
+
+def decode_ps1_color(word: int) -> tuple[int, int, int, int]:
+    r5, g5, b5 = (word & 31, word >> 5 & 31, word >> 10 & 31)
+    alpha = 0 if word == 0 else 255
+    return (r5 * 255 // 31, g5 * 255 // 31, b5 * 255 // 31, alpha)
+
+def tim_length(data: bytes, offset: int, limit: Optional[int]=None) -> int:
+    end = len(data) if limit is None else min(len(data), limit)
+    if offset < 0 or offset + 20 > end or read_u32(data, offset) != 16:
+        return 0
+    flags = read_u32(data, offset + 4)
+    if flags not in (8, 9, 2):
+        return 0
+    cursor = offset + 8
+    part = 0 if flags & 8 else 1
+    while part < 2:
+        if cursor + 12 > end:
+            return 0
+        block_len = read_u32(data, cursor)
+        x, y = (read_u16(data, cursor + 4), read_u16(data, cursor + 6))
+        width_words, height = (read_u16(data, cursor + 8), read_u16(data, cursor + 10))
+        used = 12 + width_words * height * 2
+        max_used = 131072 if part == 0 else 1048576
+        if not width_words or not height or x >= 1024 or (y >= 512) or (block_len < used) or (block_len > used + 4) or (used > max_used) or (cursor + used > end):
+            return 0
+        cursor += used
+        part += 1
+    return cursor - offset
+
+def scan_tim_images(data: bytes, limit: Optional[int]=None) -> list[tuple[int, int]]:
+    end = len(data) if limit is None else min(len(data), limit)
+    found: list[tuple[int, int]] = []
+    offset = 0
+    while offset + 20 <= end:
+        length = tim_length(data, offset, end)
+        if length:
+            found.append((offset, length))
+            offset += length + 3 & ~3
+        else:
+            offset += 4
+    return found
+
+def tim_palette_count(tim: bytes) -> int:
+    flags = read_u32(tim, 4)
