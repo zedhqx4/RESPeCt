@@ -1,0 +1,130 @@
+        key = entry.path.lower()
+        if key in self.raw_by_disc:
+            return self.raw_by_disc[key]
+        path = self.files.resolve(entry.path)
+        if path is None:
+            self.warn(f'Missing input file: {entry.path}')
+            return None
+        data = path.read_bytes()
+        if len(data) < entry.size:
+            self.warn(f'{entry.path}: input has {len(data)} bytes; disc table expects {entry.size}. Skipped raw and table extraction.')
+            return None
+        if len(data) > entry.size:
+            data = data[:entry.size]
+        self.raw_by_disc[key] = data
+        return data
+
+    def extract_raw_disc(self, disc_files: list[DiscFile]) -> None:
+        print('[1/5] Preserving original disc files...')
+        copied = 0
+        for entry in disc_files:
+            if self.source_filter and (not entry.path.upper().startswith(self.source_filter + '/')):
+                continue
+            if entry.path.upper() == 'ZNULL.DAT' and (not self.include_dummy):
+                self.manifest['files'].append({'disc_path': entry.path, 'status': 'dummy-skipped', 'size': entry.size})
+                continue
+            data = self.load_disc_file(entry)
+            if data is None:
+                self.manifest['files'].append({'disc_path': entry.path, 'status': 'missing-or-short', 'expected_size': entry.size})
+                continue
+            target = safe_output_path(self.output / 'raw_disc', entry.path)
+            write_bytes(target, data)
+            copied += 1
+            self.manifest['files'].append({'disc_path': entry.path, 'status': 'copied', 'size': len(data), 'sha256': hashlib.sha256(data).hexdigest()})
+            self.raw_by_disc.pop(entry.path.lower(), None)
+        self.manifest['counts']['raw_disc_files'] = copied
+        print(f'      copied {copied} raw files')
+
+    def extract_mapped_assets(self, pc_assets: list[MappedAsset]) -> None:
+        print('[2/5] Extracting PC-path assets (including door HMD/BIN files)...')
+        seen: dict[str, bytes] = {}
+        copied = skipped = 0
+        for asset in pc_assets:
+            if self.source_filter and (not asset.disc_path.upper().startswith(self.source_filter + '/')):
+                continue
+            archive_entry = next((e for e in self.disc_entries if e.path.lower() == asset.disc_path.lower()), None)
+            if archive_entry is None:
+                self.warn(f'modfs_pc entry refers to unlisted disc file {asset.disc_path}: {asset.output_path}')
+                skipped += 1
+                continue
+            archive = self.load_disc_file(archive_entry)
+            if archive is None or asset.offset + asset.size > len(archive):
+                self.warn(f'{asset.output_path}: source range outside {asset.disc_path}')
+                skipped += 1
+                continue
+            payload = archive[asset.offset:asset.offset + asset.size]
+            actual = zlib.crc32(payload) & 4294967295
+            if actual != asset.crc32:
+                self.warn(f'CRC mismatch {asset.disc_path}+0x{asset.offset:X} -> {asset.output_path}: expected {asset.crc32:08X}, got {actual:08X}')
+                skipped += 1
+                continue
+            rel = mapped_pc_path(asset.output_path)
+            if rel in seen:
+                if seen[rel] == payload:
+                    continue
+                variant_rel = f'assets/pc_variants/{Path(asset.disc_path).stem}/{asset.offset:08X}_{Path(asset.output_path).name}'
+                write_bytes(safe_output_path(self.output, variant_rel), payload)
+                self.manifest['mapped_assets'].append({'output_path': rel, 'variant_path': variant_rel, 'disc_path': asset.disc_path, 'offset': asset.offset, 'size': asset.size, 'crc32': f'{actual:08X}', 'status': 'variant'})
+                copied += 1
+                continue
+            seen[rel] = payload
+            write_bytes(safe_output_path(self.output, rel), payload)
+            self.manifest['mapped_assets'].append({'output_path': rel, 'disc_path': asset.disc_path, 'offset': asset.offset, 'size': asset.size, 'crc32': f'{actual:08X}', 'status': 'ok'})
+            copied += 1
+        self.manifest['counts']['mapped_pc_assets'] = copied
+        self.manifest['counts']['mapped_pc_assets_skipped'] = skipped
+        print(f'      extracted {copied} mapped assets; skipped {skipped}')
+
+    def extract_mapped_bmp_images(self, bmp_assets: list[MappedAsset]) -> None:
+        print('[3/5] Converting named TIM images (MAPTIM.BIN and other mapped graphics)...')
+        count = 0
+        for asset in bmp_assets:
+            if self.source_filter and (not asset.disc_path.upper().startswith(self.source_filter + '/')):
+                continue
+            archive_entry = next((e for e in self.disc_entries if e.path.lower() == asset.disc_path.lower()), None)
+            if archive_entry is None:
+                self.warn(f'modfs_bmp entry refers to unlisted disc file {asset.disc_path}')
+                continue
+            archive = self.load_disc_file(archive_entry)
+            if archive is None or asset.offset + asset.size > len(archive):
+                self.warn(f'Mapped picture range outside {asset.disc_path}: {asset.output_path}')
+                continue
+            tim = archive[asset.offset:asset.offset + asset.size]
+            actual = zlib.crc32(tim) & 4294967295
+            if actual != asset.crc32:
+                self.warn(f'CRC mismatch for mapped picture {asset.output_path}: expected {asset.crc32:08X}, got {actual:08X}')
+                continue
+            out_name = str(PurePosixPath(asset.output_path).with_suffix('.png'))
+            results = export_tim_images(tim, safe_output_path(self.output / 'images' / 'pc', out_name))
+            for result in results:
+                result.update({'source': asset.disc_path, 'offset': asset.offset, 'mapping': asset.output_path})
+                self.manifest['images'].append(result)
+                count += result['status'] == 'ok'
+        self.manifest['counts']['named_tim_images'] = count
+        print(f'      wrote {count} named PNGs')
+
+    def extract_generic_tim_images(self, disc_files: list[DiscFile]) -> None:
+        print('[4/5] Scanning disc files for TIM images...')
+        total = 0
+        bigtim_index = 0
+        packed_names = {'OBJ.DAT', 'EV_OBJ.DAT', 'ITEMDAT.DAT'}
+        for entry in disc_files:
+            if self.source_filter and (not entry.path.upper().startswith(self.source_filter + '/')):
+                continue
+            if entry.path.upper() == 'ZNULL.DAT':
+                continue
+            if entry.path.upper().endswith(('.STR', '.XA')) or entry.size < 32:
+                continue
+            if entry.path.upper() in packed_names:
+                continue
+            data = self.load_disc_file(entry)
+            if data is None:
+                continue
+            found = scan_tim_images(data)
+            self.tim_count_by_disc[entry.path.lower()] = len(found)
+            for index, (offset, length) in enumerate(found):
+                tim = data[offset:offset + length]
+                rel = f'{entry.path}/{index:03d}.png'
+                results = export_tim_images(tim, safe_output_path(self.output / 'images' / 'disc', rel))
+                for result in results:
+                    result.update({'source': entry.path, 'offset': offset, 'tim_length': length})
