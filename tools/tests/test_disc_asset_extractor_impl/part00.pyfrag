@@ -1,0 +1,134 @@
+import struct
+import sys
+import tempfile
+import types
+import unittest
+import zlib
+from pathlib import Path
+TOOLS = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(TOOLS))
+import extract_disc_assets as ex
+
+def make_tim_16() -> bytes:
+    pixels = [31, 992, 31744, 0]
+    pixel_data = b''.join((struct.pack('<H', p) for p in pixels))
+    block = struct.pack('<IHHHH', 12 + len(pixel_data), 0, 0, 2, 2) + pixel_data
+    return struct.pack('<II', 16, 2) + block
+
+def make_hmd_with_one_image() -> bytes:
+    data = bytearray(128)
+    struct.pack_into('<I', data, 0, 80)
+    struct.pack_into('<I', data, 4, 0)
+    struct.pack_into('<I', data, 8, 24)
+    struct.pack_into('<I', data, 28, 2147483648)
+    struct.pack_into('<I', data, 32, 33554432)
+    struct.pack_into('<I', data, 36, 2147549184)
+    struct.pack_into('<HHHHI', data, 40, 0, 0, 2, 2, 0)
+    struct.pack_into('<I', data, 96, 1)
+    struct.pack_into('<I', data, 100, 2147483664)
+    struct.pack_into('<HHHH', data, 64, 31, 992, 31744, 0)
+    return bytes(data)
+
+def make_tim_4() -> bytes:
+    clut_values = [0, 31, 992, 31744] + [32767] * 12
+    clut_data = b''.join((struct.pack('<H', p) for p in clut_values))
+    clut = struct.pack('<IHHHH', 12 + len(clut_data), 0, 0, 16, 1) + clut_data
+    pixels = bytes((16, 50))
+    image = struct.pack('<IHHHH', 12 + len(pixels), 0, 0, 1, 1) + pixels
+    return struct.pack('<II', 16, 8) + clut + image
+
+class TimTests(unittest.TestCase):
+
+    def test_scan_and_decode_16bit_tim(self):
+        tim = make_tim_16()
+        data = b'JUNK' + tim + b'\x00\x00\x00\x00'
+        found = ex.scan_tim_images(data)
+        self.assertEqual(len(found), 1)
+        self.assertEqual(found[0][0], 4)
+        width, height, rgba = ex.decode_tim(tim)
+        self.assertEqual((width, height), (2, 2))
+        self.assertEqual(rgba[:4], bytes((255, 0, 0, 255)))
+        self.assertEqual(rgba[12:16], bytes((0, 0, 0, 0)))
+
+    def test_4bit_clut_palette_and_png(self):
+        tim = make_tim_4()
+        self.assertEqual(ex.tim_palette_count(tim), 1)
+        width, height, rgba = ex.decode_tim(tim)
+        self.assertEqual((width, height), (4, 1))
+        self.assertEqual(rgba[0:4], bytes((0, 0, 0, 0)))
+        self.assertEqual(rgba[4:8], bytes((255, 0, 0, 255)))
+        with tempfile.TemporaryDirectory() as tmp:
+            out = Path(tmp) / 'test.png'
+            ex.export_tim_images(tim, out)
+            self.assertTrue(out.exists())
+            self.assertEqual(out.read_bytes()[:8], b'\x89PNG\r\n\x1a\n')
+
+class LzssTests(unittest.TestCase):
+
+    def test_literal_stream(self):
+        packed = struct.pack('<I', 4) + bytes((15,)) + b'test'
+        self.assertEqual(ex.lz_unpack(packed), b'test')
+
+    def test_back_reference_stream(self):
+        packed = struct.pack('<I', 6) + bytes((7,)) + b'abc' + bytes((96, 0))
+        self.assertEqual(ex.lz_unpack(packed), b'abcabc')
+
+    def test_split_archive_block(self):
+
+        def literal(value: bytes) -> bytes:
+            return struct.pack('<I', len(value)) + bytes(((1 << len(value)) - 1,)) + value
+        parts = [literal(b'A'), literal(b'BC'), literal(b'DEF')]
+        off0 = 16
+        off1 = off0 + len(parts[0])
+        off2 = off1 + len(parts[1])
+        block = struct.pack('<IIII', 3, off0, off1, off2) + b''.join(parts)
+        block += bytes(2048 - len(block))
+        self.assertEqual(ex.unpack_archive_block(block, 0, 1), [(0, b'A'), (1, b'BC'), (2, b'DEF')])
+
+class TableAndIntegrationTests(unittest.TestCase):
+
+    def test_extracts_raw_door_map_and_bigtim_assets(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            source = base / 'disc'
+            (source / 'B').mkdir(parents=True)
+            output = base / 'out'
+            tools = base / 'tables'
+            (tools / 'mods' / 'tables').mkdir(parents=True)
+            map_tim = make_tim_16()
+            big_tim = make_tim_4()
+            door_hmd = make_hmd_with_one_image()
+            door_anim = b'door-animation-data'
+            map_blob = bytearray(128)
+            map_blob[64:64 + len(map_tim)] = map_tim
+            big_blob = big_tim + b'\x00' * 8
+            door_blob_full = door_hmd + b'\x00' * 32 + door_anim + b'\x00' * 32
+            (source / 'B' / 'MAPTIM.BIN').write_bytes(map_blob)
+            (source / 'B' / 'BIGTIM.BIN').write_bytes(big_blob)
+            (source / 'B' / 'DOORANM.BIN').write_bytes(door_blob_full)
+            test_size = 262144
+            (source / 'TEST.BIN').write_bytes(bytes(test_size))
+            (source / 'OBJ.DAT').write_bytes(bytes(2048))
+            (source / 'EV_OBJ.DAT').write_bytes(bytes(2048))
+            (source / 'ITEMDAT.DAT').write_bytes(bytes(2048))
+            disc_rows = [('B/MAPTIM.BIN', len(map_blob)), ('B/BIGTIM.BIN', len(big_blob)), ('B/DOORANM.BIN', len(door_blob_full)), ('TEST.BIN', test_size), ('OBJ.DAT', 2048), ('EV_OBJ.DAT', 2048), ('ITEMDAT.DAT', 2048)]
+            disc_text = 'static const struct { const char *name; uint32_t lba, size; uint64_t hash; } disc_files[] = {\n'
+            for i, (name, size) in enumerate(disc_rows):
+                disc_text += f'    {{"{name}", {i}u, {size}u, 0x0000000000000000ull}},\n'
+            disc_text += '};\n'
+            (tools / 'disc_ids.h').write_text(disc_text, encoding='utf-8')
+            test_blob = bytearray(test_size)
+            obj_table_off = ex.ARCHIVE_TABLES['OBJ.DAT'] - ex.TEST_BASE
+            struct.pack_into('<II', test_blob, obj_table_off, 0, 1)
+            (source / 'TEST.BIN').write_bytes(test_blob)
+            lzss_obj = struct.pack('<I', 4) + bytes((15,)) + b'test'
+            obj_archive = lzss_obj + bytes(2048 - len(lzss_obj))
+            (source / 'OBJ.DAT').write_bytes(obj_archive)
+            hmd_crc = zlib.crc32(door_hmd) & 4294967295
+            door_offset = len(door_hmd) + 32
+            bin_crc = zlib.crc32(door_anim) & 4294967295
+            pc_text = f'static const struct {{ const char *pc, *disc; uint32_t offset, size, crc; }} modfs_pc[] = {{\n    {{"DOORNEW/DOOR_00/DOOR_00.HMD", "B/DOORANM.BIN", 0u, {len(door_hmd)}u, 0x{hmd_crc:08X}u}},\n    {{"DOORNEW/DOOR_00/DOOR_00.BIN", "B/DOORANM.BIN", {door_offset}u, {len(door_anim)}u, 0x{bin_crc:08X}u}},\n}};\n'
+            (tools / 'mods' / 'tables' / 'modfs_pc.h').write_text(pc_text, encoding='utf-8')
+            map_asset = bytes(map_blob[64:64 + len(map_tim)])
+            bmp_text = f'static const struct {{ const char *pc, *disc; uint32_t offset, size, crc; }} modfs_bmp[] = {{\n    {{"MAP/MAP00_1.BMP", "B/MAPTIM.BIN", 64u, {len(map_asset)}u, 0x{zlib.crc32(map_asset) & 4294967295:08X}u}},\n}};\n'
+            (tools / 'mods' / 'tables' / 'modfs_bmp.h').write_text(bmp_text, encoding='utf-8')
