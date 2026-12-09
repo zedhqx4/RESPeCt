@@ -1,0 +1,42 @@
+            bmp_text = f'static const struct {{ const char *pc, *disc; uint32_t offset, size, crc; }} modfs_bmp[] = {{\n    {{"MAP/MAP00_1.BMP", "B/MAPTIM.BIN", 64u, {len(map_asset)}u, 0x{zlib.crc32(map_asset) & 4294967295:08X}u}},\n}};\n'
+            (tools / 'mods' / 'tables' / 'modfs_bmp.h').write_text(bmp_text, encoding='utf-8')
+            pack_crc = zlib.crc32(b'test') & 4294967295
+            pack_text = f'static const struct {{ const char *pc, *disc; uint32_t block; int32_t part; uint32_t offset, size, crc; }} modfs_pack[] = {{\n    {{"RESOURCE/TEST.HMD", "OBJ.DAT", 0u, -1, 0u, 4u, 0x{pack_crc:08X}u}},\n}};\n'
+            (tools / 'mods' / 'tables' / 'modfs_pack.h').write_text(pack_text, encoding='utf-8')
+            tables = {'disc': tools / 'disc_ids.h', 'pc': tools / 'mods' / 'tables' / 'modfs_pc.h', 'bmp': tools / 'mods' / 'tables' / 'modfs_bmp.h', 'packed': tools / 'mods' / 'tables' / 'modfs_pack.h'}
+            fake_exporter = types.ModuleType('export_stage_rooms')
+
+            class FakeImageEntry:
+                index = 0
+                has_clut = False
+                clut_h = 0
+
+            def fake_parse_hmd_images(data):
+                if len(data) >= 72 and ex.read_u32(data, 0) == 80 and (ex.read_u32(data, 32) == 33554432) and ex.read_u32(data, 36) & 2147483648 and (ex.read_u32(data, 96) == 1):
+                    return [FakeImageEntry()]
+                return []
+
+            def fake_export_image(data, entry, palette, path):
+                pixels = data[64:72]
+                rgba = bytearray()
+                for at in range(0, len(pixels), 2):
+                    rgba.extend(ex.decode_ps1_color(struct.unpack_from('<H', pixels, at)[0]))
+                ex.write_png(path, 2, 2, bytes(rgba))
+                return (2, 2)
+            fake_exporter.parse_hmd_images = fake_parse_hmd_images
+            fake_exporter.export_image = fake_export_image
+            sys.modules['export_stage_rooms'] = fake_exporter
+            extractor = ex.Extractor(source, output, tables)
+            manifest = extractor.run()
+            self.assertTrue((output / 'raw_disc' / 'B' / 'MAPTIM.BIN').exists())
+            self.assertTrue((output / 'assets' / 'pc' / 'DOORNEW' / 'DOOR_00' / 'DOOR_00.BIN').exists())
+            self.assertTrue((output / 'assets' / 'pc' / 'DOORNEW' / 'DOOR_00' / 'DOOR_00.HMD').exists())
+            self.assertTrue((output / 'images' / 'HMD' / 'DOORNEW' / 'DOOR_00' / 'DOOR_00' / '000.png').exists())
+            self.assertTrue((output / 'images' / 'pc' / 'MAP' / 'MAP00_1.png').exists())
+            self.assertTrue((output / 'images' / 'BIGTIM' / '00.png').exists())
+            self.assertEqual(manifest['counts']['raw_disc_files'], len(disc_rows))
+            self.assertGreaterEqual(manifest['counts']['named_tim_images'], 1)
+            self.assertGreaterEqual(manifest['counts']['bigtim_numbered_images'], 1)
+            self.assertEqual((output / 'assets' / 'pc' / 'RESOURCE' / 'TEST.HMD').read_bytes(), b'test')
+if __name__ == '__main__':
+    unittest.main(verbosity=2)
