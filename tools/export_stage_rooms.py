@@ -1,0 +1,742 @@
+#!/usr/bin/env python3
+"""Export RESPeCt PS1 stage-room HMD geometry and embedded textures to OBJ/MTL.
+
+The source archive is a B/STGBG*.BIN file from the USA PS1 disc. Segment
+locations and CRCs are read from port/src/mods/tables/modfs_pc.h in this repo.
+No PC-version files or third-party Python packages are required.
+"""
+from __future__ import annotations
+
+import argparse
+import json
+import math
+import re
+import struct
+import sys
+import zlib
+from collections import OrderedDict, defaultdict
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Optional
+
+# Primitive IDs are the low 16 bits of the HMD group type word.
+PRIMITIVES = {
+    0x51: {"kind": "FT4", "stride": 24, "index_offsets": (14, 18, 20, 22),
+           "uv_offsets": (4, 8, 12, 16), "clut_offset": 6, "tpage_offset": 10},
+    0x55: {"kind": "GT4", "stride": 36, "index_offsets": (26, 30, 32, 34),
+           "uv_offsets": (16, 20, 24, 28), "clut_offset": 18, "tpage_offset": 22},
+    0x4D: {"kind": "GT3", "stride": 28, "index_offsets": (22, 24, 26),
+           "uv_offsets": (12, 16, 20), "clut_offset": 14, "tpage_offset": 18},
+    0x49: {"kind": "FT3", "stride": 20, "index_offsets": (14, 16, 18),
+           "uv_offsets": (4, 8, 12), "clut_offset": 6, "tpage_offset": 10},
+}
+
+TABLE_RE = re.compile(
+    r'\{\s*"([^"]+\.HMD)"\s*,\s*"([^"]+)"\s*,\s*(\d+)u\s*,\s*(\d+)u\s*,\s*0x([0-9A-Fa-f]+)u\s*\}'
+)
+
+
+def u16(data: bytes, off: int) -> int:
+    return struct.unpack_from("<H", data, off)[0]
+
+
+def s16(data: bytes, off: int) -> int:
+    return struct.unpack_from("<h", data, off)[0]
+
+
+def u32(data: bytes, off: int) -> int:
+    return struct.unpack_from("<I", data, off)[0]
+
+
+def checked_slice(data: bytes, off: int, size: int, what: str) -> bytes:
+    if off < 0 or size < 0 or off + size > len(data):
+        raise ValueError(f"{what}: range 0x{off:X}..0x{off+size:X} exceeds HMD size 0x{len(data):X}")
+    return data[off:off + size]
+
+
+@dataclass(frozen=True)
+class Segment:
+    path: str
+    disc_file: str
+    offset: int
+    size: int
+    crc32: int
+
+
+@dataclass
+class PrimitiveGroup:
+    kind: str
+    raw_type: int
+    count: int
+    start: int
+    stride: int
+    descriptor_offset: int
+
+
+@dataclass
+class ImageEntry:
+    index: int
+    x: int
+    y: int
+    w_words: int
+    h: int
+    pixels_offset: int
+    clut_x: int
+    clut_y: int
+    clut_w: int
+    clut_h: int
+    clut_offset: int
+    has_clut: bool
+
+    @property
+    def bpp(self) -> int:
+        if not self.has_clut:
+            return 16
+        return 4 if self.clut_w == 16 else 8
+
+    @property
+    def pixels_per_word(self) -> int:
+        return {4: 4, 8: 2, 16: 1}[self.bpp]
+
+    @property
+    def width(self) -> int:
+        return self.w_words * self.pixels_per_word
+
+
+@dataclass
+class Polygon:
+    kind: str
+    vertex_indices: tuple[int, ...]
+    uvs: tuple[tuple[int, int], ...]
+    clut: int
+    tpage: int
+    material_owner: Optional[str] = None
+    material_index: Optional[int] = None
+    palette_row: int = 0
+    normalized_uvs: tuple[tuple[float, float], ...] = ()
+
+
+@dataclass
+class HmdModel:
+    filename: str
+    raw: bytes
+    sections: list[list[int]]
+    groups: list[PrimitiveGroup]
+    unsupported_groups: list[dict]
+    vertices: list[tuple[int, int, int]]
+    images: list[ImageEntry]
+    polygons_by_group: list[tuple[PrimitiveGroup, list[Polygon]]]
+
+
+def parse_modfs_table(table_path: Path) -> list[Segment]:
+    text = table_path.read_text(encoding="utf-8")
+    result = []
+    for path, disc, offset, size, crc in TABLE_RE.findall(text):
+        result.append(Segment(path, disc, int(offset), int(size), int(crc, 16)))
+    if not result:
+        raise ValueError(f"No HMD entries found in RESPeCt table: {table_path}")
+    return result
+
+
+def extract_segments(archive: bytes, archive_path: Path, table: list[Segment]) -> list[tuple[Segment, bytes]]:
+    basename = archive_path.name.lower()
+    matched = [s for s in table if s.disc_file.lower().split("/")[-1] == basename]
+    if not matched:
+        raise ValueError(
+            f"No HMD segments in modfs_pc.h refer to {archive_path.name}. "
+            "Use the corresponding B/STGBG*.BIN archive from the PS1 ISO."
+        )
+    out = []
+    for seg in matched:
+        raw = checked_slice(archive, seg.offset, seg.size, seg.path)
+        actual = zlib.crc32(raw) & 0xFFFFFFFF
+        if actual != seg.crc32:
+            raise ValueError(
+                f"CRC mismatch for {seg.path}: expected {seg.crc32:08X}, got {actual:08X}. "
+                "The archive may not be the USA SLUS-01087 disc revision."
+            )
+        out.append((seg, raw))
+    return out
+
+
+def room_code_from_path(path: str) -> tuple[str, str]:
+    parts = path.replace("\\", "/").split("/")
+    if len(parts) < 3:
+        raise ValueError(f"Unexpected room HMD path in modfs_pc.h: {path}")
+    return parts[-3], parts[-2]
+
+
+def is_room_mesh_segment(seg: Segment) -> bool:
+    stem = Path(seg.path).stem.upper()
+    room = Path(seg.path).parent.name.upper()
+    return stem.startswith(room + "_") and len(stem) > len(room) + 1
+
+
+def parse_pointer_sections(data: bytes) -> list[list[int]]:
+    """Resolve the pointer sections described by the HMD root (+0x08)."""
+    if len(data) < 0x20 or u32(data, 0) != 0x50:
+        raise ValueError("Not a supported HMD: missing 0x50 HMD header marker")
+    header_word_offset = u32(data, 8)
+    header = header_word_offset * 4
+    if header + 4 > len(data):
+        raise ValueError("HMD pointer-header offset is outside the file")
+    header_count = u32(data, header)
+    if not 1 <= header_count <= 16:
+        raise ValueError(f"Unexpected HMD pointer-header count: {header_count}")
+    cursor = header + 4
+    sections: list[list[int]] = []
+    for _ in range(header_count):
+        if cursor + 4 > len(data):
+            raise ValueError("Truncated HMD pointer-header list")
+        count = u32(data, cursor)
+        cursor += 4
+        if not 1 <= count <= 32 or cursor + count * 4 > len(data):
+            raise ValueError(f"Invalid HMD section-pointer count: {count}")
+        current = []
+        for _ in range(count):
+            word = u32(data, cursor)
+            cursor += 4
+            if not word & 0x80000000:
+                raise ValueError("HMD section pointer is not marked with bit 31")
+            offset = (word & 0x7FFFFFFF) * 4
+            if offset >= len(data):
+                raise ValueError(f"HMD section pointer 0x{offset:X} is outside the file")
+            current.append(offset)
+        sections.append(current)
+    return sections
+
+
+def parse_primitive_groups(data: bytes, sections: list[list[int]]) -> tuple[list[PrimitiveGroup], list[dict]]:
+    if not sections or len(sections[0]) < 3:
+        raise ValueError("HMD does not contain the geometry pointer section")
+    primitive_base, vertex_base, normal_base = sections[0][:3]
+    if normal_base <= vertex_base or (normal_base - vertex_base) % 8:
+        raise ValueError("HMD vertex section has an unexpected size")
+    vertex_count = (normal_base - vertex_base) // 8
+
+    # The HMD group directory is a marked count followed by 12-byte
+    # {type, count/flags, word-offset} descriptors before primitive records.
+    candidate_tables: list[tuple[list[PrimitiveGroup], list[dict]]] = []
+    scan_start = min(sections[0][0], 0x1000)
+    for marker in range(0x20, scan_start - 4, 4):
+        marked_count = u32(data, marker)
+        if not (marked_count & 0x80000000):
+            continue
+        count = marked_count & 0x7FFFFFFF
+        if not 1 <= count <= 64:
+            continue
+        desc_start = marker + 4
+        if desc_start + count * 12 > primitive_base:
+            continue
+        groups: list[PrimitiveGroup] = []
+        unsupported: list[dict] = []
+        valid = True
+        for i in range(count):
+            at = desc_start + i * 12
+            raw_type = u32(data, at)
+            spec = PRIMITIVES.get(raw_type & 0xFFFF)
+            count_word = u32(data, at + 4)
+            word_offset = u32(data, at + 8)
+            if not (count_word & 0x80000000):
+                valid = False
+                break
+            poly_count = (count_word >> 16) & 0x7FFF
+            start = primitive_base + word_offset * 4
+            if poly_count <= 0 or start < primitive_base or start >= len(data):
+                valid = False
+                break
+            # Non-mesh HMD groups (e.g. 0x10, 0x0D, 0x11) are recorded and
+            # skipped rather than guessed as polygon data.
+            if spec is None:
+                unsupported.append({"raw_type": f"0x{raw_type:08X}",
+                                    "count": poly_count,
+                                    "record_offset": start,
+                                    "note": "non-mesh HMD group skipped"})
+                continue
+            end = start + poly_count * spec["stride"]
+            if end > len(data):
+                valid = False
+                break
+            groups.append(PrimitiveGroup(spec["kind"], raw_type, poly_count,
+                                         start, spec["stride"], at))
+        if valid and groups:
+            candidate_tables.append((groups, unsupported))
+    if not candidate_tables:
+        raise ValueError("Could not locate a supported HMD primitive-group directory")
+    groups, unsupported = max(candidate_tables,
+                               key=lambda item: (len(item[0]), sum(x.count for x in item[0])))
+
+    for group in groups:
+        spec = next(v for v in PRIMITIVES.values() if v["kind"] == group.kind)
+        for i in range(group.count):
+            rec = group.start + i * group.stride
+            for off in spec["index_offsets"]:
+                index = u16(data, rec + off)
+                if index >= vertex_count:
+                    raise ValueError(
+                        f"{group.kind} polygon {i} at 0x{rec:X} references vertex {index}, "
+                        f"but the HMD has {vertex_count} vertices"
+                    )
+    return groups, unsupported
+
+
+def parse_hmd_images(data: bytes) -> list[ImageEntry]:
+    """Port of modfs_pictures.inc's HMD image-primitive table scan."""
+    entries: list[ImageEntry] = []
+    n = len(data)
+    for off in range(12, n - 8, 4):
+        raw_type = u32(data, off)
+        count_word = u32(data, off + 4)
+        count = (count_word >> 16) & 0x7FFF
+        has_clut = bool(raw_type & 1)
+        per_entry = 24 if has_clut else 12
+        if ((raw_type & ~1) != 0x02000000 or
+                not (u32(data, off - 4) & 0x80000000) or
+                not (count_word & 0x80000000) or
+                not 1 <= count <= 1024 or
+                off + 8 + count * per_entry > n):
+            continue
+        header_word_offset = u32(data, off - 8)
+        found = False
+        section_offsets = [0, 0]
+        for header in range(off - 16, -1, -4):
+            if (u32(data, header) != 0x50 or u32(data, header + 4) != 0 or
+                    header + header_word_offset * 4 + 12 > n):
+                continue
+            pointer_header = header + header_word_offset * 4
+            if u32(data, pointer_header) != 1 + int(has_clut):
+                continue
+            found = True
+            for j in range(1 + int(has_clut)):
+                word = u32(data, pointer_header + 4 + 4 * j)
+                if not (word & 0x80000000):
+                    found = False
+                    break
+                section_offsets[j] = header + (word & 0x7FFFFFFF) * 4
+            if found:
+                break
+        if not found:
+            continue
+        first_index = len(entries)
+        valid = True
+        for i in range(count):
+            e = off + 8 + i * per_entry
+            x, y, w, h = u16(data, e), u16(data, e + 2), u16(data, e + 4), u16(data, e + 6)
+            pixel_offset = section_offsets[0] + u32(data, e + 8) * 4
+            if not (w and h and x + w <= 1024 and y + h <= 512 and
+                    pixel_offset + w * h * 2 <= n):
+                valid = False
+                break
+            if has_clut:
+                cx, cy, cw, ch = (u16(data, e + 12), u16(data, e + 14),
+                                  u16(data, e + 16), u16(data, e + 18))
+                clut_offset = section_offsets[1] + u32(data, e + 20) * 4
+                if (cw not in (16, 256) or not ch or cx + cw > 1024 or cy + ch > 512 or
+                        clut_offset + cw * ch * 2 > n):
+                    valid = False
+                    break
+            else:
+                cx = cy = cw = ch = clut_offset = 0
+            entries.append(ImageEntry(len(entries), x, y, w, h, pixel_offset,
+                                      cx, cy, cw, ch, clut_offset, has_clut))
+        if not valid:
+            del entries[first_index:]
+        else:
+            break
+    return entries
+
+
+def decode_ps1_color(word: int) -> tuple[int, int, int, int]:
+    r5, g5, b5 = word & 31, (word >> 5) & 31, (word >> 10) & 31
+    alpha = 0 if word == 0 else 255
+    return (r5 * 255 // 31, g5 * 255 // 31, b5 * 255 // 31, alpha)
+
+
+def png_chunk(tag: bytes, payload: bytes) -> bytes:
+    body = tag + payload
+    return struct.pack(">I", len(payload)) + body + struct.pack(">I", zlib.crc32(body) & 0xFFFFFFFF)
+
+
+def write_rgba_png(path: Path, width: int, height: int, rgba: bytes) -> None:
+    if len(rgba) != width * height * 4:
+        raise ValueError("PNG pixel buffer size does not match dimensions")
+    raw = b"".join(b"\x00" + rgba[y * width * 4:(y + 1) * width * 4] for y in range(height))
+    png = (b"\x89PNG\r\n\x1a\n" +
+           png_chunk(b"IHDR", struct.pack(">IIBBBBB", width, height, 8, 6, 0, 0, 0)) +
+           png_chunk(b"IDAT", zlib.compress(raw, 9)) +
+           png_chunk(b"IEND", b""))
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_bytes(png)
+
+
+def export_image(data: bytes, entry: ImageEntry, palette_row: int, path: Path) -> tuple[int, int]:
+    pixels = checked_slice(data, entry.pixels_offset, entry.w_words * entry.h * 2,
+                           f"HMD image {entry.index} pixel data")
+    width, height = entry.width, entry.h
+    rgba = bytearray(width * height * 4)
+    palette: list[tuple[int, int, int, int]] = []
+    if entry.has_clut:
+        if not 0 <= palette_row < entry.clut_h:
+            raise ValueError(f"Invalid CLUT row {palette_row} for HMD image {entry.index}")
+        clut_offset = entry.clut_offset + palette_row * entry.clut_w * 2
+        clut_bytes = checked_slice(data, clut_offset, entry.clut_w * 2,
+                                   f"HMD image {entry.index} CLUT")
+        palette = [decode_ps1_color(u16(clut_bytes, i * 2)) for i in range(entry.clut_w)]
+
+    for y in range(height):
+        row = pixels[y * entry.w_words * 2:(y + 1) * entry.w_words * 2]
+        for x in range(width):
+            if entry.bpp == 4:
+                byte = row[x // 2]
+                color = palette[(byte >> ((x & 1) * 4)) & 0x0F]
+            elif entry.bpp == 8:
+                color = palette[row[x]]
+            else:
+                color = decode_ps1_color(struct.unpack_from("<H", row, x * 2)[0])
+            dst = (y * width + x) * 4
+            rgba[dst:dst + 4] = bytes(color)
+    write_rgba_png(path, width, height, bytes(rgba))
+    return width, height
+
+
+def decode_clut_xy(clut: int) -> tuple[int, int]:
+    return ((clut & 0x3F) * 16, (clut >> 6) & 0x1FF)
+
+
+def decode_tpage(tpage: int) -> tuple[int, int, int]:
+    return (tpage & 0x0F) * 64, ((tpage >> 4) & 1) * 256, (tpage >> 7) & 3
+
+
+def resolve_polygon_texture(poly: Polygon, images: list[tuple[str, ImageEntry]]) -> tuple[str, int, int, tuple[tuple[float, float], ...]]:
+    clut_x, clut_y = decode_clut_xy(poly.clut)
+    page_x, page_y, depth = decode_tpage(poly.tpage)
+    ppx_by_depth = {0: 4, 1: 2, 2: 1}
+    palette_width_by_depth = {0: 16, 1: 256}
+    if depth not in ppx_by_depth:
+        raise ValueError(f"Unsupported PS1 texture depth {depth} (TPAGE=0x{poly.tpage:04X})")
+    pixels_per_word = ppx_by_depth[depth]
+    palette_width = palette_width_by_depth.get(depth)
+    candidates = []
+    for owner, entry in images:
+        if palette_width is None:
+            if entry.has_clut:
+                continue
+            palette_row = 0
+        else:
+            if not entry.has_clut or entry.clut_w != palette_width:
+                continue
+            if entry.clut_x != clut_x or not (entry.clut_y <= clut_y < entry.clut_y + entry.clut_h):
+                continue
+            palette_row = clut_y - entry.clut_y
+        coords = []
+        valid = True
+        for u, v in poly.uvs:
+            word_x = page_x + (u // pixels_per_word)
+            local_x = (word_x - entry.x) * pixels_per_word + (u % pixels_per_word)
+            local_y = page_y + v - entry.y
+            if not (0 <= local_x <= entry.width and 0 <= local_y <= entry.h):
+                valid = False
+                break
+            coords.append((local_x / entry.width, 1.0 - local_y / entry.h))
+        if valid:
+            candidates.append((owner, entry.index, palette_row, tuple(coords), entry.width * entry.h))
+    if len(candidates) == 1:
+        return candidates[0][:4]
+    if not candidates:
+        raise ValueError(
+            f"No HMD image matches CLUT ({clut_x},{clut_y}), TPAGE=0x{poly.tpage:04X}, "
+            f"UV={poly.uvs}"
+        )
+    candidates.sort(key=lambda c: c[4])
+    return candidates[0][:4]
+
+
+def parse_polygons(data: bytes, groups: list[PrimitiveGroup], sections: list[list[int]]) -> tuple[list[tuple[PrimitiveGroup, list[Polygon]]], list[tuple[int, int, int]]]:
+    vertex_base, normal_base = sections[0][1], sections[0][2]
+    vertex_count = (normal_base - vertex_base) // 8
+    vertices = [(s16(data, vertex_base + i * 8),
+                 s16(data, vertex_base + i * 8 + 2),
+                 s16(data, vertex_base + i * 8 + 4)) for i in range(vertex_count)]
+    polygons_by_group = []
+    for group in groups:
+        spec = next(v for v in PRIMITIVES.values() if v["kind"] == group.kind)
+        polygons = []
+        for i in range(group.count):
+            rec = group.start + i * group.stride
+            indices = tuple(u16(data, rec + off) for off in spec["index_offsets"])
+            uvs = tuple((data[rec + off], data[rec + off + 1]) for off in spec["uv_offsets"])
+            clut = u16(data, rec + spec["clut_offset"])
+            tpage = u16(data, rec + spec["tpage_offset"])
+            polygons.append(Polygon(group.kind, indices, uvs, clut, tpage))
+        polygons_by_group.append((group, polygons))
+    return polygons_by_group, vertices
+
+
+def parse_hmd(filename: str, data: bytes) -> HmdModel:
+    sections = parse_pointer_sections(data)
+    groups, unsupported_groups = parse_primitive_groups(data, sections)
+    if len(sections) < 2:
+        raise ValueError(f"{filename}: no HMD texture/image sections")
+    images = parse_hmd_images(data)
+    if not images:
+        raise ValueError(f"{filename}: no embedded HMD image primitives found")
+    polygons_by_group, vertices = parse_polygons(data, groups, sections)
+    return HmdModel(filename, data, sections, groups, unsupported_groups,
+                    vertices, images, polygons_by_group)
+
+
+def resolve_room_textures(models: list[HmdModel]) -> None:
+    """Resolve polygons against every image primitive in the room's A/B HMDs."""
+    catalog = [(model.filename, image) for model in models for image in model.images]
+    for model in models:
+        for _group, polygons in model.polygons_by_group:
+            for poly in polygons:
+                owner, index, palette_row, uv = resolve_polygon_texture(poly, catalog)
+                poly.material_owner = owner
+                poly.material_index = index
+                poly.palette_row = palette_row
+                poly.normalized_uvs = uv
+
+
+def quad_triangles(poly: Polygon, inward: bool = True) -> list[tuple[tuple[int, ...], tuple[int, ...]]]:
+    """Split a quad over the 1-2 diagonal; preserve per-corner UV references.
+
+    For HMD corner order q0,q1,q2,q3 the outward pair is q0,q1,q2 and
+    q1,q3,q2. With source indices [0,1,3,2], that is [0,1,3] + [1,2,3].
+    """
+    order = [(0, 1, 2), (1, 3, 2)]
+    if inward:
+        order = [(a, c, b) for a, b, c in order]
+    return [(tuple(poly.vertex_indices[i] for i in tri), tri) for tri in order]
+
+
+def triangle_face(poly: Polygon, inward: bool = True) -> tuple[tuple[int, ...], tuple[int, ...]]:
+    order = (0, 2, 1) if inward else (0, 1, 2)
+    return tuple(poly.vertex_indices[i] for i in order), order
+
+
+def write_mtl(path: Path, material_names: set[tuple[str, int]],
+              texture_paths: dict[tuple[str, int, int], str]) -> None:
+    lines = ["# HMD textures extracted from PS1 VRAM image primitives.",
+             "# Zero RGB555 texels are transparent; PS1 STP blend modes are not reconstructed.", ""]
+    for hmd_key, tex_index in sorted(material_names):
+        palettes = sorted(k[2] for k in texture_paths if k[0] == hmd_key and k[1] == tex_index)
+        for row in palettes:
+            name = f"{Path(hmd_key).stem}_tex_{tex_index:02d}" + (f"_pal_{row:02d}" if row else "")
+            rel = texture_paths[(hmd_key, tex_index, row)].replace("\\", "/")
+            lines += [f"newmtl {name}", "Ka 1.0 1.0 1.0", "Kd 1.0 1.0 1.0",
+                      "Ks 0.0 0.0 0.0", "d 1.0", f"map_Kd ../{rel}",
+                      f"map_d -imfchan a ../{rel}", ""]
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text("\n".join(lines), encoding="utf-8")
+
+
+def export_room(room: str, stage: str, models: list[HmdModel], output_root: Path,
+                rotation_x: int = 180, face_direction: str = "inward") -> dict:
+    if face_direction not in ("inward", "outward"):
+        raise ValueError("face_direction must be 'inward' or 'outward'")
+    inward = face_direction == "inward"
+    room_root = output_root / f"STAGE{stage}" / room
+    geom_dir = room_root / "geometry"
+    texture_paths: dict[tuple[str, int, int], str] = {}
+    material_names: set[tuple[str, int]] = set()
+
+    for model in models:
+        for image_entry in model.images:
+            material_names.add((model.filename, image_entry.index))
+        tex_dir = room_root / "textures" / Path(model.filename).stem
+        for image_entry in model.images:
+            for row in range(image_entry.clut_h if image_entry.has_clut else 1):
+                suffix = f"_pal_{row:02d}" if row else ""
+                filename = f"tex_{image_entry.index:02d}{suffix}.png"
+                export_image(model.raw, image_entry, row, tex_dir / filename)
+                rel = Path("textures") / Path(model.filename).stem / filename
+                texture_paths[(model.filename, image_entry.index, row)] = rel.as_posix()
+
+    textured_name = f"Room_{room}_textured.obj"
+    geometry_name = f"Room_{room}_geometry.obj"
+    mtl_name = f"Room_{room}.mtl"
+    textured_lines = [f"# RESPeCt PS1 stage {stage}, room {room}",
+                      "# Vertex positions include the corrective X=180 degree rotation.",
+                      "# Face winding defaults to inward.", f"mtllib {mtl_name}", ""]
+    geometry_lines = [f"# RESPeCt PS1 stage {stage}, room {room}",
+                      "# Geometry-only companion to the textured OBJ.", ""]
+    obj_vertex_base = 0
+    vt_index = 1
+    total_quads = total_source_tris = total_out_tris = total_uv = 0
+
+    for model in models:
+        model_name = Path(model.filename).stem
+        textured_lines += [f"o {model_name}"]
+        geometry_lines += [f"o {model_name}"]
+        for x, y, z in model.vertices:
+            if rotation_x % 360 == 180:
+                y, z = -y, -z
+            elif rotation_x % 360 == 0:
+                pass
+            elif rotation_x % 360 == 90:
+                y, z = -z, y
+            elif rotation_x % 360 == 270:
+                y, z = z, -y
+            else:
+                radians = math.radians(rotation_x)
+                y, z = (y * math.cos(radians) - z * math.sin(radians),
+                        y * math.sin(radians) + z * math.cos(radians))
+            line = f"v {x:.6f} {y:.6f} {z:.6f}"
+            textured_lines.append(line)
+            geometry_lines.append(line)
+        textured_lines.append("")
+        geometry_lines.append("")
+
+        for group, polygons in model.polygons_by_group:
+            by_material: OrderedDict[tuple[str, int, int], list[Polygon]] = OrderedDict()
+            for poly in polygons:
+                owner = poly.material_owner or model.filename
+                material_index = poly.material_index if poly.material_index is not None else -1
+                by_material.setdefault((owner, material_index, poly.palette_row), []).append(poly)
+                if poly.material_index is not None:
+                    material_names.add((owner, poly.material_index))
+            for (owner, material_index, palette_row), group_polys in by_material.items():
+                owner_stem = Path(owner).stem
+                material_name = (f"{owner_stem}_tex_{material_index:02d}" +
+                                 (f"_pal_{palette_row:02d}" if palette_row else ""))
+                group_label = f"{model_name}_{group.kind}_tex_{material_index:02d}_from_{owner_stem}"
+                textured_lines += [f"g {group_label}", f"usemtl {material_name}"]
+                geometry_lines += [f"g {group_label}"]
+                for poly in group_polys:
+                    local_vt = []
+                    for uu, vv in poly.normalized_uvs:
+                        textured_lines.append(f"vt {uu:.8f} {vv:.8f}")
+                        local_vt.append(vt_index)
+                        vt_index += 1
+                    total_uv += len(local_vt)
+                    if len(poly.vertex_indices) == 4:
+                        total_quads += 1
+                        tri_specs = quad_triangles(poly, inward)
+                    else:
+                        total_source_tris += 1
+                        tri_specs = [triangle_face(poly, inward)]
+                    for vertex_indices, corner_indices in tri_specs:
+                        v_tokens = [str(obj_vertex_base + index + 1) for index in vertex_indices]
+                        vt_tokens = [str(local_vt[index]) for index in corner_indices]
+                        textured_lines.append("f " + " ".join(f"{v}/{t}" for v, t in zip(v_tokens, vt_tokens)))
+                        geometry_lines.append("f " + " ".join(v_tokens))
+                        total_out_tris += 1
+                textured_lines.append("")
+                geometry_lines.append("")
+        obj_vertex_base += len(model.vertices)
+
+    mtl_material_paths = dict(texture_paths)
+    write_mtl(geom_dir / mtl_name, material_names, mtl_material_paths)
+    geom_dir.mkdir(parents=True, exist_ok=True)
+    (geom_dir / textured_name).write_text("\n".join(textured_lines), encoding="utf-8")
+    (geom_dir / geometry_name).write_text("\n".join(geometry_lines), encoding="utf-8")
+
+    manifest = {
+        "stage": stage,
+        "room": room,
+        "source_models": [{"file": m.filename, "vertices": len(m.vertices),
+                           "groups": [{"kind": g.kind, "count": g.count, "stride": g.stride,
+                                       "record_offset": g.start} for g in m.groups],
+                           "unsupported_groups": m.unsupported_groups,
+                           "images": len(m.images)} for m in models],
+        "geometry": {"vertices": sum(len(m.vertices) for m in models),
+                     "source_quads": total_quads, "source_triangles": total_source_tris,
+                     "output_triangles": total_out_tris, "uv_corners": total_uv},
+        "transform": {"rotation_x_degrees": rotation_x, "face_direction": face_direction,
+                      "rotation_180_mapping": "(x,y,z) -> (x,-y,-z)" if rotation_x % 360 == 180 else None},
+        "textures": {"images": sum(len(m.images) for m in models),
+                     "materials_defined": len(material_names),
+                     "materials_referenced": len({(p.material_owner, p.material_index)
+                                                   for m in models for _g, ps in m.polygons_by_group
+                                                   for p in ps if p.material_index is not None}),
+                     "alpha": "zero RGB555 texels transparent; PS1 STP blend modes remain approximate"},
+        "files": {"textured_obj": f"geometry/{textured_name}",
+                  "geometry_obj": f"geometry/{geometry_name}", "mtl": f"geometry/{mtl_name}"},
+    }
+    (room_root / "manifest.json").write_text(json.dumps(manifest, indent=2), encoding="utf-8")
+    return manifest
+
+
+def run_export(archive_path: Path, table_path: Path, output_root: Path,
+               room_filter: Optional[str], rotation_x: int, face_direction: str) -> list[dict]:
+    archive = archive_path.read_bytes()
+    table = parse_modfs_table(table_path)
+    extracted = extract_segments(archive, archive_path, table)
+    buckets: dict[tuple[str, str], list[tuple[Segment, bytes]]] = defaultdict(list)
+    for seg, raw in extracted:
+        if not is_room_mesh_segment(seg):
+            continue
+        stage_dir, room = room_code_from_path(seg.path)
+        if room_filter and room.upper() != room_filter.upper():
+            continue
+        buckets[(stage_dir.replace("STAGE", ""), room)].append((seg, raw))
+    if not buckets:
+        raise ValueError("No room mesh HMD segments matched this archive/filter")
+
+    manifests = []
+    failures = []
+    for (stage, room), items in sorted(buckets.items()):
+        try:
+            models = []
+            for seg, raw in sorted(items, key=lambda x: x[0].path):
+                filename = Path(seg.path).name
+                model = parse_hmd(filename, raw)
+                models.append(model)
+                raw_dir = output_root / f"STAGE{stage}" / room / "raw_hmd"
+                raw_dir.mkdir(parents=True, exist_ok=True)
+                (raw_dir / filename).write_bytes(raw)
+            resolve_room_textures(models)
+            manifest = export_room(room, stage, models, output_root, rotation_x, face_direction)
+            manifest["archive"] = archive_path.name
+            manifest["archive_size"] = len(archive)
+            manifest["validated_segments"] = [
+                {"file": seg.path, "offset": seg.offset, "size": seg.size,
+                 "expected_crc32": f"{seg.crc32:08X}", "actual_crc32": f"{zlib.crc32(raw) & 0xFFFFFFFF:08X}"}
+                for seg, raw in items
+            ]
+            room_root = output_root / f"STAGE{stage}" / room
+            (room_root / "manifest.json").write_text(json.dumps(manifest, indent=2), encoding="utf-8")
+            manifests.append(manifest)
+            print(f"[OK] STAGE{stage}/{room}: {manifest['geometry']['vertices']} vertices, "
+                  f"{manifest['geometry']['output_triangles']} triangles, "
+                  f"{manifest['textures']['images']} embedded images")
+        except (ValueError, struct.error) as exc:
+            failures.append((stage, room, str(exc)))
+            print(f"[SKIP] STAGE{stage}/{room}: {exc}", file=sys.stderr)
+            if room_filter:
+                raise
+    if failures:
+        print(f"[WARNING] {len(failures)} room(s) were skipped; see messages above.", file=sys.stderr)
+    if not manifests:
+        raise ValueError("No rooms could be exported successfully")
+    return manifests
+
+
+def main(argv: Optional[list[str]] = None) -> int:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("archive", type=Path, help="PS1 B/STGBG*.BIN archive")
+    parser.add_argument("--table", type=Path, default=None,
+                        help="Path to RESPeCt port/src/mods/tables/modfs_pc.h (default: repo-relative)")
+    parser.add_argument("--output", type=Path, default=Path("stage_export"),
+                        help="Output root directory (default: ./stage_export)")
+    parser.add_argument("--room", help="Export only this room code, e.g. 0700")
+    parser.add_argument("--rotation-x", type=int, default=180,
+                        help="Corrective X rotation in degrees (default: 180)")
+    parser.add_argument("--face-direction", choices=("inward", "outward"), default="inward",
+                        help="Global face direction; inward is the requested default")
+    args = parser.parse_args(argv)
+    repo_root = Path(__file__).resolve().parents[1]
+    table_path = args.table or (repo_root / "port/src/mods/tables/modfs_pc.h")
+    try:
+        manifests = run_export(args.archive, table_path, args.output, args.room,
+                               args.rotation_x, args.face_direction)
+        print(f"Exported {len(manifests)} room(s) to {args.output.resolve()}")
+        return 0
+    except (OSError, ValueError, struct.error) as exc:
+        print(f"ERROR: {exc}", file=sys.stderr)
+        return 2
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
