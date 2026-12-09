@@ -1,0 +1,102 @@
+                for asset in assets:
+                    self.warn(f'Packed mapping source unavailable: {asset.output_path} ({asset.disc_path} block {asset.block})')
+                    skipped += 1
+                continue
+            start_sector, end_sector = range_info
+            parts: list[tuple[int, bytes]] = []
+            if any((asset.part != -2 for asset in assets)):
+                try:
+                    parts = unpack_archive_block(archive, start_sector, end_sector)
+                except ExtractionError as exc:
+                    for asset in assets:
+                        self.warn(f'Packed mapping could not unpack {asset.output_path}: {exc}')
+                        skipped += 1
+                    continue
+            for asset in assets:
+                if asset.part == -2:
+                    block_start = start_sector * 2048
+                    source_at = block_start + asset.offset
+                    payload = archive[source_at:source_at + asset.size]
+                else:
+                    part_index = 0 if asset.part < 0 else asset.part
+                    unpacked = next((data for part, data in parts if part == part_index), None)
+                    payload = unpacked[asset.offset:asset.offset + asset.size] if unpacked is not None else b''
+                if len(payload) != asset.size:
+                    self.warn(f'Packed mapping range is unavailable: {asset.output_path}')
+                    skipped += 1
+                    continue
+                actual = zlib.crc32(payload) & 4294967295
+                if actual != asset.crc32:
+                    self.warn(f'Packed CRC mismatch for {asset.output_path}: expected {asset.crc32:08X}, got {actual:08X}')
+                    skipped += 1
+                    continue
+                rel = mapped_pc_path(asset.output_path)
+                target = safe_output_path(self.output, rel)
+                if target.exists() and target.read_bytes() == payload:
+                    continue
+                if target.exists():
+                    variant_rel = f'assets/pc_variants/{Path(asset.disc_path).stem}/block{asset.block:03d}_part{asset.part}_{Path(asset.output_path).name}'
+                    write_bytes(safe_output_path(self.output, variant_rel), payload)
+                    rel = variant_rel
+                else:
+                    write_bytes(target, payload)
+                self.manifest['mapped_assets'].append({'output_path': rel, 'disc_path': asset.disc_path, 'block': asset.block, 'part': asset.part, 'offset': asset.offset, 'size': asset.size, 'crc32': f'{actual:08X}', 'status': 'ok'})
+                copied += 1
+            del parts
+        self.manifest['counts']['packed_pc_assets'] = copied
+        self.manifest['counts']['packed_pc_assets_skipped'] = skipped
+        self.manifest['counts']['packed_blocks_unpacked'] = unpacked_block_count
+        self.manifest['counts']['packed_tim_pngs'] = packed_image_count
+        print(f'      unpacked {unpacked_block_count} blocks; extracted {copied} mapped packed assets; skipped {skipped}')
+
+    def write_reports(self) -> None:
+        self.output.mkdir(parents=True, exist_ok=True)
+        manifest_path = self.output / 'extraction_manifest.json'
+        manifest_path.write_text(json.dumps(self.manifest, indent=2, ensure_ascii=False), encoding='utf-8')
+        image_rows = self.manifest['images']
+        with (self.output / 'image_index.csv').open('w', newline='', encoding='utf-8-sig') as handle:
+            if image_rows:
+                writer = csv.DictWriter(handle, fieldnames=sorted({k for row in image_rows for k in row.keys()}))
+                writer.writeheader()
+                writer.writerows(image_rows)
+        mapped_rows = self.manifest['mapped_assets']
+        with (self.output / 'asset_index.csv').open('w', newline='', encoding='utf-8-sig') as handle:
+            if mapped_rows:
+                writer = csv.DictWriter(handle, fieldnames=sorted({k for row in mapped_rows for k in row.keys()}))
+                writer.writeheader()
+                writer.writerows(mapped_rows)
+        readme = "# Extracted Resident Evil Survivor assets\n\n- 'raw_disc/': original files preserved with their disc paths.\n- 'assets/pc/': files unpacked to the PC asset names recorded by RESPeCt.\n- 'assets/pc_variants/': conflicting table variants preserved separately.\n- 'images/pc/': named TIM conversions (including MAPTIM map images).\n- 'images/disc/': all standalone TIM pictures found in raw disc files.\n- 'images/BIGTIM/': numbered aliases for BIGTIM.BIN's first 64 TIM pictures.\n- 'images/HMD/': textures embedded as HMD image primitives (doors and rooms).\n- 'images/packed/': TIMs found inside decompressed OBJ.DAT / EV_OBJ.DAT / ITEMDAT.DAT blocks.\n- 'extraction_manifest.json', 'image_index.csv', 'asset_index.csv': machine-readable inventories.\n\nHMD/door '.BIN' files and STR streams remain available in raw/asset form. This tool does not yet convert HMD geometry/animation, decode movie frames, or turn XA/VAG sound into WAV.\n"
+        (self.output / 'README.txt').write_text(readme, encoding='utf-8')
+
+    def run(self) -> dict:
+        disc_entries = parse_disc_table(self.tables['disc'])
+        self.disc_entries = disc_entries
+        pc_assets = parse_asset_table(self.tables['pc'])
+        bmp_assets = parse_asset_table(self.tables['bmp'])
+        packed_assets = parse_packed_table(self.tables['packed'])
+        selected_disc_entries = [e for e in disc_entries if not self.source_filter or e.path.upper().startswith(self.source_filter + '/')]
+        self.extract_raw_disc(selected_disc_entries)
+        self.extract_mapped_assets(pc_assets)
+        self.extract_mapped_bmp_images(bmp_assets)
+        self.extract_generic_tim_images(selected_disc_entries)
+        self.extract_packed_archives(packed_assets)
+        hmd_paths = [asset.output_path for asset in pc_assets] + [asset.output_path for asset in packed_assets]
+        self.extract_hmd_images(hmd_paths)
+        self.write_reports()
+        return self.manifest
+
+def build_arg_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(description="Extract Resident Evil Survivor PS1 assets using RESPeCt's verified tables.")
+    parser.add_argument('--source', required=True, type=Path, help='Extracted disc root (contains root files and B/M/X), or a partial folder such as B/.')
+    parser.add_argument('--output', type=Path, default=Path('./survivor_extracted'), help='Output directory (default: ./survivor_extracted).')
+    parser.add_argument('--tables-dir', type=Path, default=DEFAULT_DISC_TABLE.parent, help="Directory containing disc_ids.h; default is this repository's port/src.")
+    parser.add_argument('--include-dummy', action='store_true', help='Also preserve ZNULL.DAT (documented by the user as a dummy file).')
+    return parser
+
+def main(argv: Optional[list[str]]=None) -> int:
+    args = build_arg_parser().parse_args(argv)
+    tables_dir = args.tables_dir.resolve()
+    tables = {'disc': tables_dir / 'disc_ids.h', 'pc': tables_dir / 'mods' / 'tables' / 'modfs_pc.h', 'bmp': tables_dir / 'mods' / 'tables' / 'modfs_bmp.h', 'packed': tables_dir / 'mods' / 'tables' / 'modfs_pack.h'}
+    missing = [str(path) for path in tables.values() if not path.is_file()]
+    if missing:
+        print('ERROR: Missing RESPeCt table(s):\n  ' + '\n  '.join(missing), file=sys.stderr)
