@@ -1,0 +1,131 @@
+                    self.manifest['images'].append(result)
+                    total += result['status'] == 'ok'
+                if entry.path.upper() == 'B/BIGTIM.BIN' and bigtim_index < 64:
+                    alias = safe_output_path(self.output / 'images' / 'BIGTIM', f'{bigtim_index:02d}.png')
+                    alias_results = export_tim_images(tim, alias)
+                    for result in alias_results:
+                        result.update({'source': entry.path, 'offset': offset, 'alias': 'BIGTIM'})
+                        self.manifest['images'].append(result)
+                        total += result['status'] == 'ok'
+                    bigtim_index += 1
+            if found:
+                print(f'      {entry.path}: {len(found)} TIM image(s)')
+        self.manifest['tim_images_by_file'] = {path: count for path, count in sorted(self.tim_count_by_disc.items())}
+        self.manifest['counts']['generic_tim_images'] = total
+        self.manifest['counts']['bigtim_numbered_images'] = bigtim_index
+        print(f'      wrote {total} PNG variants ({bigtim_index} BIGTIM aliases)')
+
+    def extract_hmd_images(self, hmd_paths: list[str]) -> None:
+        print('[5/5] Extracting image primitives embedded in mapped HMD files...')
+        hmd_assets = [path for path in hmd_paths if Path(path).suffix.lower() == '.hmd']
+        if not hmd_assets:
+            self.manifest['counts']['hmd_embedded_images'] = 0
+            print('      no mapped HMD files in the selected source set')
+            return
+        try:
+            from export_stage_rooms import parse_hmd_images, export_image
+        except Exception as exc:
+            self.warn(f'HMD PNG extraction unavailable (could not import stage exporter): {exc}')
+            return
+        extracted = 0
+        checked: set[str] = set()
+        for asset_path in hmd_assets:
+            rel = mapped_pc_path(asset_path)
+            if rel in checked:
+                continue
+            checked.add(rel)
+            hmd_path = safe_output_path(self.output, rel)
+            if not hmd_path.exists():
+                continue
+            data = hmd_path.read_bytes()
+            try:
+                entries = parse_hmd_images(data)
+            except Exception as exc:
+                self.warn(f'Could not scan HMD images in {asset_path}: {exc}')
+                continue
+            for entry in entries:
+                palette_rows = entry.clut_h if entry.has_clut else 1
+                for palette in range(palette_rows):
+                    suffix = f'_pal{palette:02d}' if entry.has_clut else ''
+                    hmd_path = PurePosixPath(asset_path)
+                    image_rel = f'images/HMD/{hmd_path.parent}/{hmd_path.stem}/{entry.index:03d}{suffix}.png'
+                    image_path = safe_output_path(self.output, image_rel)
+                    try:
+                        width, height = export_image(data, entry, palette, image_path)
+                        self.manifest['images'].append({'path': str(image_path), 'source': asset_path, 'kind': 'HMD image primitive', 'index': entry.index, 'palette': palette, 'width': width, 'height': height, 'status': 'ok'})
+                        extracted += 1
+                    except Exception as exc:
+                        self.warn(f'Could not export {asset_path} HMD image {entry.index} palette {palette}: {exc}')
+        self.manifest['counts']['hmd_embedded_images'] = extracted
+        print(f'      wrote {extracted} HMD texture PNGs')
+
+    def extract_packed_archives(self, packed_assets: list[PackedAsset]) -> None:
+        print('[extra] Unpacking OBJ.DAT / EV_OBJ.DAT / ITEMDAT.DAT blocks...')
+        if self.source_filter:
+            print(f'      skipped: source is only {self.source_filter}/; packed root archives are outside this input scope')
+            return
+        test_entry = next((e for e in self.disc_entries if e.path.upper() == 'TEST.BIN'), None)
+        if not test_entry:
+            self.warn('TEST.BIN is unavailable: cannot resolve packed archive block tables')
+            return
+        test = self.load_disc_file(test_entry)
+        if test is None:
+            self.warn('TEST.BIN is missing or short: packed archives skipped')
+            return
+        needed_archives = tuple(ARCHIVE_TABLES)
+        archive_data: dict[str, bytes] = {}
+        for name in needed_archives:
+            ent = next((e for e in self.disc_entries if e.path.upper() == name), None)
+            if ent:
+                raw = self.load_disc_file(ent)
+                if raw is not None:
+                    archive_data[name] = raw
+        block_ranges: dict[tuple[str, int], tuple[int, int]] = {}
+        unpacked_block_count = 0
+        packed_image_count = 0
+        for name, archive in archive_data.items():
+            table_offset = ARCHIVE_TABLES[name] - TEST_BASE
+            if table_offset < 0 or table_offset + 8 > len(test):
+                self.warn(f'{name}: block table address is outside TEST.BIN')
+                continue
+            sectors = (len(archive) + 2047) // 2048
+            for block in range(4096):
+                at = table_offset + block * 4
+                if at + 8 > len(test):
+                    break
+                start, end = (read_u32(test, at), read_u32(test, at + 4))
+                if end < start or end > sectors:
+                    break
+                if end == start:
+                    continue
+                block_ranges[name, block] = (start, end)
+                try:
+                    parts = unpack_archive_block(archive, start, end)
+                except ExtractionError as exc:
+                    self.warn(f'{name} block {block}: {exc}')
+                    continue
+                unpacked_block_count += 1
+                block_tim_count = 0
+                for part, unpacked in parts:
+                    found = scan_tim_images(unpacked)
+                    block_tim_count += len(found)
+                    for index, (offset, length) in enumerate(found):
+                        tim = unpacked[offset:offset + length]
+                        rel = f'images/packed/{name}/{block:03d}-{part}/{index:03d}.png'
+                        results = export_tim_images(tim, safe_output_path(self.output, rel))
+                        for result in results:
+                            result.update({'source': name, 'block': block, 'part': part, 'offset': offset, 'tim_length': length})
+                            self.manifest['images'].append(result)
+                            packed_image_count += result['status'] == 'ok'
+                self.manifest['packed_blocks'].append({'archive': name, 'block': block, 'start_sector': start, 'end_sector': end, 'parts': [part for part, _ in parts], 'tim_images': block_tim_count})
+                del parts
+        assets_by_block: dict[tuple[str, int], list[PackedAsset]] = {}
+        for asset in packed_assets:
+            if self.source_filter and (not asset.disc_path.upper().startswith(self.source_filter + '/')):
+                continue
+            assets_by_block.setdefault((asset.disc_path.upper(), asset.block), []).append(asset)
+        copied = skipped = 0
+        for (disc_name, block), assets in assets_by_block.items():
+            archive = archive_data.get(disc_name)
+            range_info = block_ranges.get((disc_name, block))
+            if archive is None or range_info is None:
