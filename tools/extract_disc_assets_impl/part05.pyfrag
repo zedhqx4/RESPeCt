@@ -1,0 +1,16 @@
+        return 2
+    try:
+        extractor = Extractor(args.source.resolve(), args.output.resolve(), tables, args.include_dummy)
+        manifest = extractor.run()
+    except (ExtractionError, OSError, ValueError) as exc:
+        print(f'ERROR: {exc}', file=sys.stderr)
+        return 1
+    counts = manifest.get('counts', {})
+    print('\nExtraction finished.')
+    for key, value in counts.items():
+        print(f'  {key}: {value}')
+    print(f"  warnings: {len(manifest['warnings'])}")
+    print(f'  output: {args.output.resolve()}')
+    return 0 if not manifest['warnings'] else 3
+if __name__ == '__main__':
+    raise SystemExit(main())
