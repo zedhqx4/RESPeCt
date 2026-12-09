@@ -281,10 +281,11 @@ def parse_primitive_groups(data: bytes, sections: list[list[int]]) -> tuple[list
 
 
 def parse_hmd_images(data: bytes) -> list[ImageEntry]:
-    """Port of modfs_pictures.inc's HMD image-primitive table scan."""
+    """Port of modfs_pictures.inc's scan of all HMD image primitives."""
     entries: list[ImageEntry] = []
     n = len(data)
-    for off in range(12, n - 8, 4):
+    off = 12
+    while off + 8 <= n:
         raw_type = u32(data, off)
         count_word = u32(data, off + 4)
         count = (count_word >> 16) & 0x7FFF
@@ -295,6 +296,7 @@ def parse_hmd_images(data: bytes) -> list[ImageEntry]:
                 not (count_word & 0x80000000) or
                 not 1 <= count <= 1024 or
                 off + 8 + count * per_entry > n):
+            off += 4
             continue
         header_word_offset = u32(data, off - 8)
         found = False
@@ -316,6 +318,7 @@ def parse_hmd_images(data: bytes) -> list[ImageEntry]:
             if found:
                 break
         if not found:
+            off += 4
             continue
         first_index = len(entries)
         valid = True
@@ -341,8 +344,10 @@ def parse_hmd_images(data: bytes) -> list[ImageEntry]:
                                       cx, cy, cw, ch, clut_offset, has_clut))
         if not valid:
             del entries[first_index:]
+            off += 4
         else:
-            break
+            # Keep scanning: some HMDs contain more than one image primitive block.
+            off += 8 + count * per_entry
     return entries
 
 
@@ -475,11 +480,7 @@ def parse_polygons(data: bytes, groups: list[PrimitiveGroup], sections: list[lis
 def parse_hmd(filename: str, data: bytes) -> HmdModel:
     sections = parse_pointer_sections(data)
     groups, unsupported_groups = parse_primitive_groups(data, sections)
-    if len(sections) < 2:
-        raise ValueError(f"{filename}: no HMD texture/image sections")
     images = parse_hmd_images(data)
-    if not images:
-        raise ValueError(f"{filename}: no embedded HMD image primitives found")
     polygons_by_group, vertices = parse_polygons(data, groups, sections)
     return HmdModel(filename, data, sections, groups, unsupported_groups,
                     vertices, images, polygons_by_group)
