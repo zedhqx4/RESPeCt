@@ -140,8 +140,7 @@ The helper looks for the bundled sample at
 320 updates, and uses a 640x480 render size so the 4:3 projection is preserved
 at double the game's 320x240 viewport resolution.
 
-The checked-in GLB is a camera-bearing DOOR_00 scene sample. Build a separate
-GLB for every HMD entry after extraction:
+The checked-in DOOR_00 GLB under `tools/examples` is a legacy Empty-based camera sample; it is not used by the current skeletal batch builder. Build a separate skeletal GLB for every HMD entry after extraction:
 
 ```powershell
 py tools\build_door_glbs.py .\door_export --output-root .\door_glb_export
@@ -149,17 +148,16 @@ py tools\build_door_glbs.py .\door_export --output-root .\door_glb_export
 
 The output for each independent door entity is
 `DOOR_XX/scene/DOOR_XX.glb`. Use `--door XX` (repeatable) to select entries.
-By default, DOOR_00 reuses the checked-in camera-bearing reference scene;
-`--no-reference-door-00` forces it through the generic builder.
+All entries, including DOOR_00, are built by the skeletal builder. The legacy Empty-based sample is not used.
 
-The builder keeps the one-entity/one-clip rule: every HMD entry produces its
+All exported geometry, node translations, animation translations and inverse-bind translations use **centimeters** (`1 PS1 source unit = 0.1 cm`). This is an engine-target convention rather than glTF's usual meter convention. Set the UE 4.23 glTF importer's `MeshScaleRatio` / import scale to **1.0**, not 100; applying the usual meter-to-centimeter factor again makes the asset 100 times too large. Blender receives the numerical centimeter coordinates directly, so no extra ×100 object scale is needed.\n\nThe builder keeps the one-entity/one-clip rule: every HMD entry produces its
 own GLB, and the rigid-part tracks from that HMD are synchronized in its one
 `OpenDoor` clip. It never combines opposite-side HMD entries, even when they
 share a BIN. OBJ V coordinates are converted to glTF T coordinates once
 (`T = 1 - V`). Doors without a complete texture association use the complete
 geometry-only OBJ rather than guessed UVs.
 
-## FIX camera calibration for DOOR_00
+## Procedural camera anchor for DOOR_00\n\n`FIXCameraAnchor_Node_61` is a neutral animated skeleton bone. The GLB does not contain a glTF Camera or CineCamera object. In UE 4.23, create a regular `UCameraComponent` / Camera Component and attach it to the SkeletalMeshComponent using the `FIXCameraAnchor_Node_61` socket. Keep relative scale at `(1,1,1)` and set the component's relative rotation to `(Roll=0, Pitch=0, Yaw=270)`. The 270-degree correction belongs to the camera component, not the bone: the bone remains the PS1 camera path anchor. The skeletal mesh's `OpenDoor` animation drives this bone, so the component follows it during runtime without Sequencer. Use `Play Animation` / `PlayAnimation` on the SkeletalMeshComponent to trigger the door procedurally.\n\n## FIX camera calibration for DOOR_00
 
 The HMD does not store a physical sensor size or focal length. It stores a GTE
 projection distance of `400`, applied by `n_gs_ScreenBlock()` through
