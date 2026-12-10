@@ -184,7 +184,7 @@ class DoorGlbBuilderTests(unittest.TestCase):
             (geo/"DOOR_3A_geometry.obj").write_text(
                 "v 0 0 0\nv 1 0 0\nv 0 1 0\no DOOR_3A_Block_01_Node_1\nf 1 2 3\n",encoding="utf-8")
             manifest={"geometry":{"model_blocks":[{"block_index":1,"coordinate_node_word_offset":1}]}}
-            anim={"track_count":0,"coordinate_nodes":[],"tracks":[]}
+            anim={"track_count":1,"coordinate_nodes":[coordinate(1)],"tracks":[track(0,1)]}
             (root/"manifest.json").write_text(json.dumps(manifest),encoding="utf-8")
             (root/"animation.json").write_text(json.dumps(anim),encoding="utf-8")
             out=Path(td)/"DOOR_3A.glb"; result=builder.build_one(root,out); doc,_=read_glb(out)
