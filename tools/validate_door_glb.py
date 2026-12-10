@@ -286,7 +286,25 @@ def validate(document: dict[str, Any], binary: bytes, raw: bytes,
                 and "skin" not in parent_node
             )
 
+    extras = document.get('extras', {})
+    unit_system = extras.get('unitSystem')
+    ue_mesh_scale_ratio = extras.get('ueMeshScaleRatio')
+    camera_rig = extras.get('cameraRig')
+    if unit_system == 'centimeters' and ue_mesh_scale_ratio != 1.0:
+        fail('Centimeter GLB must declare Unreal MeshScaleRatio=1.0')
+    if camera_rig:
+        if document.get('cameras'):
+            fail('Procedural camera-rig GLB must use a bone anchor, not a glTF camera object')
+        anchor_name = camera_rig.get('anchorBone')
+        anchor_index = next((i for i, n in enumerate(nodes) if n.get('name') == anchor_name), None)
+        if anchor_index is None:
+            fail('Camera rig anchor bone is missing from the node hierarchy')
+        if not any(anchor_index in skin.get('joints', []) for skin in skins):
+            fail('Camera rig anchor is not a joint in the skeletal mesh')
     return {
+        "unit_system": unit_system,
+        "ue_mesh_scale_ratio": ue_mesh_scale_ratio,
+        "camera_rig": camera_rig,
         "glb_header_valid": True,
         "gltf_version": document["asset"]["version"],
         "glb_bytes": len(raw),
