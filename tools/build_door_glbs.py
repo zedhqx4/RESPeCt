@@ -2,7 +2,6 @@
 """Build independent glTF 2.0 scenes for RESpeCt door HMD entries."""
 import argparse
 import json
-import shutil
 from pathlib import Path
 
 from door_glb_scene import build_one
@@ -15,7 +14,7 @@ def main():
     p.add_argument("export_root", type=Path)
     p.add_argument("--output-root", type=Path)
     p.add_argument("--door", action="append", default=[])
-    p.add_argument("--no-reference-door-00", action="store_true")
+    p.add_argument("--no-reference-door-00", action="store_true", help=argparse.SUPPRESS)  # legacy no-op
     p.add_argument("--report", type=Path)
     a = p.parse_args()
     root = a.export_root.resolve()
@@ -30,7 +29,6 @@ def main():
         "animation_policy": "One independent GLB entity per DOOR_XX HMD entry. All its component tracks are synchronized in one OpenDoor clip; separate HMD entries are never merged.",
         "uv_policy": "Convert OBJ V to glTF T once using T=1-V.",
     }
-    ref = Path(__file__).resolve().parent / "examples" / "doors" / "DOOR_00" / "DOOR_00.glb"
     for door in ids:
         folder = root / f"DOOR_{door}"
         dst = out / f"DOOR_{door}" / "scene" / f"DOOR_{door}.glb"
@@ -65,6 +63,9 @@ def main():
                 "expected_triangle_count": expected_triangles,
                 "animation_count": validation["animation_count"],
                 "animation_channel_count": validation["animation_channel_count"],
+                "skin_count": validation["skin_count"],
+                "joint_count": validation["joint_count"],
+                "skinned_mesh_node_count": validation["skinned_mesh_node_count"],
                 "point_cloud_fallback": False,
                 "sha256": validation["sha256"],
             }
