@@ -26,7 +26,7 @@ def main():
            if a.door else sorted(x.name[5:] for x in root.glob("DOOR_*") if x.is_dir()))
     report = {
         "doors_requested": len(ids), "doors_built": 0, "errors": [], "doors": [],
-        "qa_policy": "Every GLB must contain surface triangles matching the manifest, exactly one OpenDoor clip, no non-triangle primitives, and no vertex-cloud fallback.",
+        "qa_policy": "Every GLB must contain surface triangles matching the manifest, a valid skin with rigid per-block weights, exactly one OpenDoor clip, no non-triangle primitives, and no vertex-cloud fallback.",
         "animation_policy": "One independent GLB entity per DOOR_XX HMD entry. All its component tracks are synchronized in one OpenDoor clip; separate HMD entries are never merged.",
         "uv_policy": "Convert OBJ V to glTF T once using T=1-V.",
     }
@@ -51,13 +51,9 @@ def main():
             ))
             if expected_triangles <= 0:
                 raise ValueError("manifest reports zero expected surface triangles")
-            if door == "00" and not a.no_reference_door_00 and ref.is_file():
-                dst.parent.mkdir(parents=True, exist_ok=True)
-                shutil.copy2(ref, dst)
-                result = {"door_id": door, "path": str(dst), "reference_scene": True,
-                          "bytes": dst.stat().st_size}
-            else:
-                result = build_one(folder, dst)
+            # Always build the skeletal variant. The checked-in DOOR_00
+            # scene is a legacy Empty-based reference and must not bypass skinning.
+            result = build_one(folder, dst)
             raw = dst.read_bytes()
             gltf, binary = validate_door_glb.parse_glb(dst)
             validation = validate_door_glb.validate(
