@@ -66,6 +66,7 @@ def main():
                 "animation_count": validation["animation_count"],
                 "animation_channel_count": validation["animation_channel_count"],
                 "skin_count": validation["skin_count"],
+                "skin_bind_max_matrix_error": validation["skin_bind_max_matrix_error"],
                 "joint_count": validation["joint_count"],
                 "skinned_mesh_node_count": validation["skinned_mesh_node_count"],
                 "unit_system": validation.get("unit_system"),
