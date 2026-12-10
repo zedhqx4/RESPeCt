@@ -182,8 +182,8 @@ def build_one(folder, outpath):
     buf = Buffer()
     # A glTF skin is the portable representation Unreal can recognize as a
     # skeletal asset: coordinate nodes become joints, rigid model blocks are
-    # weighted 100% to their owning joint, and inverse bind matrices preserve
-    # each block's original local-space placement.
+    # weighted 100% to their owning joint. Vertices are baked to armature-root
+    # space and inverse bind matrices restore each joint's original bind pose.
     joint_offsets = sorted(coords)
     # One common root keeps independent coordinate branches in one skeleton.
     joint_nodes = [0] + [nodeidx[off] for off in joint_offsets]
