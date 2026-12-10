@@ -122,8 +122,8 @@ class DoorGlbBuilderTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as td:
             root=Path(td)/'DOOR_19'; geo=root/'geometry'; geo.mkdir(parents=True)
             (geo/'DOOR_19_textured.obj').write_text(
-                'v 10 0 0\\nv 20 0 0\\nv 10 10 0\\nvt 0 0\\nvt 1 0\\nvt 0 1\\n'
-                'o DOOR_19_Block_01_Node_1\\nf 1/1 2/2 3/3\\n', encoding='utf-8')
+                'v 10 0 0\nv 20 0 0\nv 10 10 0\nvt 0 0\nvt 1 0\nvt 0 1\n'
+                'o DOOR_19_Block_01_Node_1\nf 1/1 2/2 3/3\n', encoding='utf-8')
             (geo/'DOOR_19.mtl').write_text('', encoding='utf-8')
             coord=coordinate(1)
             coord['initial_transform_raw']['translation_s32']=[100,200,0]
@@ -160,8 +160,8 @@ class DoorGlbBuilderTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as td:
             root=Path(td)/'DOOR_00'; geo=root/'geometry'; geo.mkdir(parents=True)
             (geo/'DOOR_00_textured.obj').write_text(
-                'v 0 0 0\\nv 10 0 0\\nv 0 10 0\\nvt 0 0\\nvt 1 0\\nvt 0 1\\n'
-                'o DOOR_00_Block_01_Node_1\\nf 1/1 2/2 3/3\\n',encoding='utf-8')
+                'v 0 0 0\nv 10 0 0\nv 0 10 0\nvt 0 0\nvt 1 0\nvt 0 1\n'
+                'o DOOR_00_Block_01_Node_1\nf 1/1 2/2 3/3\n',encoding='utf-8')
             (geo/'DOOR_00.mtl').write_text('',encoding='utf-8')
             camera=coordinate(61)
             manifest={'geometry':{'expected_triangles_from_primitives':1,
