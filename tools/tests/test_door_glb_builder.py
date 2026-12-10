@@ -118,6 +118,66 @@ class DoorGlbBuilderTests(unittest.TestCase):
                     self.assertIn("JOINTS_0", primitive["attributes"])
                     self.assertIn("WEIGHTS_0", primitive["attributes"])
 
+    def test_vertices_and_binds_are_exported_in_centimeter_root_space(self):
+        with tempfile.TemporaryDirectory() as td:
+            root=Path(td)/'DOOR_19'; geo=root/'geometry'; geo.mkdir(parents=True)
+            (geo/'DOOR_19_textured.obj').write_text(
+                'v 10 0 0\\nv 20 0 0\\nv 10 10 0\\nvt 0 0\\nvt 1 0\\nvt 0 1\\n'
+                'o DOOR_19_Block_01_Node_1\\nf 1/1 2/2 3/3\\n', encoding='utf-8')
+            (geo/'DOOR_19.mtl').write_text('', encoding='utf-8')
+            coord=coordinate(1)
+            coord['initial_transform_raw']['translation_s32']=[100,200,0]
+            tr=track(0,1)
+            tr['keys'][0]['translation_raw']=[100,200,0]
+            tr['keys'][1]['translation_raw']=[200,200,0]
+            manifest={'geometry':{'expected_triangles_from_primitives':1,
+                'model_blocks':[{'block_index':1,'coordinate_node_word_offset':1}]}}
+            anim={'track_count':1,'coordinate_nodes':[coord],'tracks':[tr]}
+            (root/'manifest.json').write_text(json.dumps(manifest),encoding='utf-8')
+            (root/'animation.json').write_text(json.dumps(anim),encoding='utf-8')
+            out=Path(td)/'DOOR_19.glb'; builder.build_one(root,out); doc,binary=read_glb(out)
+            self.assertEqual(doc['extras']['unitSystem'],'centimeters')
+            self.assertEqual(doc['extras']['ueMeshScaleRatio'],1.0)
+            node=next(n for n in doc['nodes'] if n.get('name')=='Coordinate_Node_1')
+            self.assertEqual(node['translation'],[10.0,-20.0,0.0])
+            prim=doc['meshes'][0]['primitives'][0]
+            pos_acc=doc['accessors'][prim['attributes']['POSITION']]
+            pos_view=doc['bufferViews'][pos_acc['bufferView']]
+            pos_off=pos_view.get('byteOffset',0)+pos_acc.get('byteOffset',0)
+            first=struct.unpack_from('<3f',binary,pos_off)
+            self.assertAlmostEqual(first[0],11.0,places=5)
+            self.assertAlmostEqual(first[1],-20.0,places=5)
+            skin=doc['skins'][0]
+            ibm_acc=doc['accessors'][skin['inverseBindMatrices']]
+            ibm_view=doc['bufferViews'][ibm_acc['bufferView']]
+            ibm_off=ibm_view.get('byteOffset',0)+ibm_acc.get('byteOffset',0)
+            # Column-major inverse bind for the translated joint has -10,+20 cm.
+            ibm=struct.unpack_from('<16f',binary,ibm_off+64)
+            self.assertAlmostEqual(ibm[12],-10.0,places=5)
+            self.assertAlmostEqual(ibm[13],20.0,places=5)
+
+    def test_door00_camera_is_a_neutral_bone_anchor_for_regular_camera_component(self):
+        with tempfile.TemporaryDirectory() as td:
+            root=Path(td)/'DOOR_00'; geo=root/'geometry'; geo.mkdir(parents=True)
+            (geo/'DOOR_00_textured.obj').write_text(
+                'v 0 0 0\\nv 10 0 0\\nv 0 10 0\\nvt 0 0\\nvt 1 0\\nvt 0 1\\n'
+                'o DOOR_00_Block_01_Node_1\\nf 1/1 2/2 3/3\\n',encoding='utf-8')
+            (geo/'DOOR_00.mtl').write_text('',encoding='utf-8')
+            camera=coordinate(61)
+            manifest={'geometry':{'expected_triangles_from_primitives':1,
+                'model_blocks':[{'block_index':1,'coordinate_node_word_offset':1}]}}
+            anim={'track_count':2,'coordinate_nodes':[coordinate(1),camera],
+                  'tracks':[track(0,1),track(1,61)]}
+            (root/'manifest.json').write_text(json.dumps(manifest),encoding='utf-8')
+            (root/'animation.json').write_text(json.dumps(anim),encoding='utf-8')
+            out=Path(td)/'DOOR_00.glb'; builder.build_one(root,out); doc,_=read_glb(out)
+            anchor=next(n for n in doc['nodes'] if n.get('name')=='FIXCameraAnchor_Node_61')
+            self.assertEqual(anchor.get('rotation',[0,0,0,1]),[0.0,0.0,0.0,1.0])
+            self.assertFalse(doc.get('cameras'))
+            self.assertEqual(doc['extras']['cameraRig']['cameraComponent'],'UCameraComponent')
+            self.assertEqual(doc['extras']['cameraRig']['relativeRotationUnrealDegrees'],[0.0,0.0,270.0])
+            self.assertEqual(doc['extras']['cameraRig']['relativeScale'],[1.0,1.0,1.0])
+
     def test_geometry_only_obj_is_supported_without_fake_textures(self):
         with tempfile.TemporaryDirectory() as td:
             root=Path(td)/"DOOR_3A"; geo=root/"geometry"; geo.mkdir(parents=True)
