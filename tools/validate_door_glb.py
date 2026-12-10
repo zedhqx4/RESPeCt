@@ -188,7 +188,7 @@ def validate(document: dict[str, Any], binary: bytes, raw: bytes,
         if "inverseBindMatrices" not in skin:
             fail(f"Skin {skin_index} has no inverseBindMatrices")
         ibm = require_index(skin["inverseBindMatrices"], accessors, "inverseBindMatrices")
-        if ibm.get("type") != "MAT4" or ibm.get("count") != len(joints):
+        if ibm.get("type") != "MAT4" or ibm.get("componentType") != 5126 or ibm.get("count") != len(joints):
             fail(f"Skin {skin_index} inverseBindMatrices count/type mismatch")
     skinned_mesh_nodes = 0
     for node_index, node in enumerate(nodes):
@@ -206,7 +206,8 @@ def validate(document: dict[str, Any], binary: bytes, raw: bytes,
                 fail(f"Mesh node {node_index} primitive lacks JOINTS_0/WEIGHTS_0")
             ja = require_index(attrs["JOINTS_0"], accessors, "JOINTS_0")
             wa = require_index(attrs["WEIGHTS_0"], accessors, "WEIGHTS_0")
-            if ja.get("type") != "VEC4" or ja.get("componentType") != 5123 or ja.get("count") != wa.get("count") or wa.get("type") != "VEC4":
+            pos = require_index(attrs.get("POSITION"), accessors, "POSITION")
+            if ja.get("type") != "VEC4" or ja.get("componentType") != 5123 or ja.get("count") != wa.get("count") or ja.get("count") != pos.get("count") or wa.get("type") != "VEC4" or wa.get("componentType") != 5126:
                 fail(f"Mesh node {node_index} has incompatible joint/weight accessors")
             jview = require_index(ja.get("bufferView"), buffer_views, "JOINTS_0 bufferView")
             wview = require_index(wa.get("bufferView"), buffer_views, "WEIGHTS_0 bufferView")
@@ -217,8 +218,8 @@ def validate(document: dict[str, Any], binary: bytes, raw: bytes,
                 weight_row = struct.unpack_from("<4f", binary, wstart + vertex * 16)
                 if any(j >= len(joints) for j in joint_row):
                     fail(f"Mesh node {node_index} has a joint index outside its skin")
-                if abs(sum(weight_row) - 1.0) > 1e-4:
-                    fail(f"Mesh node {node_index} has weights that do not sum to one")
+                if any(weight < -1e-6 for weight in weight_row) or abs(sum(weight_row) - 1.0) > 1e-4:
+                    fail(f"Mesh node {node_index} has invalid weights (negative or not normalized)")
     if skinned_mesh_nodes == 0:
         fail("Door GLB has no skinned mesh nodes")
 
