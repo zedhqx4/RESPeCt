@@ -42,6 +42,57 @@ def sample_track(track):
     return (frames, ts, qs, looping)
 
 
+
+def _mat4_from_trs(translation, quaternion):
+    x, y, z, w = quaternion
+    xx, yy, zz = x*x, y*y, z*z
+    xy, xz, yz = x*y, x*z, y*z
+    wx, wy, wz = w*x, w*y, w*z
+    return [
+        [1-2*(yy+zz), 2*(xy-wz), 2*(xz+wy), translation[0]],
+        [2*(xy+wz), 1-2*(xx+zz), 2*(yz-wx), translation[1]],
+        [2*(xz-wy), 2*(yz+wx), 1-2*(xx+yy), translation[2]],
+        [0.0, 0.0, 0.0, 1.0],
+    ]
+
+
+def _mat4_mul(a, b):
+    return [[sum(a[r][k] * b[k][col] for k in range(4))
+             for col in range(4)] for r in range(4)]
+
+
+def _inverse_rigid(m):
+    # Coordinate-node transforms are rigid (rotation + translation), no scale.
+    out = [[m[c][r] if r < 3 and c < 3 else 0.0
+            for c in range(4)] for r in range(4)]
+    out[3] = [0.0, 0.0, 0.0, 1.0]
+    for r in range(3):
+        out[r][3] = -sum(out[r][k] * m[k][3] for k in range(3))
+    return out
+
+
+def _gltf_mat4_column_major(m):
+    return [m[r][c] for c in range(4) for r in range(4)]
+
+
+def _skin_bind_matrices(coords, nodeidx, doc):
+    globals_by_offset = {}
+    def global_for(offset):
+        if offset in globals_by_offset:
+            return globals_by_offset[offset]
+        node = coords[offset]
+        ni = nodeidx[offset]
+        local = _mat4_from_trs(doc["nodes"][ni].get("translation", [0, 0, 0]),
+                               doc["nodes"][ni].get("rotation", [0, 0, 0, 1]))
+        parent = node.get("parent_node_word_offset")
+        result = _mat4_mul(global_for(int(parent)), local) if parent is not None and int(parent) in coords else local
+        globals_by_offset[offset] = result
+        return result
+    offsets = sorted(coords)
+    matrices = [_gltf_mat4_column_major(_inverse_rigid(global_for(off))) for off in offsets]
+    return offsets, matrices
+
+
 def build_one(folder, outpath):
     door = folder.name[5:]
     manifest = json.loads((folder / 'manifest.json').read_text(encoding='utf-8'))
@@ -112,22 +163,41 @@ def build_one(folder, outpath):
             roots.append(nodeidx[off])
     doc['nodes'][0]['children'].extend(roots)
     buf = Buffer()
+    # A glTF skin is the portable representation Unreal can recognize as a
+    # skeletal asset: coordinate nodes become joints, rigid model blocks are
+    # weighted 100% to their owning joint, and inverse bind matrices preserve
+    # each block's original local-space placement.
+    joint_offsets, inverse_bind = _skin_bind_matrices(coords, nodeidx, doc)
+    joint_index = {off: i for i, off in enumerate(joint_offsets)}
+    ibm_accessor = buf.acc(inverse_bind, 'MAT4')
+    doc['skins'] = [{'name': f'DOOR_{door}_Skeleton',
+                     'inverseBindMatrices': ibm_accessor,
+                     'joints': [nodeidx[off] for off in joint_offsets]}]
     imagecache = {}
     texcache = {}
     matcache = {}
     built = set()
     for bi, no, o in parsed:
+        if no not in joint_index:
+            raise ValueError(f"DOOR_{door}: model block {bi} has no coordinate joint for node offset {no}")
         prim = mesh_primitives(o, verts, uvs, materials, buf, doc, imagecache, texcache, matcache)
         if not prim:
             continue
+        ji = joint_index[no]
+        for primitive in prim:
+            vertex_count = buf.accessors[primitive['attributes']['POSITION']]['count']
+            primitive['attributes']['JOINTS_0'] = buf.acc(
+                [[ji, 0, 0, 0] for _ in range(vertex_count)], 'VEC4',
+                ctype=5123, target=34962)
+            primitive['attributes']['WEIGHTS_0'] = buf.acc(
+                [[1.0, 0.0, 0.0, 0.0] for _ in range(vertex_count)], 'VEC4',
+                target=34962)
         mi = len(doc['meshes'])
         doc['meshes'].append({'name': f'ModelBlock_{bi:02d}', 'primitives': prim})
-        if no in nodeidx and 'mesh' not in doc['nodes'][nodeidx[no]]:
-            doc['nodes'][nodeidx[no]]['mesh'] = mi
-        else:
-            ni = len(doc['nodes'])
-            doc['nodes'].append({'name': f'ModelBlock_{bi:02d}_Node_{no}', 'mesh': mi})
-            doc['nodes'][nodeidx[no] if no in nodeidx else 0].setdefault('children', []).append(ni)
+        ni = len(doc['nodes'])
+        doc['nodes'].append({'name': f'ModelBlock_{bi:02d}_SkinnedMesh',
+                             'mesh': mi, 'skin': 0})
+        doc['nodes'][0].setdefault('children', []).append(ni)
         built.add(bi)
     # No point-cloud fallback: unsupported drawable descriptors stop the export
     # in the preflight above. Every model block must arrive as surface geometry.
