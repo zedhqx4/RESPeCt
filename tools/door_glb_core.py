@@ -13,7 +13,7 @@ import shutil
 import struct
 from pathlib import Path
 
-UNIT = 0.001
+UNIT = 0.1  # PS1 source units to centimeters (UE-native units)
 FPS = 30.0
 
 
@@ -126,7 +126,7 @@ def png_alpha(path):
     return len(h)>=26 and h[:8]==b"\x89PNG\r\n\x1a\n" and h[25] in (4,6)
 
 
-def mesh_primitives(obj, verts, uvs, materials, buf, doc, image_cache, tex_cache, mat_cache):
+def mesh_primitives(obj, verts, uvs, materials, buf, doc, image_cache, tex_cache, mat_cache, vertex_transform=None):
     out=[]
     for name,faces in obj["faces"].items():
         tex=materials.get(name,{}).get("texture") if name else None
@@ -155,7 +155,12 @@ def mesh_primitives(obj, verts, uvs, materials, buf, doc, image_cache, tex_cache
                     if ti is not None and not 0<=ti<len(uvs): raise ValueError("OBJ UV index out of range")
                     key=(vi,ti)
                     if key not in vmap:
-                        vmap[key]=len(pos); pos.append(tuple(x*UNIT for x in verts[vi]))
+                        vmap[key]=len(pos)
+                        point=[x*UNIT for x in verts[vi]]
+                        if vertex_transform is not None:
+                            point=[sum(vertex_transform[r][k]*point[k] for k in range(3))
+                                   + vertex_transform[r][3] for r in range(3)]
+                        pos.append(tuple(point))
                         uvout.append((0,0) if ti is None else (uvs[ti][0],obj_v_to_gltf(uvs[ti][1])))
                         norms.append([0.0,0.0,0.0])
                     idx=vmap[key]; ids.append(idx); pts.append(pos[idx])
