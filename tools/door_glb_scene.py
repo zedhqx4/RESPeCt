@@ -126,6 +126,13 @@ def build_one(folder, outpath):
     if not expected_triangles:
         expected_triangles = source_obj_triangles
     doc = {'asset': {'version': '2.0', 'generator': 'RESPeCt door GLB builder'}, 'scene': 0, 'scenes': [{'name': f'DOOR_{door}', 'nodes': [0]}], 'nodes': [{'name': f'DOOR_{door}_Root', 'children': []}], 'meshes': [], 'materials': [{'name': 'UntexturedFallback', 'pbrMetallicRoughness': {'baseColorFactor': [0.72, 0.72, 0.72, 1], 'metallicFactor': 0, 'roughnessFactor': 1}, 'doubleSided': True}], 'textures': [], 'images': [], 'samplers': [{'magFilter': 9729, 'minFilter': 9987, 'wrapS': 10497, 'wrapT': 10497}], 'animations': [], 'cameras': [], 'extras': {'doorId': door, 'assetEntity': {'id': f'DOOR_{door}', 'kind': 'door', 'sourceHmdEntry': door, 'independentHmdEntity': True}, 'sourceHmdCrc32': manifest.get('segments', {}).get('HMD', {}).get('crc32'), 'sourceBinCrc32': manifest.get('segments', {}).get('BIN', {}).get('crc32'), 'coordinateBasis': 'S=diag(1,-1,-1)', 'uvConversion': 'glTF T=1-OBJ V; applied once', 'sourceUpdateRateHz': FPS, 'animationSemantics': 'One independent door entity per HMD entry; all tracks belonging to this HMD are synchronized in its single OpenDoor clip. Other HMD entries are separate entities, even when BIN geometry/textures are shared.'}}
+    doc['extras'].update({
+        'unitSystem': 'centimeters',
+        'sourceUnitsToCentimeters': UNIT,
+        'unitScaleToMeters': 0.01,
+        'ueMeshScaleRatio': 1.0,
+        'unitPolicy': 'All mesh positions, bind transforms, node translations and animation translations are centimeters. Import in Unreal with MeshScaleRatio=1.0; do not apply x100 again.',
+    })
     coords = {int(n['node_word_offset']): n for n in anim.get('coordinate_nodes', [])}
     blocks = manifest.get('geometry', {}).get('model_blocks', [])
     block_nodes = {int(b['block_index']): b.get('coordinate_node_word_offset') for b in blocks if b.get('coordinate_node_word_offset') is not None}
@@ -285,6 +292,18 @@ def build_one(folder, outpath):
     if any(primitive.get('mode', 4) != 4
            for mesh in doc['meshes'] for primitive in mesh['primitives']):
         raise ValueError(f"DOOR_{door}: GLB contains a non-triangle primitive")
+    if door == '00' and 61 in coords:
+        doc['extras']['cameraRig'] = {
+            'mode': 'animated bone anchor + regular Unreal CameraComponent',
+            'anchorBone': 'FIXCameraAnchor_Node_61',
+            'cameraComponent': 'UCameraComponent',
+            'relativeRotationUnrealDegrees': [0.0, 0.0, 270.0],
+            'relativeScale': [1.0, 1.0, 1.0],
+            'sequencerRequired': False,
+            'cinematicCameraRequired': False,
+        }
+    doc['extras']['unitSystem'] = 'centimeters'
+    doc['extras']['ueMeshScaleRatio'] = 1.0
     doc['extras']['geometryQA'] = {
         'objSurfaceTriangles': source_obj_triangles,
         'glbSurfaceTriangles': actual_triangles,
