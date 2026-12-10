@@ -70,6 +70,12 @@ class DoorGlbValidationTests(unittest.TestCase):
         self.assertEqual(report["animation_count"], 1)
         self.assertEqual(report["animation_channel_count"], 1)
 
+    def test_rejects_inverse_bind_that_moves_the_bind_pose(self):
+        binary = bytearray(valid_binary())
+        struct.pack_into('<f', binary, 72 + 12 * 4, 2.0)
+        with self.assertRaisesRegex(ValueError, 'do not preserve the bind pose'):
+            validator.validate(valid_document(), bytes(binary), b'')
+
     def test_requires_single_open_door_clip(self):
         doc = valid_document()
         doc["animations"][0]["name"] = "DoorSequence"
