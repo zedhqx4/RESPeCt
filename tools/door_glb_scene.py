@@ -1,0 +1,161 @@
+"""glTF scene assembly and animation sampling for door HMD entities."""
+import json
+import math
+import re
+import struct
+from pathlib import Path
+from door_glb_core import UNIT, FPS, Buffer, initial_quat, key_quat, read_obj, read_mtl, mesh_primitives
+
+def sample_track(track):
+    keys = track.get('keys') or []
+    if not keys:
+        return None
+
+    def at(frame, field):
+        if frame <= float(keys[0]['runtime_frame_start_at_speed']):
+            return [float(x) for x in keys[0][field]]
+        for i in range(len(keys) - 1):
+            a = float(keys[i]['runtime_frame_start_at_speed'])
+            b = float(keys[i + 1]['runtime_frame_start_at_speed'])
+            if frame <= b:
+                if b <= a:
+                    return [float(x) for x in keys[i + 1][field]]
+                t = (frame - a) / (b - a)
+                return [float(x) + (float(y) - float(x)) * t for x, y in zip(keys[i][field], keys[i + 1][field])]
+        return [float(x) for x in keys[-1][field]]
+    starts = [float(k['runtime_frame_start_at_speed']) for k in keys]
+    looping = track.get('stop_reason') == 'loop'
+    end = round(starts[-1]) if looping else max(round(sum((float(k.get('duration_frames_at_speed') or 0) for k in keys))), math.ceil(starts[-1]))
+    end = max(1, int(end))
+    frames = list(range(int(end) + 1))
+    ts = []
+    qs = []
+    prev = None
+    for f in frames:
+        t = at(f, 'translation_raw')
+        ts.append((t[0] * UNIT, -t[1] * UNIT, -t[2] * UNIT))
+        q = key_quat(at(f, 'rotation_raw'))
+        if prev is not None and sum((a * b for a, b in zip(q, prev))) < 0:
+            q = [-x for x in q]
+        qs.append(q)
+        prev = q
+    return (frames, ts, qs, looping)
+
+
+def build_one(folder, outpath):
+    door = folder.name[5:]
+    manifest = json.loads((folder / 'manifest.json').read_text(encoding='utf-8'))
+    anim = json.loads((folder / 'animation.json').read_text(encoding='utf-8'))
+    gd = folder / 'geometry'
+    tobj = gd / f'DOOR_{door}_textured.obj'
+    gobj = gd / f'DOOR_{door}_geometry.obj'
+    obj = tobj if tobj.is_file() else gobj
+    if not obj.is_file():
+        raise FileNotFoundError(f'Missing textured or geometry-only OBJ: {gd}')
+    verts, uvs, objects = read_obj(obj)
+    materials = read_mtl(gd / f'DOOR_{door}.mtl') if obj == tobj else {}
+    doc = {'asset': {'version': '2.0', 'generator': 'RESPeCt door GLB builder'}, 'scene': 0, 'scenes': [{'name': f'DOOR_{door}', 'nodes': [0]}], 'nodes': [{'name': f'DOOR_{door}_Root', 'children': []}], 'meshes': [], 'materials': [{'name': 'UntexturedFallback', 'pbrMetallicRoughness': {'baseColorFactor': [0.72, 0.72, 0.72, 1], 'metallicFactor': 0, 'roughnessFactor': 1}, 'doubleSided': True}], 'textures': [], 'images': [], 'samplers': [{'magFilter': 9729, 'minFilter': 9987, 'wrapS': 10497, 'wrapT': 10497}], 'animations': [], 'cameras': [], 'extras': {'doorId': door, 'assetEntity': {'id': f'DOOR_{door}', 'kind': 'door', 'sourceHmdEntry': door, 'independentHmdEntity': True}, 'sourceHmdCrc32': manifest.get('segments', {}).get('HMD', {}).get('crc32'), 'sourceBinCrc32': manifest.get('segments', {}).get('BIN', {}).get('crc32'), 'coordinateBasis': 'S=diag(1,-1,-1)', 'uvConversion': 'glTF T=1-OBJ V; applied once', 'sourceUpdateRateHz': FPS, 'animationSemantics': 'One independent door entity per HMD entry; all tracks belonging to this HMD are synchronized in its single OpenDoor clip. Other HMD entries are separate entities, even when BIN geometry/textures are shared.'}}
+    coords = {int(n['node_word_offset']): n for n in anim.get('coordinate_nodes', [])}
+    blocks = manifest.get('geometry', {}).get('model_blocks', [])
+    block_nodes = {int(b['block_index']): b.get('coordinate_node_word_offset') for b in blocks if b.get('coordinate_node_word_offset') is not None}
+    parsed = []
+    for o in objects:
+        m = re.search('_Block_(\\d+)(?:_Node_(\\d+))?', o['name'])
+        if m:
+            bi = int(m.group(1))
+            no = int(m.group(2)) if m.group(2) else int(block_nodes.get(bi, 1 + (bi - 1) * 20))
+            parsed.append((bi, no, o))
+    for _, no, _ in parsed:
+        if no not in coords:
+            coords[no] = {'node_word_offset': no, 'parent_node_word_offset': None, 'initial_transform_raw': {'matrix_rotation_3x3_s16': [4096, 0, 0, 0, 4096, 0, 0, 0, 4096], 'translation_s32': [0, 0, 0]}, 'placeholder_parent': True}
+    for n in list(coords.values()):
+        p = n.get('parent_node_word_offset')
+        if p is not None and int(p) not in coords:
+            coords[int(p)] = {'node_word_offset': int(p), 'parent_node_word_offset': None, 'initial_transform_raw': {'matrix_rotation_3x3_s16': [4096, 0, 0, 0, 4096, 0, 0, 0, 4096], 'translation_s32': [0, 0, 0]}, 'placeholder_parent': True}
+    nodeidx = {}
+    for off, n in sorted(coords.items()):
+        raw = n.get('initial_transform_raw', {})
+        tr = raw.get('translation_s32', [0, 0, 0])
+        rot = raw.get('matrix_rotation_3x3_s16', [4096, 0, 0, 0, 4096, 0, 0, 0, 4096])
+        nodeidx[off] = len(doc['nodes'])
+        doc['nodes'].append({'name': f'Coordinate_Node_{off}', 'translation': [tr[0] * UNIT, -tr[1] * UNIT, -tr[2] * UNIT], 'rotation': initial_quat(rot), 'extras': {'ps1CoordinateNodeWordOffset': off, 'ps1ParentNodeWordOffset': n.get('parent_node_word_offset'), 'animatedByTracks': n.get('animated_by_tracks', [])}})
+    roots = []
+    for off, n in sorted(coords.items()):
+        p = n.get('parent_node_word_offset')
+        if p is not None and int(p) in nodeidx:
+            doc['nodes'][nodeidx[int(p)]].setdefault('children', []).append(nodeidx[off])
+        else:
+            roots.append(nodeidx[off])
+    doc['nodes'][0]['children'].extend(roots)
+    buf = Buffer()
+    imagecache = {}
+    texcache = {}
+    matcache = {}
+    built = set()
+    for bi, no, o in parsed:
+        prim = mesh_primitives(o, verts, uvs, materials, buf, doc, imagecache, texcache, matcache)
+        if not prim:
+            continue
+        mi = len(doc['meshes'])
+        doc['meshes'].append({'name': f'ModelBlock_{bi:02d}', 'primitives': prim})
+        if no in nodeidx and 'mesh' not in doc['nodes'][nodeidx[no]]:
+            doc['nodes'][nodeidx[no]]['mesh'] = mi
+        else:
+            ni = len(doc['nodes'])
+            doc['nodes'].append({'name': f'ModelBlock_{bi:02d}_Node_{no}', 'mesh': mi})
+            doc['nodes'][nodeidx[no] if no in nodeidx else 0].setdefault('children', []).append(ni)
+        built.add(bi)
+    for b in blocks:
+        bi = int(b['block_index'])
+        if bi in built or not b.get('unsupported_groups') or (not verts):
+            continue
+        no = int(b.get('coordinate_node_word_offset') or 1 + (bi - 1) * 20)
+        pp = [(x * UNIT, -y * UNIT, -z * UNIT) for x, y, z in verts]
+        pa = buf.acc(pp, 'VEC3', target=34962, bounds=True)
+        mi = len(doc['meshes'])
+        doc['meshes'].append({'name': f'ModelBlock_{bi:02d}_VertexCloud', 'primitives': [{'attributes': {'POSITION': pa}, 'material': 0, 'mode': 0}]})
+        ni = len(doc['nodes'])
+        doc['nodes'].append({'name': f'ModelBlock_{bi:02d}_VertexCloud', 'mesh': mi})
+        doc['nodes'][nodeidx[no] if no in nodeidx else 0].setdefault('children', []).append(ni)
+    samplers = []
+    channels = []
+    trackmeta = []
+    for track in anim.get('tracks', []):
+        off = int(track.get('coordinate_node_word_offset', track.get('coordinate_node_index', 0)))
+        if off not in nodeidx:
+            continue
+        sampled = sample_track(track)
+        if sampled is None:
+            continue
+        frames, ts, qs, loop = sampled
+        times = [f / FPS for f in frames]
+        ti = buf.acc(times, 'SCALAR', bounds=True)
+        ta = buf.acc(ts, 'VEC3')
+        qa = buf.acc(qs, 'VEC4')
+        si = len(samplers)
+        samplers.append({'input': ti, 'output': ta, 'interpolation': 'LINEAR'})
+        channels.append({'sampler': si, 'target': {'node': nodeidx[off], 'path': 'translation'}})
+        si = len(samplers)
+        samplers.append({'input': ti, 'output': qa, 'interpolation': 'LINEAR'})
+        channels.append({'sampler': si, 'target': {'node': nodeidx[off], 'path': 'rotation'}})
+        trackmeta.append({'trackIndex': track.get('track_index'), 'coordinateNodeWordOffset': off, 'sampleCount': len(frames), 'looping': loop})
+    if channels:
+        doc['animations'].append({'name': 'OpenDoor', 'samplers': samplers, 'channels': channels, 'extras': {'tracks': trackmeta, 'note': 'Single opening clip for this HMD entity; all component tracks stay synchronized.'}})
+    doc['buffers'] = [{'byteLength': len(buf.data)}]
+    doc['bufferViews'] = buf.views
+    doc['accessors'] = buf.accessors
+    js = json.dumps(doc, separators=(',', ':'), ensure_ascii=False).encode('utf-8')
+    while len(js) % 4:
+        js += b' '
+    bd = bytes(buf.data)
+    while len(bd) % 4:
+        bd += b'\x00'
+    total = 12 + 8 + len(js) + 8 + len(bd)
+    raw = bytearray(struct.pack('<4sII', b'glTF', 2, total))
+    raw.extend(struct.pack('<I4s', len(js), b'JSON'))
+    raw.extend(js)
+    raw.extend(struct.pack('<I4s', len(bd), b'BIN\x00'))
+    raw.extend(bd)
+    outpath.parent.mkdir(parents=True, exist_ok=True)
+    outpath.write_bytes(raw)
+    return {'door_id': door, 'path': str(outpath), 'bytes': len(raw), 'mesh_count': len(doc['meshes']), 'node_count': len(doc['nodes']), 'animation_count': len(doc['animations']), 'track_count': len(trackmeta), 'channel_count': len(channels), 'image_count': len(doc['images']), 'texture_mode': 'textured' if obj == tobj else 'geometry_only'}

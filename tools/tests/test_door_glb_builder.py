@@ -1,0 +1,130 @@
+#!/usr/bin/env python3
+"""Regression tests for independent door entities, synchronized tracks and UVs."""
+from __future__ import annotations
+import json
+import struct
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+from unittest import mock
+
+TOOLS = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(TOOLS))
+import build_door_glbs as builder  # noqa: E402
+
+
+def read_glb(path):
+    raw = path.read_bytes()
+    magic, version, total = struct.unpack_from("<4sII", raw, 0)
+    if magic != b"glTF" or version != 2 or total != len(raw):
+        raise AssertionError("invalid GLB header")
+    size, kind = struct.unpack_from("<I4s", raw, 12)
+    if kind != b"JSON":
+        raise AssertionError("missing JSON chunk")
+    doc = json.loads(raw[20:20+size].decode("utf-8").rstrip(" \t\r\n\0"))
+    bin_size, bin_kind = struct.unpack_from("<I4s", raw, 20+size)
+    if bin_kind != b"BIN\0":
+        raise AssertionError("missing BIN chunk")
+    return doc, raw[28+size:28+size+bin_size]
+
+
+def track(index, node):
+    return {"track_index":index,"coordinate_node_word_offset":node,"coordinate_node_index":node,
+            "speed_raw":16,"stop_reason":"end-marker","key_count":2,
+            "keys":[
+                {"runtime_frame_start_at_speed":0,"duration_frames_at_speed":1,
+                 "translation_raw":[0,0,0],"rotation_raw":[0,0,0],"handler":0},
+                {"runtime_frame_start_at_speed":1,"duration_frames_at_speed":1,
+                 "translation_raw":[100,0,0],"rotation_raw":[0,0,256],"handler":0}]}
+
+
+def coordinate(node):
+    return {"node_word_offset":node,"coordinate_list_index":4,"parent_node_word_offset":None,
+            "animated_by_tracks":[node-1],"initial_transform_raw":{
+                "matrix_rotation_3x3_s16":[4096,0,0,0,4096,0,0,0,4096],
+                "translation_s32":[0,0,0],"rotation_s16":[0,0,0]}}
+
+
+class DoorGlbBuilderTests(unittest.TestCase):
+    def test_obj_v_is_converted_once_to_gltf_top_origin(self):
+        self.assertEqual(builder.obj_v_to_gltf(0.0),1.0)
+        self.assertEqual(builder.obj_v_to_gltf(1.0),0.0)
+        self.assertAlmostEqual(builder.obj_v_to_gltf(0.2),0.8)
+
+    def test_mesh_texcoords_apply_v_conversion(self):
+        buf=builder.Buffer(); doc={"images":[],"textures":[],"materials":[]}
+        obj={"name":"UVTest","faces":{None:[[(0,0),(1,1),(2,2)]]}}
+        prim=builder.mesh_primitives(obj,[(0,0,0),(1,0,0),(0,1,0)],
+            [(0.1,0.2),(0.5,0.4),(0.9,0.8)],{},buf,doc,{}, {}, {})
+        ua=buf.accessors[prim[0]["attributes"]["TEXCOORD_0"]]
+        view=buf.views[ua["bufferView"]]; off=view["byteOffset"]
+        got=[struct.unpack_from("<2f",buf.data,off+i*8) for i in range(ua["count"])]
+        for a,b in zip(got,[(0.1,0.8),(0.5,0.6),(0.9,0.2)]):
+            self.assertAlmostEqual(a[0],b[0],places=6); self.assertAlmostEqual(a[1],b[1],places=6)
+
+    def test_multiple_rigid_part_tracks_stay_in_one_entity_open_clip(self):
+        with tempfile.TemporaryDirectory() as td:
+            root=Path(td)/"DOOR_19"; geo=root/"geometry"; geo.mkdir(parents=True)
+            (geo/"DOOR_19_textured.obj").write_text(
+                "mtllib DOOR_19.mtl\nv 0 0 0\nv 1 0 0\nv 0 1 0\nv 2 0 0\nv 3 0 0\nv 2 1 0\n"
+                "vt 0 0\nvt 1 0\nvt 0 1\no DOOR_19_Block_01_Node_1\nf 1/1 2/2 3/3\n"
+                "o DOOR_19_Block_02_Node_21\nf 4/1 5/2 6/3\n",encoding="utf-8")
+            (geo/"DOOR_19.mtl").write_text("",encoding="utf-8")
+            manifest={"geometry":{"model_blocks":[
+                {"block_index":1,"coordinate_node_word_offset":1},
+                {"block_index":2,"coordinate_node_word_offset":21}]}}
+            anim={"track_count":2,"coordinate_nodes":[coordinate(1),coordinate(21)],
+                  "tracks":[track(0,1),track(1,21)]}
+            (root/"manifest.json").write_text(json.dumps(manifest),encoding="utf-8")
+            (root/"animation.json").write_text(json.dumps(anim),encoding="utf-8")
+            out=Path(td)/"DOOR_19.glb"; result=builder.build_one(root,out); doc,_=read_glb(out)
+            self.assertEqual(result["animation_count"],1)
+            self.assertEqual(result["track_count"],2)
+            self.assertEqual(result["channel_count"],4)
+            self.assertEqual(len(doc["animations"]),1)
+            self.assertEqual(doc["animations"][0]["name"],"OpenDoor")
+            self.assertEqual(len(doc["animations"][0]["channels"]),4)
+
+    def test_geometry_only_obj_is_supported_without_fake_textures(self):
+        with tempfile.TemporaryDirectory() as td:
+            root=Path(td)/"DOOR_3A"; geo=root/"geometry"; geo.mkdir(parents=True)
+            (geo/"DOOR_3A_geometry.obj").write_text(
+                "v 0 0 0\nv 1 0 0\nv 0 1 0\no DOOR_3A_Block_01_Node_1\nf 1 2 3\n",encoding="utf-8")
+            manifest={"geometry":{"model_blocks":[{"block_index":1,"coordinate_node_word_offset":1}]}}
+            anim={"track_count":0,"coordinate_nodes":[],"tracks":[]}
+            (root/"manifest.json").write_text(json.dumps(manifest),encoding="utf-8")
+            (root/"animation.json").write_text(json.dumps(anim),encoding="utf-8")
+            out=Path(td)/"DOOR_3A.glb"; result=builder.build_one(root,out); doc,_=read_glb(out)
+            self.assertTrue(out.is_file()); self.assertEqual(result["image_count"],0)
+            self.assertEqual(result["texture_mode"],"geometry_only")
+            self.assertEqual(len(doc["images"]),0)
+
+    def test_distinct_hmd_entries_with_shared_bin_remain_independent_entities(self):
+        with tempfile.TemporaryDirectory() as td:
+            exp=Path(td)/"export"; dest=Path(td)/"built"
+            for door in ("00","01"):
+                root=exp/f"DOOR_{door}"; geo=root/"geometry"; geo.mkdir(parents=True)
+                (geo/f"DOOR_{door}_textured.obj").write_text(
+                    "v 0 0 0\nv 1 0 0\nv 0 1 0\nvt 0 0\nvt 1 0\nvt 0 1\n"
+                    f"o DOOR_{door}_Block_01_Node_1\nf 1/1 2/2 3/3\n",encoding="utf-8")
+                (geo/f"DOOR_{door}.mtl").write_text("",encoding="utf-8")
+                mf={"segments":{"HMD":{"crc32":"HMD"+door},"BIN":{"crc32":"SAME_BIN"}},
+                    "geometry":{"model_blocks":[{"block_index":1,"coordinate_node_word_offset":1}]}}
+                an={"track_count":1,"coordinate_nodes":[coordinate(1)],"tracks":[track(0,1)]}
+                (root/"manifest.json").write_text(json.dumps(mf),encoding="utf-8")
+                (root/"animation.json").write_text(json.dumps(an),encoding="utf-8")
+            argv=["build_door_glbs.py",str(exp),"--output-root",str(dest),"--no-reference-door-00"]
+            with mock.patch.object(sys,"argv",argv): self.assertEqual(builder.main(),0)
+            outputs=[dest/f"DOOR_{d}"/"scene"/f"DOOR_{d}.glb" for d in ("00","01")]
+            self.assertTrue(all(p.is_file() for p in outputs))
+            docs=[read_glb(p)[0] for p in outputs]
+            self.assertEqual([d["extras"]["doorId"] for d in docs],["00","01"])
+            self.assertEqual([d["extras"]["sourceBinCrc32"] for d in docs],["SAME_BIN","SAME_BIN"])
+            for d in docs:
+                self.assertTrue(d["extras"]["assetEntity"]["independentHmdEntity"])
+                self.assertEqual(len(d["animations"]),1)
+                self.assertEqual(d["animations"][0]["name"],"OpenDoor")
+
+
+if __name__=="__main__": unittest.main(verbosity=2)

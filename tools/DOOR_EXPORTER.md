@@ -136,11 +136,24 @@ The helper looks for the bundled sample at
 320 updates, and uses a 640x480 render size so the 4:3 projection is preserved
 at double the game's 320x240 viewport resolution.
 
-The checked-in GLB is a DOOR_00 scene sample. The current command-line exporter
-writes OBJ/MTL, textures, coordinate/model-block metadata and `animation.json`;
-it does not yet generate a GLB automatically for every door. That reusable
-scene builder is a separate next step, not something this extractor pretends
-to have completed.
+The checked-in GLB is a camera-bearing DOOR_00 scene sample. Build a separate
+GLB for every HMD entry after extraction:
+
+```powershell
+py tools\build_door_glbs.py .\door_export --output-root .\door_glb_export
+```
+
+The output for each independent door entity is
+`DOOR_XX/scene/DOOR_XX.glb`. Use `--door XX` (repeatable) to select entries.
+By default, DOOR_00 reuses the checked-in camera-bearing reference scene;
+`--no-reference-door-00` forces it through the generic builder.
+
+The builder keeps the one-entity/one-clip rule: every HMD entry produces its
+own GLB, and the rigid-part tracks from that HMD are synchronized in its one
+`OpenDoor` clip. It never combines opposite-side HMD entries, even when they
+share a BIN. OBJ V coordinates are converted to glTF T coordinates once
+(`T = 1 - V`). Doors without a complete texture association use the complete
+geometry-only OBJ rather than guessed UVs.
 
 ## FIX camera calibration for DOOR_00
 
@@ -186,14 +199,19 @@ translational changes only, 9 with both, and 21 with no varying mesh-affecting
 track. These are source-transform signatures, not hand-assigned semantic
 labels or a substitute for visual review.
 
-The exporter therefore preserves model blocks, coordinate hierarchy and raw
-animation tracks; it does **not** assume every object has a handle or rotates
-on a hinge. `DOOR_00.glb` remains one illustrative scene sample. The current
-general exporter writes geometry, textures, manifests and `animation.json`;
-it does not yet auto-build and visually validate a complete animated Blender
-or Unreal scene for all 154 entries.
+The exporter preserves model blocks, coordinate hierarchy and raw animation
+tracks; it does **not** assume every door has a handle or rotates on a hinge.
+The GLB builder emits separate HMD entities with synchronized component
+tracks, applies the OBJ-to-glTF V conversion once, and supports geometry-only
+fallbacks. Its build report is a structural export summary; manual visual
+inspection in Blender 2.79 and playback testing in Unreal 4.23 remain separate
+validation steps. Unknown primitive descriptors are retained as point clouds
+for inspection, not presented as decoded surfaces.
 
 The synthetic tests in `tools/tests/test_door_exporter.py` cover multiple
 block roots, multiple category-0 units in a chain, unsupported descriptor
 retention, static coordinate-node ownership, and rejection of an aligned
 `0x03800000` byte-pattern that is not a valid animation-unit header.
+`tools/tests/test_door_glb_builder.py` covers UV conversion, geometry-only
+fallback, synchronized rigid-part tracks, and distinct HMD entries that share
+one BIN remaining separate entities.
