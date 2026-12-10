@@ -176,6 +176,52 @@ def validate(document: dict[str, Any], binary: bytes, raw: bytes,
         if "bufferView" in image:
             require_index(image["bufferView"], buffer_views, f"image {image_index} bufferView")
 
+    skins = document.get("skins", [])
+    if not skins:
+        fail("Door GLB has no skin; skeletal import requires a glTF skin")
+    for skin_index, skin in enumerate(skins):
+        joints = skin.get("joints", [])
+        if not joints or len(set(joints)) != len(joints):
+            fail(f"Skin {skin_index} has no joints or duplicate joints")
+        for joint in joints:
+            require_index(joint, nodes, f"skin {skin_index} joint")
+        if "inverseBindMatrices" not in skin:
+            fail(f"Skin {skin_index} has no inverseBindMatrices")
+        ibm = require_index(skin["inverseBindMatrices"], accessors, "inverseBindMatrices")
+        if ibm.get("type") != "MAT4" or ibm.get("count") != len(joints):
+            fail(f"Skin {skin_index} inverseBindMatrices count/type mismatch")
+    skinned_mesh_nodes = 0
+    for node_index, node in enumerate(nodes):
+        if "mesh" not in node:
+            continue
+        if "skin" not in node:
+            fail(f"Mesh node {node_index} is not attached to a skin")
+        skin = require_index(node["skin"], skins, f"node {node_index} skin")
+        joints = skin["joints"]
+        skinned_mesh_nodes += 1
+        mesh = require_index(node["mesh"], meshes, f"node {node_index} mesh")
+        for primitive in mesh.get("primitives", []):
+            attrs = primitive.get("attributes", {})
+            if "JOINTS_0" not in attrs or "WEIGHTS_0" not in attrs:
+                fail(f"Mesh node {node_index} primitive lacks JOINTS_0/WEIGHTS_0")
+            ja = require_index(attrs["JOINTS_0"], accessors, "JOINTS_0")
+            wa = require_index(attrs["WEIGHTS_0"], accessors, "WEIGHTS_0")
+            if ja.get("type") != "VEC4" or ja.get("componentType") != 5123 or ja.get("count") != wa.get("count") or wa.get("type") != "VEC4":
+                fail(f"Mesh node {node_index} has incompatible joint/weight accessors")
+            jview = require_index(ja.get("bufferView"), buffer_views, "JOINTS_0 bufferView")
+            wview = require_index(wa.get("bufferView"), buffer_views, "WEIGHTS_0 bufferView")
+            jstart = jview.get("byteOffset", 0) + ja.get("byteOffset", 0)
+            wstart = wview.get("byteOffset", 0) + wa.get("byteOffset", 0)
+            for vertex in range(ja["count"]):
+                joint_row = struct.unpack_from("<4H", binary, jstart + vertex * 8)
+                weight_row = struct.unpack_from("<4f", binary, wstart + vertex * 16)
+                if any(j >= len(joints) for j in joint_row):
+                    fail(f"Mesh node {node_index} has a joint index outside its skin")
+                if abs(sum(weight_row) - 1.0) > 1e-4:
+                    fail(f"Mesh node {node_index} has weights that do not sum to one")
+    if skinned_mesh_nodes == 0:
+        fail("Door GLB has no skinned mesh nodes")
+
     animations = document.get("animations", [])
     if len(animations) != 1 or animations[0].get("name") != "OpenDoor":
         fail("Door GLB must contain exactly one OpenDoor animation entity")
@@ -252,6 +298,9 @@ def validate(document: dict[str, Any], binary: bytes, raw: bytes,
         "camera_summary": camera_summary,
         "camera_is_child_of_empty": camera_is_child_of_empty,
         "scene_node_count": len(nodes),
+        "skin_count": len(skins),
+        "joint_count": sum(len(skin.get("joints", [])) for skin in skins),
+        "skinned_mesh_node_count": skinned_mesh_nodes,
         "animation_count": len(animations),
         "animation_channel_count": len(channel_summary),
         "animation_samples_per_channel": sorted({c["samples"] for c in channel_summary}),
