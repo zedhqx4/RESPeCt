@@ -142,6 +142,8 @@ def build_one(folder, outpath):
     texcache = {}
     matcache = {}
     built = set()
+    combined_primitives = []
+    primitive_sources = []
     for bi, no, o in parsed:
         if no not in joint_index:
             raise ValueError(f"DOOR_{door}: model block {bi} has no coordinate joint for node offset {no}")
@@ -157,13 +159,31 @@ def build_one(folder, outpath):
             primitive['attributes']['WEIGHTS_0'] = buf.acc(
                 [[1.0, 0.0, 0.0, 0.0] for _ in range(vertex_count)], 'VEC4',
                 target=34962)
-        mi = len(doc['meshes'])
-        doc['meshes'].append({'name': f'ModelBlock_{bi:02d}', 'primitives': prim})
-        ni = len(doc['nodes'])
-        doc['nodes'].append({'name': f'ModelBlock_{bi:02d}_SkinnedMesh',
-                             'mesh': mi, 'skin': 0})
-        doc['nodes'][0].setdefault('children', []).append(ni)
+            primitive['extras'] = {
+                'sourceModelBlock': bi,
+                'sourceCoordinateNodeWordOffset': no,
+            }
+        combined_primitives.extend(prim)
+        primitive_sources.append({
+            'blockIndex': bi,
+            'coordinateNodeWordOffset': no,
+            'primitiveCount': len(prim),
+        })
         built.add(bi)
+    if not combined_primitives:
+        raise ValueError(f"DOOR_{door}: no skinned surface primitives were created")
+    doc['meshes'].append({
+        'name': f'DOOR_{door}_SkeletalMesh',
+        'primitives': combined_primitives,
+        'extras': {'sourceModelBlocks': primitive_sources},
+    })
+    mesh_node = len(doc['nodes'])
+    doc['nodes'].append({
+        'name': f'DOOR_{door}_SkinnedMesh',
+        'mesh': len(doc['meshes']) - 1,
+        'skin': 0,
+    })
+    doc['nodes'][0].setdefault('children', []).append(mesh_node)
     # No point-cloud fallback: unsupported drawable descriptors stop the export
     # in the preflight above. Every model block must arrive as surface geometry.
     samplers = []
@@ -229,4 +249,4 @@ def build_one(folder, outpath):
     raw.extend(bd)
     outpath.parent.mkdir(parents=True, exist_ok=True)
     outpath.write_bytes(raw)
-    return {'door_id': door, 'path': str(outpath), 'bytes': len(raw), 'mesh_count': len(doc['meshes']), 'node_count': len(doc['nodes']), 'animation_count': len(doc['animations']), 'track_count': len(trackmeta), 'channel_count': len(channels), 'image_count': len(doc['images']), 'texture_mode': 'textured' if obj == tobj else 'geometry_only', 'source_obj_triangles': source_obj_triangles, 'glb_triangles': actual_triangles, 'expected_triangles': expected_triangles, 'point_cloud_fallback': False}
+    return {'door_id': door, 'path': str(outpath), 'bytes': len(raw), 'mesh_count': len(doc['meshes']), 'skinned_mesh_node_count': 1, 'primitive_section_count': len(combined_primitives), 'node_count': len(doc['nodes']), 'animation_count': len(doc['animations']), 'track_count': len(trackmeta), 'channel_count': len(channels), 'image_count': len(doc['images']), 'texture_mode': 'textured' if obj == tobj else 'geometry_only', 'source_obj_triangles': source_obj_triangles, 'glb_triangles': actual_triangles, 'expected_triangles': expected_triangles, 'point_cloud_fallback': False}
