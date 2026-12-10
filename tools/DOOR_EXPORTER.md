@@ -63,15 +63,18 @@ chain, primitive groups, and coordinate-node word offset.
 ## Output per door
 
 - `geometry/DOOR_XX_textured.obj`: textured, triangulated geometry, with one
-  named OBJ object per active HMD model block.
-- `geometry/DOOR_XX_geometry.obj`: geometry-only companion, with the same
-  object split.
+  named OBJ object per active HMD model block. It is emitted only when every
+  polygon has a resolved TIM/CLUT/TPAGE/UV association.
+- `geometry/DOOR_XX_geometry.obj`: complete geometry-only output, always
+  emitted with the same object split. It is the safe fallback when any
+  polygon has an unresolved texture association.
 - `geometry/DOOR_XX.mtl`: material definitions.
 - `textures/TIM_XX.png`: TIM images decoded from the paired BIN.
 - `animation.json`: original animation tracks, coordinate hierarchy, and
   explicit `model_blocks[]` ownership.
 - `manifest.json`: source CRCs, geometry groups, model-block mappings,
-  textures, animation summary, and any unsupported descriptors.
+  textures, animation summary, unsupported descriptors, and per-polygon
+  unresolved texture diagnostics when applicable.
 - `raw/`: original HMD/BIN source copies unless `--no-raw` is used.
 
 ## Animation data
@@ -94,6 +97,16 @@ required for the door motion we have inspected.
   parts are retained even when the HMD has no animation driver.
 - `model_blocks[]`: the active HMD blocks and the coordinate node to which the
   game binds each model part.
+
+## Door animation entity semantics
+
+Each HMD entry is one complete door-animation entity. DoorA-Entry and
+DoorB-Exit are separate entities/assets, not two clips on one combined door.
+All transform tracks from one HMD (leaf, handle, camera or other driven
+coordinates) stay synchronized as channels in that entity's single opening
+clip. Model blocks are rigid parts belonging to the entity; they are not
+independent doors. Distinct HMD entries are never merged, even when they share
+the same BIN geometry or textures.
 
 The OBJ mesh gets the X=180 basis conversion by default. The Unreal importer
 must apply the corresponding basis conversion to animation transforms too.

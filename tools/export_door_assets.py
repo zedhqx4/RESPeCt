@@ -704,6 +704,43 @@ def parse_door_coordinates(hmd: bytes, sections: list[list[int]],
 
     return [records[k] for k in sorted(records)]
 
+def resolve_door_textures(polygons_by_group, catalog):
+    """Resolve textures without allowing a bad UV/TIM link to discard geometry.
+
+    A textured OBJ is written only when every polygon is resolved. If any
+    polygon remains ambiguous, export the complete geometry-only OBJ and
+    record each unresolved association in the manifest.
+    """
+    unresolved = []
+    resolved_count = 0
+    for group, polygons in polygons_by_group:
+        block_index = getattr(group, "block_index", None)
+        for polygon_index, poly in enumerate(polygons):
+            try:
+                owner, index, palette_row, uv = stage.resolve_polygon_texture(poly, catalog)
+            except ValueError as exc:
+                poly.material_owner = None
+                poly.material_index = None
+                poly.palette_row = 0
+                poly.normalized_uvs = ()
+                unresolved.append({
+                    "block_index": block_index,
+                    "primitive_kind": group.kind,
+                    "polygon_index": polygon_index,
+                    "clut": f"0x{poly.clut:04X}",
+                    "tpage": f"0x{poly.tpage:04X}",
+                    "source_uvs": [list(uv) for uv in poly.uvs],
+                    "error": str(exc),
+                })
+                continue
+            poly.material_owner = owner
+            poly.material_index = index
+            poly.palette_row = palette_row
+            poly.normalized_uvs = uv
+            resolved_count += 1
+    return resolved_count, unresolved
+
+
 def rotate_vertex_x(x: float, y: float, z: float, degrees: int) -> tuple[float, float, float]:
     """Apply the export coordinate correction around X, preserving source units."""
     angle = degrees % 360
@@ -730,13 +767,11 @@ def export_door(door_id: str, pair: dict[str, DoorSegment], archive: bytes,
     tim_blocks = parse_tim_blocks(bin_data)
     catalog = [(f"DOOR_{door_id}.BIN", block.image) for block in tim_blocks]
 
-    for _group, polygons in model.polygons_by_group:
-        for poly in polygons:
-            owner, index, palette_row, uv = stage.resolve_polygon_texture(poly, catalog)
-            poly.material_owner = owner
-            poly.material_index = index
-            poly.palette_row = palette_row
-            poly.normalized_uvs = uv
+    resolved_texture_polygons, unresolved_texture_assignments = resolve_door_textures(
+        model.polygons_by_group, catalog
+    )
+    total_polygons = sum(len(polygons) for _group, polygons in model.polygons_by_group)
+    textured_export = resolved_texture_polygons == total_polygons
 
     door_root = output_root / f"DOOR_{door_id}"
     geometry_dir = door_root / "geometry"
@@ -788,35 +823,40 @@ def export_door(door_id: str, pair: dict[str, DoorSegment], archive: bytes,
         geometry_lines.append(f"g {group_name}")
         current_material = None
         for poly in polygons:
-            if poly.material_index is None or not poly.normalized_uvs:
-                raise ValueError(f"DOOR_{door_id}: polygon has no resolved TIM texture")
-            mat = f"DOOR_{door_id}_tex_{poly.material_index:02d}"
-            if poly.palette_row:
-                mat += f"_pal_{poly.palette_row:02d}"
-            if mat != current_material:
-                textured_lines.append(f"usemtl {mat}")
-                current_material = mat
             if len(poly.vertex_indices) == 4:
                 triangles = stage.quad_triangles(poly, inward=inward)
             else:
                 triangles = [stage.triangle_face(poly, inward=inward)]
             for indices, corners in triangles:
-                uv_refs = []
-                for corner in corners:
-                    u, v = poly.normalized_uvs[corner]
-                    textured_lines.append(f"vt {u:.8f} {v:.8f}")
-                    uv_refs.append(vt_index)
-                    vt_index += 1
-                textured_face = " ".join(
-                    f"{vertex + 1}/{uv}" for vertex, uv in zip(indices, uv_refs)
-                )
-                textured_lines.append(f"f {textured_face}")
+                if textured_export:
+                    if poly.material_index is None or not poly.normalized_uvs:
+                        raise ValueError(f"DOOR_{door_id}: texture audit inconsistent with polygon data")
+                    mat = f"DOOR_{door_id}_tex_{poly.material_index:02d}"
+                    if poly.palette_row:
+                        mat += f"_pal_{poly.palette_row:02d}"
+                    if mat != current_material:
+                        textured_lines.append(f"usemtl {mat}")
+                        current_material = mat
+                    uv_refs = []
+                    for corner in corners:
+                        u, v = poly.normalized_uvs[corner]
+                        textured_lines.append(f"vt {u:.8f} {v:.8f}")
+                        uv_refs.append(vt_index)
+                        vt_index += 1
+                    textured_face = " ".join(
+                        f"{vertex + 1}/{uv}" for vertex, uv in zip(indices, uv_refs)
+                    )
+                    textured_lines.append(f"f {textured_face}")
                 geometry_lines.append("f " + " ".join(str(v + 1) for v in indices))
                 out_triangles += 1
 
     geometry_dir.mkdir(parents=True, exist_ok=True)
-    textured_obj.write_text("\n".join(textured_lines) + "\n", encoding="utf-8")
     geometry_obj.write_text("\n".join(geometry_lines) + "\n", encoding="utf-8")
+    if textured_export:
+        textured_obj.write_text("\n".join(textured_lines) + "\n", encoding="utf-8")
+    elif textured_obj.exists():
+        # Do not leave a stale/incomplete textured OBJ for downstream importers.
+        textured_obj.unlink()
     stage.write_mtl(mtl_path, material_names, texture_paths)
 
     sections = model.sections
@@ -864,6 +904,9 @@ def export_door(door_id: str, pair: dict[str, DoorSegment], archive: bytes,
             "primitive_groups": [{"kind": g.kind, "count": g.count} for g in model.groups],
             "polygons": polygon_count,
             "textured_polygons": matched_polygons,
+            "unresolved_texture_polygons": len(unresolved_texture_assignments),
+            "texture_export_mode": "textured" if textured_export else "geometry_only_fallback",
+            "unresolved_texture_assignments": unresolved_texture_assignments,
             "triangles_exported": out_triangles,
             "unsupported_groups": model.unsupported_groups,
             "model_blocks": [
@@ -913,6 +956,7 @@ def export_door(door_id: str, pair: dict[str, DoorSegment], archive: bytes,
             "The Unreal importer must apply the same basis conversion to animation translations and rotation matrices as the OBJ conversion.",
             "The HMD root directory is traversed slot-by-slot, matching n_model_Bind(); no global largest-table heuristic is used.",
             "OBJ remains a static combined file, but each active HMD model block is emitted as its own named OBJ object; model_blocks and animation.json preserve the exact coordinate ownership for animation import.",
+            "If any polygon has an unresolved CLUT/TPAGE-to-TIM/UV mapping, the exporter preserves all faces in the geometry-only OBJ and omits the incomplete textured OBJ; unresolved assignments are listed in the manifest.",
         ],
     }
     (door_root / "manifest.json").write_text(json.dumps(manifest, indent=2), encoding="utf-8")
@@ -972,7 +1016,9 @@ def main() -> int:
         "doors": [
             {"door_id": item["door_id"], "vertices": item["geometry"]["vertices"],
              "polygons": item["geometry"]["polygons"], "tim_count": len(item["textures"]),
-             "animation_tracks": item["animation"]["track_count"]}
+             "animation_tracks": item["animation"]["track_count"],
+             "texture_export_mode": item["geometry"]["texture_export_mode"],
+             "unresolved_texture_polygons": item["geometry"]["unresolved_texture_polygons"]}
             for item in all_results
         ],
     }
