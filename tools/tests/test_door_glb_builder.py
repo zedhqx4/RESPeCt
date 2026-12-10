@@ -99,6 +99,17 @@ class DoorGlbBuilderTests(unittest.TestCase):
             self.assertEqual(len(doc["animations"]),1)
             self.assertEqual(doc["animations"][0]["name"],"OpenDoor")
             self.assertEqual(len(doc["animations"][0]["channels"]),4)
+            self.assertEqual(len(doc.get("skins", [])), 1)
+            skin = doc["skins"][0]
+            self.assertEqual(len(skin["joints"]), 2)
+            self.assertEqual(skin["inverseBindMatrices"] >= 0, True)
+            skinned_nodes = [n for n in doc["nodes"] if "mesh" in n]
+            self.assertEqual(len(skinned_nodes), 2)
+            self.assertTrue(all(n.get("skin") == 0 for n in skinned_nodes))
+            for node in skinned_nodes:
+                for primitive in doc["meshes"][node["mesh"]]["primitives"]:
+                    self.assertIn("JOINTS_0", primitive["attributes"])
+                    self.assertIn("WEIGHTS_0", primitive["attributes"])
 
     def test_geometry_only_obj_is_supported_without_fake_textures(self):
         with tempfile.TemporaryDirectory() as td:
