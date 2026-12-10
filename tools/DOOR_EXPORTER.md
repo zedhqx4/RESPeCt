@@ -219,8 +219,10 @@ py tools\audit_door_exports.py .\door_export
 The audit compares the primitive-derived surface total, manifest, every
 model-block face count, and both OBJ outputs. The GLB builder independently
 checks the OBJ surface count against the generated GLB's indexed triangle
-count. It rejects zero-face doors, point-cloud/line primitives, count
-mismatches, and GLBs without exactly one `OpenDoor` clip, a skin, bind-correct inverse-bind matrices, and per-vertex joint/weight attributes.
+count and verifies that each inverse-bind matrix reconstructs the mesh bind
+pose. It rejects zero-face doors, point-cloud/line primitives, count
+mismatches, and GLBs without exactly one `OpenDoor` clip, a skin, bind-correct
+inverse-bind matrices, and per-vertex joint/weight attributes.
 
 The untextured PS1 formats are exported as actual polygon faces with a neutral
 material. Their source vertex colours, Gouraud lighting and runtime shading
