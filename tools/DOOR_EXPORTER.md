@@ -177,13 +177,10 @@ perspective fields are:
 The formulas are `HFOV = 2 * atan(width / (2 * projection))` and
 `VFOV = 2 * atan(height / (2 * projection))`.
 
-For an ordinary UE 4.23 `CameraComponent`, use the horizontal FOV value
-`43.602819` degrees and aspect ratio `4/3`. For a UE 4.23 `CineCameraComponent`,
-a useful *equivalent* using the engine's default Super35 4-perf filmback
-(24.89 x 18.67 mm) is approximately `31.1125 mm` focal length. This is only a
-matching filmback/focal-length pair; it is not evidence that the PS1 game used
-that physical sensor or lens. The original HMD contains no such physical
-camera specification. Near/far clip planes are also not supplied by the HMD.
+For the regular UE 4.23 `UCameraComponent`, set Field of View to
+`43.602819` degrees and aspect ratio to `4/3`. The HMD does not contain a
+physical sensor size or focal length, and it does not supply near/far clip
+planes.
 
 ## Validation status
 
