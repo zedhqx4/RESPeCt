@@ -109,7 +109,9 @@ class DoorGlbBuilderTests(unittest.TestCase):
             self.assertEqual(ibm["type"], "MAT4")
             self.assertEqual(ibm["count"], 3)
             skinned_nodes = [n for n in doc["nodes"] if "mesh" in n]
-            self.assertEqual(len(skinned_nodes), 2)
+            self.assertEqual(len(skinned_nodes), 1)
+            self.assertEqual(len(doc["meshes"]), 1)
+            self.assertEqual(len(doc["meshes"][0]["primitives"]), 2)
             self.assertTrue(all(n.get("skin") == 0 for n in skinned_nodes))
             for node in skinned_nodes:
                 for primitive in doc["meshes"][node["mesh"]]["primitives"]:
