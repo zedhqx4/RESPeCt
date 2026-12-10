@@ -43,54 +43,15 @@ def sample_track(track):
 
 
 
-def _mat4_from_trs(translation, quaternion):
-    x, y, z, w = quaternion
-    xx, yy, zz = x*x, y*y, z*z
-    xy, xz, yz = x*y, x*z, y*z
-    wx, wy, wz = w*x, w*y, w*z
-    return [
-        [1-2*(yy+zz), 2*(xy-wz), 2*(xz+wy), translation[0]],
-        [2*(xy+wz), 1-2*(xx+zz), 2*(yz-wx), translation[1]],
-        [2*(xz-wy), 2*(yz+wx), 1-2*(xx+yy), translation[2]],
-        [0.0, 0.0, 0.0, 1.0],
-    ]
-
-
-def _mat4_mul(a, b):
-    return [[sum(a[r][k] * b[k][col] for k in range(4))
-             for col in range(4)] for r in range(4)]
-
-
-def _inverse_rigid(m):
-    # Coordinate-node transforms are rigid (rotation + translation), no scale.
-    out = [[m[c][r] if r < 3 and c < 3 else 0.0
-            for c in range(4)] for r in range(4)]
-    out[3] = [0.0, 0.0, 0.0, 1.0]
-    for r in range(3):
-        out[r][3] = -sum(out[r][k] * m[k][3] for k in range(3))
-    return out
-
-
-def _gltf_mat4_column_major(m):
-    return [m[r][c] for c in range(4) for r in range(4)]
-
-
-def _skin_bind_matrices(coords, nodeidx, doc):
-    globals_by_offset = {}
-    def global_for(offset):
-        if offset in globals_by_offset:
-            return globals_by_offset[offset]
-        node = coords[offset]
-        ni = nodeidx[offset]
-        local = _mat4_from_trs(doc["nodes"][ni].get("translation", [0, 0, 0]),
-                               doc["nodes"][ni].get("rotation", [0, 0, 0, 1]))
-        parent = node.get("parent_node_word_offset")
-        result = _mat4_mul(global_for(int(parent)), local) if parent is not None and int(parent) in coords else local
-        globals_by_offset[offset] = result
-        return result
-    offsets = sorted(coords)
-    matrices = [_gltf_mat4_column_major(_inverse_rigid(global_for(off))) for off in offsets]
-    return offsets, matrices
+def _identity_bind_matrices(joint_count):
+    # OBJ vertices are in each source coordinate node's local space. Identity
+    # inverse-bind matrices preserve the original node-parented bind pose when
+    # rigid meshes are moved beside the common armature root.
+    identity = [1.0, 0.0, 0.0, 0.0,
+                0.0, 1.0, 0.0, 0.0,
+                0.0, 0.0, 1.0, 0.0,
+                0.0, 0.0, 0.0, 1.0]
+    return [identity[:] for _ in range(joint_count)]
 
 
 def build_one(folder, outpath):
@@ -167,12 +128,16 @@ def build_one(folder, outpath):
     # skeletal asset: coordinate nodes become joints, rigid model blocks are
     # weighted 100% to their owning joint, and inverse bind matrices preserve
     # each block's original local-space placement.
-    joint_offsets, inverse_bind = _skin_bind_matrices(coords, nodeidx, doc)
-    joint_index = {off: i for i, off in enumerate(joint_offsets)}
+    joint_offsets = sorted(coords)
+    # One common root keeps independent coordinate branches in one skeleton.
+    joint_nodes = [0] + [nodeidx[off] for off in joint_offsets]
+    joint_index = {off: i + 1 for i, off in enumerate(joint_offsets)}
+    inverse_bind = _identity_bind_matrices(len(joint_nodes))
     ibm_accessor = buf.acc(inverse_bind, 'MAT4')
     doc['skins'] = [{'name': f'DOOR_{door}_Skeleton',
+                     'skeleton': 0,
                      'inverseBindMatrices': ibm_accessor,
-                     'joints': [nodeidx[off] for off in joint_offsets]}]
+                     'joints': joint_nodes}]
     imagecache = {}
     texcache = {}
     matcache = {}
