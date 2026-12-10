@@ -12,6 +12,7 @@ import json
 import re
 import struct
 import sys
+import shutil
 import zlib
 from dataclasses import dataclass
 from pathlib import Path
@@ -991,6 +992,9 @@ def main() -> int:
     all_results = []
     errors = []
     for door_id in selected:
+        door_output = args.output / f"DOOR_{door_id}"
+        if door_output.exists():
+            shutil.rmtree(door_output)
         try:
             result = export_door(door_id, doors[door_id], archive, args.output,
                                  inward=args.face_direction == "inward",
@@ -1003,6 +1007,8 @@ def main() -> int:
                 f"{result['animation']['track_count']} animation tracks"
             )
         except Exception as exc:
+            if door_output.exists():
+                shutil.rmtree(door_output)
             errors.append({"door_id": door_id, "error": str(exc)})
             print(f"DOOR_{door_id}: ERROR: {exc}", file=sys.stderr)
             if not args.all:

@@ -46,6 +46,17 @@ def build_one(folder, outpath):
     door = folder.name[5:]
     manifest = json.loads((folder / 'manifest.json').read_text(encoding='utf-8'))
     anim = json.loads((folder / 'animation.json').read_text(encoding='utf-8'))
+    geometry_info = manifest.get('geometry', {})
+    unsupported = [u for u in geometry_info.get('unsupported_groups', [])
+                   if int(u.get('count', 0)) > 0]
+    for block in geometry_info.get('model_blocks', []):
+        unsupported.extend(u for u in block.get('unsupported_groups', [])
+                           if int(u.get('count', 0)) > 0)
+    if unsupported:
+        raise ValueError(f"DOOR_{door}: undecoded drawable primitive descriptors remain: {unsupported}")
+    expected_triangles = int(geometry_info.get(
+        'expected_triangles_from_primitives', geometry_info.get('triangles_exported', 0)
+    ))
     gd = folder / 'geometry'
     tobj = gd / f'DOOR_{door}_textured.obj'
     gobj = gd / f'DOOR_{door}_geometry.obj'
@@ -54,6 +65,19 @@ def build_one(folder, outpath):
         raise FileNotFoundError(f'Missing textured or geometry-only OBJ: {gd}')
     verts, uvs, objects = read_obj(obj)
     materials = read_mtl(gd / f'DOOR_{door}.mtl') if obj == tobj else {}
+    source_obj_triangles = sum(
+        max(0, len(face) - 2)
+        for item in objects for faces in item["faces"].values() for face in faces
+    )
+    if source_obj_triangles <= 0:
+        raise ValueError(f"DOOR_{door}: OBJ contains vertices but no surface faces")
+    if expected_triangles and source_obj_triangles != expected_triangles:
+        raise ValueError(
+            f"DOOR_{door}: OBJ has {source_obj_triangles} surface triangles; "
+            f"manifest expects {expected_triangles}"
+        )
+    if not expected_triangles:
+        expected_triangles = source_obj_triangles
     doc = {'asset': {'version': '2.0', 'generator': 'RESPeCt door GLB builder'}, 'scene': 0, 'scenes': [{'name': f'DOOR_{door}', 'nodes': [0]}], 'nodes': [{'name': f'DOOR_{door}_Root', 'children': []}], 'meshes': [], 'materials': [{'name': 'UntexturedFallback', 'pbrMetallicRoughness': {'baseColorFactor': [0.72, 0.72, 0.72, 1], 'metallicFactor': 0, 'roughnessFactor': 1}, 'doubleSided': True}], 'textures': [], 'images': [], 'samplers': [{'magFilter': 9729, 'minFilter': 9987, 'wrapS': 10497, 'wrapT': 10497}], 'animations': [], 'cameras': [], 'extras': {'doorId': door, 'assetEntity': {'id': f'DOOR_{door}', 'kind': 'door', 'sourceHmdEntry': door, 'independentHmdEntity': True}, 'sourceHmdCrc32': manifest.get('segments', {}).get('HMD', {}).get('crc32'), 'sourceBinCrc32': manifest.get('segments', {}).get('BIN', {}).get('crc32'), 'coordinateBasis': 'S=diag(1,-1,-1)', 'uvConversion': 'glTF T=1-OBJ V; applied once', 'sourceUpdateRateHz': FPS, 'animationSemantics': 'One independent door entity per HMD entry; all tracks belonging to this HMD are synchronized in its single OpenDoor clip. Other HMD entries are separate entities, even when BIN geometry/textures are shared.'}}
     coords = {int(n['node_word_offset']): n for n in anim.get('coordinate_nodes', [])}
     blocks = manifest.get('geometry', {}).get('model_blocks', [])
@@ -105,18 +129,8 @@ def build_one(folder, outpath):
             doc['nodes'].append({'name': f'ModelBlock_{bi:02d}_Node_{no}', 'mesh': mi})
             doc['nodes'][nodeidx[no] if no in nodeidx else 0].setdefault('children', []).append(ni)
         built.add(bi)
-    for b in blocks:
-        bi = int(b['block_index'])
-        if bi in built or not b.get('unsupported_groups') or (not verts):
-            continue
-        no = int(b.get('coordinate_node_word_offset') or 1 + (bi - 1) * 20)
-        pp = [(x * UNIT, -y * UNIT, -z * UNIT) for x, y, z in verts]
-        pa = buf.acc(pp, 'VEC3', target=34962, bounds=True)
-        mi = len(doc['meshes'])
-        doc['meshes'].append({'name': f'ModelBlock_{bi:02d}_VertexCloud', 'primitives': [{'attributes': {'POSITION': pa}, 'material': 0, 'mode': 0}]})
-        ni = len(doc['nodes'])
-        doc['nodes'].append({'name': f'ModelBlock_{bi:02d}_VertexCloud', 'mesh': mi})
-        doc['nodes'][nodeidx[no] if no in nodeidx else 0].setdefault('children', []).append(ni)
+    # No point-cloud fallback: unsupported drawable descriptors stop the export
+    # in the preflight above. Every model block must arrive as surface geometry.
     samplers = []
     channels = []
     trackmeta = []
@@ -139,8 +153,30 @@ def build_one(folder, outpath):
         samplers.append({'input': ti, 'output': qa, 'interpolation': 'LINEAR'})
         channels.append({'sampler': si, 'target': {'node': nodeidx[off], 'path': 'rotation'}})
         trackmeta.append({'trackIndex': track.get('track_index'), 'coordinateNodeWordOffset': off, 'sampleCount': len(frames), 'looping': loop})
-    if channels:
-        doc['animations'].append({'name': 'OpenDoor', 'samplers': samplers, 'channels': channels, 'extras': {'tracks': trackmeta, 'note': 'Single opening clip for this HMD entity; all component tracks stay synchronized.'}})
+    if not channels or not trackmeta:
+        raise ValueError(f"DOOR_{door}: no animated coordinate tracks were exported")
+    doc['animations'].append({'name': 'OpenDoor', 'samplers': samplers, 'channels': channels, 'extras': {'tracks': trackmeta, 'note': 'Single opening clip for this HMD entity; all component tracks stay synchronized.'}})
+    actual_triangles = sum(
+        int(buf.accessors[primitive['indices']]['count']) // 3
+        for mesh in doc['meshes'] for primitive in mesh['primitives']
+        if primitive.get('mode', 4) == 4 and 'indices' in primitive
+    )
+    if not doc['meshes'] or actual_triangles <= 0:
+        raise ValueError(f"DOOR_{door}: GLB has no triangle surface meshes")
+    if actual_triangles != expected_triangles:
+        raise ValueError(
+            f"DOOR_{door}: GLB has {actual_triangles} triangles; "
+            f"OBJ/manifest expect {expected_triangles}"
+        )
+    if any(primitive.get('mode', 4) != 4
+           for mesh in doc['meshes'] for primitive in mesh['primitives']):
+        raise ValueError(f"DOOR_{door}: GLB contains a non-triangle primitive")
+    doc['extras']['geometryQA'] = {
+        'objSurfaceTriangles': source_obj_triangles,
+        'glbSurfaceTriangles': actual_triangles,
+        'expectedSurfaceTriangles': expected_triangles,
+        'pointCloudFallback': False,
+    }
     doc['buffers'] = [{'byteLength': len(buf.data)}]
     doc['bufferViews'] = buf.views
     doc['accessors'] = buf.accessors
@@ -158,4 +194,4 @@ def build_one(folder, outpath):
     raw.extend(bd)
     outpath.parent.mkdir(parents=True, exist_ok=True)
     outpath.write_bytes(raw)
-    return {'door_id': door, 'path': str(outpath), 'bytes': len(raw), 'mesh_count': len(doc['meshes']), 'node_count': len(doc['nodes']), 'animation_count': len(doc['animations']), 'track_count': len(trackmeta), 'channel_count': len(channels), 'image_count': len(doc['images']), 'texture_mode': 'textured' if obj == tobj else 'geometry_only'}
+    return {'door_id': door, 'path': str(outpath), 'bytes': len(raw), 'mesh_count': len(doc['meshes']), 'node_count': len(doc['nodes']), 'animation_count': len(doc['animations']), 'track_count': len(trackmeta), 'channel_count': len(channels), 'image_count': len(doc['images']), 'texture_mode': 'textured' if obj == tobj else 'geometry_only', 'source_obj_triangles': source_obj_triangles, 'glb_triangles': actual_triangles, 'expected_triangles': expected_triangles, 'point_cloud_fallback': False}

@@ -110,7 +110,9 @@ class DoorGlbBuilderTests(unittest.TestCase):
                     f"o DOOR_{door}_Block_01_Node_1\nf 1/1 2/2 3/3\n",encoding="utf-8")
                 (geo/f"DOOR_{door}.mtl").write_text("",encoding="utf-8")
                 mf={"segments":{"HMD":{"crc32":"HMD"+door},"BIN":{"crc32":"SAME_BIN"}},
-                    "geometry":{"model_blocks":[{"block_index":1,"coordinate_node_word_offset":1}]}}
+                    "geometry":{"triangles_exported":1,"expected_triangles_from_primitives":1,
+                                "geometry_obj_faces":1,
+                                "model_blocks":[{"block_index":1,"coordinate_node_word_offset":1}]}}
                 an={"track_count":1,"coordinate_nodes":[coordinate(1)],"tracks":[track(0,1)]}
                 (root/"manifest.json").write_text(json.dumps(mf),encoding="utf-8")
                 (root/"animation.json").write_text(json.dumps(an),encoding="utf-8")

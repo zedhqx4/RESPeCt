@@ -48,9 +48,12 @@ the HMD root directory exactly as `n_model_Bind()` does:
 1. Read every non-null model-block root slot from the HMD header.
 2. Walk every unit in that slot's linked unit chain.
 3. Read every category-0 primitive descriptor in the chain.
-4. Decode all supported polygon types (`FT3`, `FT4`, `GT3`, `GT4`).
-5. Keep unsupported or zero-count descriptors in the manifest instead of
-   silently treating them as valid mesh data or discarding their presence.
+4. Decode the textured PS1 polygon types (`FT3`, `FT4`, `GT3`, `GT4`,
+   plus the previously missed `FT4L` and `GT4L`) and the untextured types
+   (`F3L`, `F4L`, `F4_DIV`, `G4_DIV`).
+5. Retain unsupported descriptors in the manifest, but fail the export if any
+   unsupported descriptor has a non-zero polygon count. Never replace an
+   undecoded surface with a vertex cloud and call it a finished door.
 6. Associate model-block slot `b` with coordinate record `b - 1`, matching
    `n_model_Bind()`'s `coords + (i - 1) * 0x50` mapping.
 
@@ -62,19 +65,20 @@ chain, primitive groups, and coordinate-node word offset.
 
 ## Output per door
 
-- `geometry/DOOR_XX_textured.obj`: textured, triangulated geometry, with one
-  named OBJ object per active HMD model block. It is emitted only when every
-  polygon has a resolved TIM/CLUT/TPAGE/UV association.
+- `geometry/DOOR_XX_textured.obj`: complete triangulated surfaces, with one
+  named OBJ object per active HMD model block. It is emitted when all textured
+  polygons have a resolved TIM/CLUT/TPAGE/UV association. Supported untextured
+  PS1 primitive types are still emitted as faces, using a neutral material.
 - `geometry/DOOR_XX_geometry.obj`: complete geometry-only output, always
   emitted with the same object split. It is the safe fallback when any
-  polygon has an unresolved texture association.
+  textured polygon has an unresolved texture association.
 - `geometry/DOOR_XX.mtl`: material definitions.
 - `textures/TIM_XX.png`: TIM images decoded from the paired BIN.
 - `animation.json`: original animation tracks, coordinate hierarchy, and
   explicit `model_blocks[]` ownership.
 - `manifest.json`: source CRCs, geometry groups, model-block mappings,
-  textures, animation summary, unsupported descriptors, and per-polygon
-  unresolved texture diagnostics when applicable.
+  textures, animation summary, unsupported descriptors, expected triangle
+  count, actual OBJ face count, and per-polygon unresolved texture diagnostics.
 - `raw/`: original HMD/BIN source copies unless `--no-raw` is used.
 
 ## Animation data
@@ -202,16 +206,31 @@ labels or a substitute for visual review.
 The exporter preserves model blocks, coordinate hierarchy and raw animation
 tracks; it does **not** assume every door has a handle or rotates on a hinge.
 The GLB builder emits separate HMD entities with synchronized component
-tracks, applies the OBJ-to-glTF V conversion once, and supports geometry-only
-fallbacks. Its build report is a structural export summary; manual visual
-inspection in Blender 2.79 and playback testing in Unreal 4.23 remain separate
-validation steps. Unknown primitive descriptors are retained as point clouds
-for inspection, not presented as decoded surfaces.
+tracks and applies the OBJ-to-glTF V conversion once. Both the OBJ exporter and
+GLB builder fail closed on undecoded drawable primitive descriptors.
 
-The synthetic tests in `tools/tests/test_door_exporter.py` cover multiple
-block roots, multiple category-0 units in a chain, unsupported descriptor
-retention, static coordinate-node ownership, and rejection of an aligned
-`0x03800000` byte-pattern that is not a valid animation-unit header.
-`tools/tests/test_door_glb_builder.py` covers UV conversion, geometry-only
-fallback, synchronized rigid-part tracks, and distinct HMD entries that share
-one BIN remaining separate entities.
+Run the full geometry audit after extraction:
+
+```powershell
+py tools\audit_door_exports.py .\door_export
+```
+
+The audit compares the primitive-derived surface total, manifest, every
+model-block face count, and both OBJ outputs. The GLB builder independently
+checks the OBJ surface count against the generated GLB's indexed triangle
+count. It rejects zero-face doors, point-cloud/line primitives, count
+mismatches, and GLBs without exactly one `OpenDoor` clip.
+
+The untextured PS1 formats are exported as actual polygon faces with a neutral
+material. Their source vertex colours, Gouraud lighting and runtime shading
+are not reconstructed yet. `DOOR_3A` and `DOOR_6B` also retain geometry but
+use geometry-only fallback because their TIM/CLUT/UV associations remain
+unresolved; the exporter records the exact affected polygons instead of
+guessing texture links. Manual visual inspection in Blender 2.79 and
+playback testing in Unreal 4.23 remain separate validation steps.
+
+The synthetic tests cover all newly decoded primitive layouts, untextured
+polygons, unresolved texture fallback, zero-face OBJ rejection, unsupported
+primitive rejection, synchronized rigid-part tracks, distinct HMD entries
+that share one BIN, UV conversion, GLB face-count enforcement, and point-cloud
+rejection.

@@ -65,7 +65,8 @@ def require_index(value: Any, items: list[Any], what: str) -> Any:
     return items[value]
 
 
-def validate(document: dict[str, Any], binary: bytes, raw: bytes) -> dict[str, Any]:
+def validate(document: dict[str, Any], binary: bytes, raw: bytes,
+             expected_triangle_count: int | None = None) -> dict[str, Any]:
     if document.get("asset", {}).get("version") != "2.0":
         fail("glTF asset.version must be 2.0")
     buffers = document.get("buffers", [])
@@ -123,15 +124,19 @@ def validate(document: dict[str, Any], binary: bytes, raw: bytes) -> dict[str, A
             else:
                 index_count = pos.get("count", 0)
             mode = primitive.get("mode", 4)
-            if mode == 4:
-                triangle_count += index_count // 3
-            elif mode == 5:
-                triangle_count += max(0, index_count - 2)
-            elif mode == 6:
-                triangle_count += max(0, index_count - 2)
+            if mode != 4:
+                fail(f"Mesh {mesh_index} contains non-triangle primitive mode {mode}; point clouds/lines are not valid door geometry")
+            if index_count % 3:
+                fail(f"Mesh {mesh_index} has an index count not divisible by three")
+            triangle_count += index_count // 3
         total_triangles += triangle_count
         mesh_summary.append({"mesh_index": mesh_index, "name": mesh.get("name"),
                              "vertices": vertex_count, "triangles": triangle_count})
+
+    if not meshes or total_triangles <= 0:
+        fail("Door GLB contains no triangle surface geometry")
+    if expected_triangle_count is not None and total_triangles != expected_triangle_count:
+        fail(f"Door GLB contains {total_triangles} triangles; expected {expected_triangle_count}")
 
     nodes = document.get("nodes", [])
     parents: dict[int, int] = {}
@@ -172,6 +177,10 @@ def validate(document: dict[str, Any], binary: bytes, raw: bytes) -> dict[str, A
             require_index(image["bufferView"], buffer_views, f"image {image_index} bufferView")
 
     animations = document.get("animations", [])
+    if len(animations) != 1 or animations[0].get("name") != "OpenDoor":
+        fail("Door GLB must contain exactly one OpenDoor animation entity")
+    if not animations[0].get("channels"):
+        fail("OpenDoor animation has no channels")
     channel_summary = []
     for animation_index, animation in enumerate(animations):
         samplers = animation.get("samplers", [])
@@ -256,11 +265,13 @@ def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("glb", type=Path, help="GLB file to validate")
     parser.add_argument("--output", type=Path, help="Optional JSON report path")
+    parser.add_argument("--expected-triangles", type=int,
+                        help="Expected surface triangle total from the door manifest")
     args = parser.parse_args()
     try:
         raw = args.glb.read_bytes()
         document, binary = parse_glb(args.glb)
-        report = validate(document, binary, raw)
+        report = validate(document, binary, raw, args.expected_triangles)
         rendered = json.dumps(report, indent=2)
         print(rendered)
         if args.output:

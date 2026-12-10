@@ -32,6 +32,8 @@ def main():
     for door in ids:
         folder = root / f"DOOR_{door}"
         dst = out / f"DOOR_{door}" / "scene" / f"DOOR_{door}.glb"
+        if dst.exists():
+            dst.unlink()
         try:
             if door == "00" and not a.no_reference_door_00 and ref.is_file():
                 dst.parent.mkdir(parents=True, exist_ok=True)
@@ -44,6 +46,8 @@ def main():
             report["doors_built"] += 1
             print(f"DOOR_{door}: OK")
         except Exception as e:
+            if dst.exists():
+                dst.unlink()
             report["errors"].append({"door_id": door, "error": str(e)})
             print(f"DOOR_{door}: ERROR: {e}")
     rp = a.report or out / "GLB_BUILD_REPORT.json"

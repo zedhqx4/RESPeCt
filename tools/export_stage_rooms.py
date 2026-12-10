@@ -20,7 +20,21 @@ from pathlib import Path
 from typing import Optional
 
 # Primitive IDs are the low 16 bits of the HMD group type word.
+# Primitive layouts are keyed by the low 16 bits of the HMD unit type.
+# Door-specific libgs drivers were cross-checked against port/decomp/gs_drivers.c.
 PRIMITIVES = {
+    0x08: {"kind": "F3L", "stride": 12, "index_offsets": (6, 8, 10),
+           "uv_offsets": (), "textured": False},
+    0x10: {"kind": "F4L", "stride": 16, "index_offsets": (6, 8, 10, 12),
+           "uv_offsets": (), "textured": False},
+    0x11: {"kind": "FT4L", "stride": 24, "index_offsets": (16, 18, 20, 22),
+           "uv_offsets": (0, 4, 8, 12), "clut_offset": 2, "tpage_offset": 6},
+    0x15: {"kind": "GT4L", "stride": 28, "index_offsets": (14, 18, 22, 26),
+           "uv_offsets": (0, 4, 8, 12), "clut_offset": 2, "tpage_offset": 6},
+    0x50: {"kind": "F4_DIV", "stride": 12, "index_offsets": (4, 6, 8, 10),
+           "uv_offsets": (), "textured": False},
+    0x54: {"kind": "G4_DIV", "stride": 24, "index_offsets": (16, 18, 20, 22),
+           "uv_offsets": (), "textured": False},
     0x51: {"kind": "FT4", "stride": 24, "index_offsets": (14, 18, 20, 22),
            "uv_offsets": (4, 8, 12, 16), "clut_offset": 6, "tpage_offset": 10},
     0x55: {"kind": "GT4", "stride": 36, "index_offsets": (26, 30, 32, 34),
@@ -114,6 +128,7 @@ class Polygon:
     material_index: Optional[int] = None
     palette_row: int = 0
     normalized_uvs: tuple[tuple[float, float], ...] = ()
+    textured: bool = True
 
 
 @dataclass
@@ -469,10 +484,13 @@ def parse_polygons(data: bytes, groups: list[PrimitiveGroup], sections: list[lis
         for i in range(group.count):
             rec = group.start + i * group.stride
             indices = tuple(u16(data, rec + off) for off in spec["index_offsets"])
-            uvs = tuple((data[rec + off], data[rec + off + 1]) for off in spec["uv_offsets"])
-            clut = u16(data, rec + spec["clut_offset"])
-            tpage = u16(data, rec + spec["tpage_offset"])
-            polygons.append(Polygon(group.kind, indices, uvs, clut, tpage))
+            textured = spec.get("textured", True)
+            uvs = (tuple((data[rec + off], data[rec + off + 1])
+                         for off in spec["uv_offsets"]) if textured else ())
+            clut = u16(data, rec + spec["clut_offset"]) if textured else 0
+            tpage = u16(data, rec + spec["tpage_offset"]) if textured else 0
+            polygons.append(Polygon(group.kind, indices, uvs, clut, tpage,
+                                    textured=textured))
         polygons_by_group.append((group, polygons))
     return polygons_by_group, vertices
 
@@ -492,6 +510,8 @@ def resolve_room_textures(models: list[HmdModel]) -> None:
     for model in models:
         for _group, polygons in model.polygons_by_group:
             for poly in polygons:
+                if not getattr(poly, "textured", True):
+                    continue
                 owner, index, palette_row, uv = resolve_polygon_texture(poly, catalog)
                 poly.material_owner = owner
                 poly.material_index = index
@@ -599,18 +619,23 @@ def export_room(room: str, stage: str, models: list[HmdModel], output_root: Path
                     material_names.add((owner, poly.material_index))
             for (owner, material_index, palette_row), group_polys in by_material.items():
                 owner_stem = Path(owner).stem
-                material_name = (f"{owner_stem}_tex_{material_index:02d}" +
-                                 (f"_pal_{palette_row:02d}" if palette_row else ""))
-                group_label = f"{model_name}_{group.kind}_tex_{material_index:02d}_from_{owner_stem}"
+                material_name = (
+                    f"{owner_stem}_Untextured" if material_index < 0 else
+                    f"{owner_stem}_tex_{material_index:02d}" +
+                    (f"_pal_{palette_row:02d}" if palette_row else "")
+                )
+                group_label = (f"{model_name}_{group.kind}_Untextured" if material_index < 0 else
+                               f"{model_name}_{group.kind}_tex_{material_index:02d}_from_{owner_stem}")
                 textured_lines += [f"g {group_label}", f"usemtl {material_name}"]
                 geometry_lines += [f"g {group_label}"]
                 for poly in group_polys:
                     local_vt = []
-                    for uu, vv in poly.normalized_uvs:
-                        textured_lines.append(f"vt {uu:.8f} {vv:.8f}")
-                        local_vt.append(vt_index)
-                        vt_index += 1
-                    total_uv += len(local_vt)
+                    if getattr(poly, "textured", True):
+                        for uu, vv in poly.normalized_uvs:
+                            textured_lines.append(f"vt {uu:.8f} {vv:.8f}")
+                            local_vt.append(vt_index)
+                            vt_index += 1
+                        total_uv += len(local_vt)
                     if len(poly.vertex_indices) == 4:
                         total_quads += 1
                         tri_specs = quad_triangles(poly, inward)
@@ -619,8 +644,12 @@ def export_room(room: str, stage: str, models: list[HmdModel], output_root: Path
                         tri_specs = [triangle_face(poly, inward)]
                     for vertex_indices, corner_indices in tri_specs:
                         v_tokens = [str(obj_vertex_base + index + 1) for index in vertex_indices]
-                        vt_tokens = [str(local_vt[index]) for index in corner_indices]
-                        textured_lines.append("f " + " ".join(f"{v}/{t}" for v, t in zip(v_tokens, vt_tokens)))
+                        if getattr(poly, "textured", True):
+                            vt_tokens = [str(local_vt[index]) for index in corner_indices]
+                            face_text = " ".join(f"{v}/{t}" for v, t in zip(v_tokens, vt_tokens))
+                        else:
+                            face_text = " ".join(v_tokens)
+                        textured_lines.append("f " + face_text)
                         geometry_lines.append("f " + " ".join(v_tokens))
                         total_out_tris += 1
                 textured_lines.append("")
@@ -629,6 +658,19 @@ def export_room(room: str, stage: str, models: list[HmdModel], output_root: Path
 
     mtl_material_paths = dict(texture_paths)
     write_mtl(geom_dir / mtl_name, material_names, mtl_material_paths)
+    untextured_models = {
+        Path(model.filename).stem for model in models
+        if any(not getattr(poly, "textured", True)
+               for _group, polygons in model.polygons_by_group for poly in polygons)
+    }
+    if untextured_models:
+        with (geom_dir / mtl_name).open("a", encoding="utf-8") as mtl:
+            for model_name in sorted(untextured_models):
+                mtl.write(
+                    f"\nnewmtl {model_name}_Untextured\n"
+                    "Ka 1.0 1.0 1.0\nKd 1.0 1.0 1.0\n"
+                    "Ks 0.0 0.0 0.0\nd 1.0\n"
+                )
     geom_dir.mkdir(parents=True, exist_ok=True)
     (geom_dir / textured_name).write_text("\n".join(textured_lines), encoding="utf-8")
     (geom_dir / geometry_name).write_text("\n".join(geometry_lines), encoding="utf-8")
