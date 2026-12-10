@@ -717,6 +717,8 @@ def resolve_door_textures(polygons_by_group, catalog):
     for group, polygons in polygons_by_group:
         block_index = getattr(group, "block_index", None)
         for polygon_index, poly in enumerate(polygons):
+            if not getattr(poly, "textured", True):
+                continue
             try:
                 owner, index, palette_row, uv = stage.resolve_polygon_texture(poly, catalog)
             except ValueError as exc:
@@ -765,6 +767,18 @@ def export_door(door_id: str, pair: dict[str, DoorSegment], archive: bytes,
     hmd_data = extract_segment(archive, hmd_seg)
     bin_data = extract_segment(archive, bin_seg)
     model = parse_door_hmd(f"DOOR_{door_id}.HMD", hmd_data)
+    unsupported_surface_descriptors = [
+        item for item in model.unsupported_groups if int(item.get("count", 0)) > 0
+    ]
+    if unsupported_surface_descriptors:
+        details = ", ".join(
+            f"{item['raw_type']} x{item['count']} (block {item['block_index']})"
+            for item in unsupported_surface_descriptors
+        )
+        raise ValueError(
+            f"DOOR_{door_id}: export refused because drawable primitive formats "
+            f"are not decoded: {details}. No partial door asset will be generated."
+        )
     tim_blocks = parse_tim_blocks(bin_data)
     catalog = [(f"DOOR_{door_id}.BIN", block.image) for block in tim_blocks]
 
@@ -772,7 +786,12 @@ def export_door(door_id: str, pair: dict[str, DoorSegment], archive: bytes,
         model.polygons_by_group, catalog
     )
     total_polygons = sum(len(polygons) for _group, polygons in model.polygons_by_group)
-    textured_export = resolved_texture_polygons == total_polygons
+    untextured_polygon_count = sum(
+        1 for _group, polygons in model.polygons_by_group
+        for poly in polygons if not getattr(poly, "textured", True)
+    )
+    expected_textured_polygons = total_polygons - untextured_polygon_count
+    textured_export = resolved_texture_polygons == expected_textured_polygons
 
     door_root = output_root / f"DOOR_{door_id}"
     geometry_dir = door_root / "geometry"
@@ -830,26 +849,50 @@ def export_door(door_id: str, pair: dict[str, DoorSegment], archive: bytes,
                 triangles = [stage.triangle_face(poly, inward=inward)]
             for indices, corners in triangles:
                 if textured_export:
-                    if poly.material_index is None or not poly.normalized_uvs:
-                        raise ValueError(f"DOOR_{door_id}: texture audit inconsistent with polygon data")
-                    mat = f"DOOR_{door_id}_tex_{poly.material_index:02d}"
-                    if poly.palette_row:
-                        mat += f"_pal_{poly.palette_row:02d}"
+                    if getattr(poly, "textured", True):
+                        if poly.material_index is None or not poly.normalized_uvs:
+                            raise ValueError(f"DOOR_{door_id}: texture audit inconsistent with polygon data")
+                        mat = f"DOOR_{door_id}_tex_{poly.material_index:02d}"
+                        if poly.palette_row:
+                            mat += f"_pal_{poly.palette_row:02d}"
+                    else:
+                        mat = f"DOOR_{door_id}_Untextured"
                     if mat != current_material:
                         textured_lines.append(f"usemtl {mat}")
                         current_material = mat
-                    uv_refs = []
-                    for corner in corners:
-                        u, v = poly.normalized_uvs[corner]
-                        textured_lines.append(f"vt {u:.8f} {v:.8f}")
-                        uv_refs.append(vt_index)
-                        vt_index += 1
-                    textured_face = " ".join(
-                        f"{vertex + 1}/{uv}" for vertex, uv in zip(indices, uv_refs)
-                    )
+                    if getattr(poly, "textured", True):
+                        uv_refs = []
+                        for corner in corners:
+                            u, v = poly.normalized_uvs[corner]
+                            textured_lines.append(f"vt {u:.8f} {v:.8f}")
+                            uv_refs.append(vt_index)
+                            vt_index += 1
+                        textured_face = " ".join(
+                            f"{vertex + 1}/{uv}" for vertex, uv in zip(indices, uv_refs)
+                        )
+                    else:
+                        textured_face = " ".join(str(vertex + 1) for vertex in indices)
                     textured_lines.append(f"f {textured_face}")
                 geometry_lines.append("f " + " ".join(str(v + 1) for v in indices))
                 out_triangles += 1
+
+    expected_triangles = sum(
+        2 if len(poly.vertex_indices) == 4 else 1
+        for _group, polygons in model.polygons_by_group for poly in polygons
+    )
+    geometry_obj_faces = sum(1 for line in geometry_lines if line.startswith("f "))
+    if out_triangles != expected_triangles or geometry_obj_faces != expected_triangles:
+        raise ValueError(
+            f"DOOR_{door_id}: geometry audit failed: expected {expected_triangles} "
+            f"triangles, emitted {out_triangles} triangles and {geometry_obj_faces} OBJ faces"
+        )
+    if textured_export:
+        textured_obj_faces = sum(1 for line in textured_lines if line.startswith("f "))
+        if textured_obj_faces != expected_triangles:
+            raise ValueError(
+                f"DOOR_{door_id}: textured OBJ has {textured_obj_faces} faces; "
+                f"expected {expected_triangles}"
+            )
 
     geometry_dir.mkdir(parents=True, exist_ok=True)
     geometry_obj.write_text("\n".join(geometry_lines) + "\n", encoding="utf-8")
@@ -859,6 +902,13 @@ def export_door(door_id: str, pair: dict[str, DoorSegment], archive: bytes,
         # Do not leave a stale/incomplete textured OBJ for downstream importers.
         textured_obj.unlink()
     stage.write_mtl(mtl_path, material_names, texture_paths)
+    if textured_export and untextured_polygon_count:
+        with mtl_path.open("a", encoding="utf-8") as mtl:
+            mtl.write(
+                f"\nnewmtl DOOR_{door_id}_Untextured\n"
+                "Ka 1.0 1.0 1.0\nKd 1.0 1.0 1.0\n"
+                "Ks 0.0 0.0 0.0\nd 1.0\n"
+            )
 
     sections = model.sections
     animation = parse_door_animation(hmd_data, sections)
@@ -890,7 +940,7 @@ def export_door(door_id: str, pair: dict[str, DoorSegment], archive: bytes,
         (raw_dir / f"DOOR_{door_id}.BIN").write_bytes(bin_data)
 
     polygon_count = sum(g.count for g in model.groups)
-    matched_polygons = sum(len(p) for _g, p in model.polygons_by_group)
+    matched_polygons = resolved_texture_polygons
     manifest = {
         "door_id": door_id,
         "source_archive": "B/DOORANM.BIN",
@@ -905,8 +955,15 @@ def export_door(door_id: str, pair: dict[str, DoorSegment], archive: bytes,
             "primitive_groups": [{"kind": g.kind, "count": g.count} for g in model.groups],
             "polygons": polygon_count,
             "textured_polygons": matched_polygons,
+            "untextured_polygons": untextured_polygon_count,
             "unresolved_texture_polygons": len(unresolved_texture_assignments),
-            "texture_export_mode": "textured" if textured_export else "geometry_only_fallback",
+            "texture_export_mode": (
+                "geometry_only_fallback" if not textured_export else
+                "untextured" if untextured_polygon_count == total_polygons else
+                "mixed" if untextured_polygon_count else "textured"
+            ),
+            "expected_triangles_from_primitives": expected_triangles,
+            "geometry_obj_faces": geometry_obj_faces,
             "unresolved_texture_assignments": unresolved_texture_assignments,
             "triangles_exported": out_triangles,
             "unsupported_groups": model.unsupported_groups,
@@ -958,6 +1015,8 @@ def export_door(door_id: str, pair: dict[str, DoorSegment], archive: bytes,
             "The HMD root directory is traversed slot-by-slot, matching n_model_Bind(); no global largest-table heuristic is used.",
             "OBJ remains a static combined file, but each active HMD model block is emitted as its own named OBJ object; model_blocks and animation.json preserve the exact coordinate ownership for animation import.",
             "If any polygon has an unresolved CLUT/TPAGE-to-TIM/UV mapping, the exporter preserves all faces in the geometry-only OBJ and omits the incomplete textured OBJ; unresolved assignments are listed in the manifest.",
+            "Untextured F3/F4 and subdividing F4/G4 primitive formats are emitted as actual polygon faces with a neutral material.",
+            "The exporter refuses to write a door if a drawable primitive descriptor is not decoded or the output face total differs from the primitive-derived triangle total.",
         ],
     }
     (door_root / "manifest.json").write_text(json.dumps(manifest, indent=2), encoding="utf-8")
@@ -1024,6 +1083,8 @@ def main() -> int:
              "polygons": item["geometry"]["polygons"], "tim_count": len(item["textures"]),
              "animation_tracks": item["animation"]["track_count"],
              "texture_export_mode": item["geometry"]["texture_export_mode"],
+             "untextured_polygons": item["geometry"]["untextured_polygons"],
+             "triangles_exported": item["geometry"]["triangles_exported"],
              "unresolved_texture_polygons": item["geometry"]["unresolved_texture_polygons"]}
             for item in all_results
         ],

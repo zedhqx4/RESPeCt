@@ -63,6 +63,20 @@ class DoorGlbBuilderTests(unittest.TestCase):
         for a,b in zip(got,[(0.1,0.8),(0.5,0.6),(0.9,0.2)]):
             self.assertAlmostEqual(a[0],b[0],places=6); self.assertAlmostEqual(a[1],b[1],places=6)
 
+    def test_untextured_faces_without_uvs_are_emitted_as_surface_triangles(self):
+        buf=builder.Buffer()
+        doc={"images":[],"textures":[],"materials":[]}
+        obj={"name":"Untextured","faces":{"DOOR_Untextured":[[(0,None),(1,None),(2,None)]]}}
+        primitives=builder.mesh_primitives(
+            obj,[(0,0,0),(1,0,0),(0,1,0)],[],{},buf,doc,{}, {}, {}
+        )
+        self.assertEqual(len(primitives),1)
+        self.assertEqual(primitives[0]["mode"],4)
+        index_accessor=buf.accessors[primitives[0]["indices"]]
+        self.assertEqual(index_accessor["count"],3)
+        uv_accessor=buf.accessors[primitives[0]["attributes"]["TEXCOORD_0"]]
+        self.assertEqual(uv_accessor["count"],3)
+
     def test_multiple_rigid_part_tracks_stay_in_one_entity_open_clip(self):
         with tempfile.TemporaryDirectory() as td:
             root=Path(td)/"DOOR_19"; geo=root/"geometry"; geo.mkdir(parents=True)

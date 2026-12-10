@@ -6,6 +6,7 @@ import shutil
 from pathlib import Path
 
 from door_glb_scene import build_one
+import validate_door_glb
 from door_glb_core import Buffer, obj_v_to_gltf, mesh_primitives
 
 
@@ -25,6 +26,7 @@ def main():
            if a.door else sorted(x.name[5:] for x in root.glob("DOOR_*") if x.is_dir()))
     report = {
         "doors_requested": len(ids), "doors_built": 0, "errors": [], "doors": [],
+        "qa_policy": "Every GLB must contain surface triangles matching the manifest, exactly one OpenDoor clip, no non-triangle primitives, and no vertex-cloud fallback.",
         "animation_policy": "One independent GLB entity per DOOR_XX HMD entry. All its component tracks are synchronized in one OpenDoor clip; separate HMD entries are never merged.",
         "uv_policy": "Convert OBJ V to glTF T once using T=1-V.",
     }
@@ -35,6 +37,20 @@ def main():
         if dst.exists():
             dst.unlink()
         try:
+            manifest = json.loads((folder / "manifest.json").read_text(encoding="utf-8"))
+            geometry = manifest.get("geometry", {})
+            unsupported = [item for item in geometry.get("unsupported_groups", [])
+                           if int(item.get("count", 0)) > 0]
+            for block in geometry.get("model_blocks", []):
+                unsupported.extend(item for item in block.get("unsupported_groups", [])
+                                   if int(item.get("count", 0)) > 0)
+            if unsupported:
+                raise ValueError(f"undecoded drawable primitive descriptors remain: {unsupported}")
+            expected_triangles = int(geometry.get(
+                "expected_triangles_from_primitives", geometry.get("triangles_exported", 0)
+            ))
+            if expected_triangles <= 0:
+                raise ValueError("manifest reports zero expected surface triangles")
             if door == "00" and not a.no_reference_door_00 and ref.is_file():
                 dst.parent.mkdir(parents=True, exist_ok=True)
                 shutil.copy2(ref, dst)
@@ -42,6 +58,20 @@ def main():
                           "bytes": dst.stat().st_size}
             else:
                 result = build_one(folder, dst)
+            raw = dst.read_bytes()
+            gltf, binary = validate_door_glb.parse_glb(dst)
+            validation = validate_door_glb.validate(
+                gltf, binary, raw, expected_triangle_count=expected_triangles
+            )
+            result["validation"] = {
+                "status": "passed",
+                "triangle_count": validation["triangle_count_total"],
+                "expected_triangle_count": expected_triangles,
+                "animation_count": validation["animation_count"],
+                "animation_channel_count": validation["animation_channel_count"],
+                "point_cloud_fallback": False,
+                "sha256": validation["sha256"],
+            }
             report["doors"].append(result)
             report["doors_built"] += 1
             print(f"DOOR_{door}: OK")
