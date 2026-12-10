@@ -159,9 +159,28 @@ camera specification. Near/far clip planes are also not supplied by the HMD.
 
 ## Validation status
 
-The block walker and block-to-coordinate mapping were checked against six
-available door HMDs (`00`, `02`, `09`, `0B`, `45`, `A4`). The synthetic tests in
-`tools/tests/test_door_exporter.py` cover multiple block roots, multiple
-category-0 units in a chain, unsupported descriptor retention, and static
-coordinate-node ownership. This does not claim that all 154 doors have been
-fully exported and visually inspected.
+The HMD/BIN directory audit covers all **154 unique door IDs** in
+`modfs_pc.h`. For every pair, the indexed HMD and BIN segments were extracted
+from the uploaded `B/DOORANM.BIN` and passed their table CRC checks. The
+structural pass also walked the HMD pointer sections, active model-block
+chains, supported primitive descriptors and vertex-index bounds, coordinate
+parent links, animation track directories, and each BIN's TIM block directory.
+
+The transform-track audit shows why one fixed door rig would be wrong. Based
+on time-varying tracks that affect a geometry node or one of its ancestors,
+the 154 entries divide into 92 with rotational changes only, 32 with
+translational changes only, 9 with both, and 21 with no varying mesh-affecting
+track. These are source-transform signatures, not hand-assigned semantic
+labels or a substitute for visual review.
+
+The exporter therefore preserves model blocks, coordinate hierarchy and raw
+animation tracks; it does **not** assume every object has a handle or rotates
+on a hinge. `DOOR_00.glb` remains one illustrative scene sample. The current
+general exporter writes geometry, textures, manifests and `animation.json`;
+it does not yet auto-build and visually validate a complete animated Blender
+or Unreal scene for all 154 entries.
+
+The synthetic tests in `tools/tests/test_door_exporter.py` cover multiple
+block roots, multiple category-0 units in a chain, unsupported descriptor
+retention, static coordinate-node ownership, and rejection of an aligned
+`0x03800000` byte-pattern that is not a valid animation-unit header.

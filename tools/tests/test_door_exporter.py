@@ -117,5 +117,21 @@ class DoorModelBlockTests(unittest.TestCase):
         self.assertEqual(len(model.model_blocks), 2)
 
 
+class DoorAnimationUnitDiscoveryTests(unittest.TestCase):
+    def test_ignores_aligned_marker_without_a_valid_track_directory(self):
+        data = bytearray(0x100)
+
+        # A valid one-track unit: 1 + 7 words and a 7-word track record.
+        _put_u32(data, 0x20, 0x03800000)
+        _put_u32(data, 0x24, 0x80010008)
+        _put_u16(data, 0x2C, 7)
+
+        # This marker is aligned, but its following header is not an animation directory.
+        _put_u32(data, 0x80, 0x03800000)
+        _put_u32(data, 0x84, 0)
+
+        self.assertEqual(exporter.find_door_animation_units(bytes(data)), [0x20])
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

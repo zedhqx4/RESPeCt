@@ -430,22 +430,44 @@ def parse_door_hmd(filename: str, data: bytes):
     return model
 
 
-def parse_door_animation(hmd: bytes, sections: list[list[int]]) -> dict[str, Any]:
-    """Extract key tracks using the HMD's section pointers and runtime layout."""
-    positions = []
+def find_door_animation_units(hmd: bytes) -> list[int]:
+    """Find structurally valid animation units, ignoring aligned byte-pattern noise.
+
+    The marker 0x03800000 can also occur inside unrelated HMD data. A real
+    animation unit is followed by a track-directory header whose count and
+    word length agree with the fixed 7-word track records.
+    """
+    positions: list[int] = []
     needle = struct.pack("<I", 0x03800000)
     at = 0
     while True:
         at = hmd.find(needle, at)
         if at < 0:
             break
-        if at % 4 == 0:
-            positions.append(at)
+        if at % 4 == 0 and at + 8 <= len(hmd):
+            unit_header = u32(hmd, at + 4)
+            candidate_track_count = (unit_header >> 16) & 0x7FFF
+            candidate_unit_words = unit_header & 0xFFFF
+            records_at = at + 8
+            if (1 <= candidate_track_count <= 128
+                    and candidate_unit_words == 1 + candidate_track_count * 7
+                    and records_at + candidate_track_count * 28 <= len(hmd)):
+                if all(
+                    u16(hmd, records_at + i * 28 + 4) == 7
+                    for i in range(candidate_track_count)
+                ):
+                    positions.append(at)
         at += 4
+    return positions
+
+
+def parse_door_animation(hmd: bytes, sections: list[list[int]]) -> dict[str, Any]:
+    """Extract key tracks using the HMD's section pointers and runtime layout."""
+    positions = find_door_animation_units(hmd)
     if not positions:
         return {"present": False, "track_count": 0, "tracks": [], "sequence_types": []}
     if len(positions) != 1:
-        raise ValueError(f"Expected one 0x03800000 animation unit, found {len(positions)}")
+        raise ValueError(f"Expected one valid 0x03800000 animation unit, found {len(positions)}")
     if len(sections) < 2 or len(sections[1]) < 4:
         raise ValueError("HMD animation unit exists but animation pointer section is incomplete")
 
