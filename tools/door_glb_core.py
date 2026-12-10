@@ -74,7 +74,7 @@ class Buffer:
         self.views.append(v); return len(self.views)-1
 
     def acc(self, vals, typ, ctype=5126, target=None, bounds=False):
-        n={"SCALAR":1,"VEC2":2,"VEC3":3,"VEC4":4}[typ]
+        n={"SCALAR":1,"VEC2":2,"VEC3":3,"VEC4":4,"MAT4":16}[typ]
         rows=[list(v) if isinstance(v,(tuple,list)) else [v] for v in vals]
         if any(len(r)!=n for r in rows): raise ValueError("Invalid accessor row width")
         flat=[x for r in rows for x in r]
