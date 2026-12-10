@@ -43,15 +43,50 @@ def sample_track(track):
 
 
 
-def _identity_bind_matrices(joint_count):
-    # OBJ vertices are in each source coordinate node's local space. Identity
-    # inverse-bind matrices preserve the original node-parented bind pose when
-    # rigid meshes are moved beside the common armature root.
-    identity = [1.0, 0.0, 0.0, 0.0,
-                0.0, 1.0, 0.0, 0.0,
-                0.0, 0.0, 1.0, 0.0,
-                0.0, 0.0, 0.0, 1.0]
-    return [identity[:] for _ in range(joint_count)]
+def _mat4_from_trs(node):
+    t = node.get('translation', [0.0, 0.0, 0.0])
+    q = node.get('rotation', [0.0, 0.0, 0.0, 1.0])
+    x, y, z, w = q
+    return [
+        [1-2*(y*y+z*z), 2*(x*y-z*w), 2*(x*z+y*w), t[0]],
+        [2*(x*y+z*w), 1-2*(x*x+z*z), 2*(y*z-x*w), t[1]],
+        [2*(x*z-y*w), 2*(y*z+x*w), 1-2*(x*x+y*y), t[2]],
+        [0.0, 0.0, 0.0, 1.0],
+    ]
+
+
+def _mat4_mul(a, b):
+    return [[sum(a[r][k] * b[k][col] for k in range(4))
+             for col in range(4)] for r in range(4)]
+
+
+def _inverse_rigid(m):
+    # Coordinate hierarchy has rigid transforms (rotation + translation only).
+    out = [[m[c][r] if r < 3 and c < 3 else 0.0
+            for c in range(4)] for r in range(4)]
+    out[3] = [0.0, 0.0, 0.0, 1.0]
+    for r in range(3):
+        out[r][3] = -sum(out[r][k] * m[k][3] for k in range(3))
+    return out
+
+
+def _gltf_mat4_column_major(m):
+    return [m[r][c] for c in range(4) for r in range(4)]
+
+
+def _coordinate_global_matrices(coords, nodeidx, doc):
+    cache = {}
+    def global_for(offset):
+        if offset in cache:
+            return cache[offset]
+        node = coords[offset]
+        local = _mat4_from_trs(doc['nodes'][nodeidx[offset]])
+        parent = node.get('parent_node_word_offset')
+        result = (_mat4_mul(global_for(int(parent)), local)
+                  if parent is not None and int(parent) in coords else local)
+        cache[offset] = result
+        return result
+    return {offset: global_for(offset) for offset in coords}
 
 
 def build_one(folder, outpath):
