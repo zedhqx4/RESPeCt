@@ -101,8 +101,13 @@ class DoorGlbBuilderTests(unittest.TestCase):
             self.assertEqual(len(doc["animations"][0]["channels"]),4)
             self.assertEqual(len(doc.get("skins", [])), 1)
             skin = doc["skins"][0]
-            self.assertEqual(len(skin["joints"]), 2)
+            self.assertEqual(len(skin["joints"]), 3)
+            self.assertEqual(skin["skeleton"], 0)
+            self.assertIn(0, skin["joints"])
             self.assertEqual(skin["inverseBindMatrices"] >= 0, True)
+            ibm = doc["accessors"][skin["inverseBindMatrices"]]
+            self.assertEqual(ibm["type"], "MAT4")
+            self.assertEqual(ibm["count"], 3)
             skinned_nodes = [n for n in doc["nodes"] if "mesh" in n]
             self.assertEqual(len(skinned_nodes), 2)
             self.assertTrue(all(n.get("skin") == 0 for n in skinned_nodes))
