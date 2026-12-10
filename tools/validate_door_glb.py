@@ -190,6 +190,43 @@ def validate(document: dict[str, Any], binary: bytes, raw: bytes,
         ibm = require_index(skin["inverseBindMatrices"], accessors, "inverseBindMatrices")
         if ibm.get("type") != "MAT4" or ibm.get("componentType") != 5126 or ibm.get("count") != len(joints):
             fail(f"Skin {skin_index} inverseBindMatrices count/type mismatch")
+    def _mat4_mul(a, b):
+        return [[sum(a[r][k] * b[k][c] for k in range(4))
+                 for c in range(4)] for r in range(4)]
+
+    def _node_local_matrix(node):
+        if "matrix" in node:
+            values = node["matrix"]
+            if len(values) != 16:
+                fail("Node matrix must contain 16 values")
+            return [[float(values[c * 4 + r]) for c in range(4)]
+                    for r in range(4)]
+        t = node.get("translation", [0.0, 0.0, 0.0])
+        q = node.get("rotation", [0.0, 0.0, 0.0, 1.0])
+        scale = node.get("scale", [1.0, 1.0, 1.0])
+        x, y, z, w = [float(value) for value in q]
+        rotation = [
+            [1-2*(y*y+z*z), 2*(x*y-z*w), 2*(x*z+y*w)],
+            [2*(x*y+z*w), 1-2*(x*x+z*z), 2*(y*z-x*w)],
+            [2*(x*z-y*w), 2*(y*z+x*w), 1-2*(x*x+y*y)],
+        ]
+        return [
+            [rotation[row][col] * float(scale[col]) for col in range(3)] + [float(t[row])]
+            for row in range(3)
+        ] + [[0.0, 0.0, 0.0, 1.0]]
+
+    global_cache = {}
+    def _node_global_matrix(node_index):
+        if node_index in global_cache:
+            return global_cache[node_index]
+        local = _node_local_matrix(nodes[node_index])
+        parent = parents.get(node_index)
+        result = (_mat4_mul(_node_global_matrix(parent), local)
+                  if parent is not None else local)
+        global_cache[node_index] = result
+        return result
+
+    skin_bind_max_matrix_error = 0.0
     skinned_mesh_nodes = 0
     for node_index, node in enumerate(nodes):
         if "mesh" not in node:
@@ -198,6 +235,23 @@ def validate(document: dict[str, Any], binary: bytes, raw: bytes,
             fail(f"Mesh node {node_index} is not attached to a skin")
         skin = require_index(node["skin"], skins, f"node {node_index} skin")
         joints = skin["joints"]
+        mesh_global = _node_global_matrix(node_index)
+        ibm_accessor = require_index(skin["inverseBindMatrices"], accessors, "inverseBindMatrices")
+        ibm_view = require_index(ibm_accessor.get("bufferView"), buffer_views, "inverseBindMatrices bufferView")
+        ibm_base = ibm_view.get("byteOffset", 0) + ibm_accessor.get("byteOffset", 0)
+        ibm_stride = ibm_view.get("byteStride", 64)
+        for joint_slot, joint_node in enumerate(joints):
+            packed = struct.unpack_from("<16f", binary, ibm_base + joint_slot * ibm_stride)
+            inverse_bind = [[packed[col * 4 + row] for col in range(4)] for row in range(4)]
+            reconstructed_mesh = _mat4_mul(_node_global_matrix(joint_node), inverse_bind)
+            for row in range(4):
+                for col in range(4):
+                    skin_bind_max_matrix_error = max(
+                        skin_bind_max_matrix_error,
+                        abs(reconstructed_mesh[row][col] - mesh_global[row][col])
+                    )
+        if skin_bind_max_matrix_error > 1e-3:
+            fail(f"Skin bind matrices do not preserve the bind pose (max matrix error {skin_bind_max_matrix_error:.6g})")
         skinned_mesh_nodes += 1
         mesh = require_index(node["mesh"], meshes, f"node {node_index} mesh")
         for primitive in mesh.get("primitives", []):
@@ -320,6 +374,7 @@ def validate(document: dict[str, Any], binary: bytes, raw: bytes,
         "skin_count": len(skins),
         "joint_count": sum(len(skin.get("joints", [])) for skin in skins),
         "skinned_mesh_node_count": skinned_mesh_nodes,
+        "skin_bind_max_matrix_error": skin_bind_max_matrix_error,
         "animation_count": len(animations),
         "animation_channel_count": len(channel_summary),
         "animation_samples_per_channel": sorted({c["samples"] for c in channel_summary}),
