@@ -149,7 +149,20 @@ def build_one(folder, outpath):
         tr = raw.get('translation_s32', [0, 0, 0])
         rot = raw.get('matrix_rotation_3x3_s16', [4096, 0, 0, 0, 4096, 0, 0, 0, 4096])
         nodeidx[off] = len(doc['nodes'])
-        doc['nodes'].append({'name': f'Coordinate_Node_{off}', 'translation': [tr[0] * UNIT, -tr[1] * UNIT, -tr[2] * UNIT], 'rotation': initial_quat(rot), 'extras': {'ps1CoordinateNodeWordOffset': off, 'ps1ParentNodeWordOffset': n.get('parent_node_word_offset'), 'animatedByTracks': n.get('animated_by_tracks', [])}})
+        node_name = (f'FIXCameraAnchor_Node_{off}' if door == '00' and off == 61
+                     else f'Coordinate_Node_{off}')
+        node_extras = {'ps1CoordinateNodeWordOffset': off,
+                       'ps1ParentNodeWordOffset': n.get('parent_node_word_offset'),
+                       'animatedByTracks': n.get('animated_by_tracks', [])}
+        if door == '00' and off == 61:
+            node_extras.update({
+                'runtimeRole': 'Attach a regular Unreal UCameraComponent to this bone/socket.',
+                'cameraRelativeRotationUnrealDegrees': [0.0, 0.0, 270.0],
+                'cameraRelativeScale': [1.0, 1.0, 1.0],
+            })
+        doc['nodes'].append({'name': node_name,
+                             'translation': [tr[0] * UNIT, -tr[1] * UNIT, -tr[2] * UNIT],
+                             'rotation': initial_quat(rot), 'extras': node_extras})
     roots = []
     for off, n in sorted(coords.items()):
         p = n.get('parent_node_word_offset')
@@ -167,7 +180,14 @@ def build_one(folder, outpath):
     # One common root keeps independent coordinate branches in one skeleton.
     joint_nodes = [0] + [nodeidx[off] for off in joint_offsets]
     joint_index = {off: i + 1 for i, off in enumerate(joint_offsets)}
-    inverse_bind = _identity_bind_matrices(len(joint_nodes))
+    coordinate_globals = _coordinate_global_matrices(coords, nodeidx, doc)
+    root_identity = [[1.0, 0.0, 0.0, 0.0],
+                     [0.0, 1.0, 0.0, 0.0],
+                     [0.0, 0.0, 1.0, 0.0],
+                     [0.0, 0.0, 0.0, 1.0]]
+    joint_globals = [root_identity] + [coordinate_globals[off] for off in joint_offsets]
+    inverse_bind = [_gltf_mat4_column_major(_inverse_rigid(matrix))
+                    for matrix in joint_globals]
     ibm_accessor = buf.acc(inverse_bind, 'MAT4')
     doc['skins'] = [{'name': f'DOOR_{door}_Skeleton',
                      'skeleton': 0,
@@ -182,7 +202,11 @@ def build_one(folder, outpath):
     for bi, no, o in parsed:
         if no not in joint_index:
             raise ValueError(f"DOOR_{door}: model block {bi} has no coordinate joint for node offset {no}")
-        prim = mesh_primitives(o, verts, uvs, materials, buf, doc, imagecache, texcache, matcache)
+        # OBJ vertices are local to their owning coordinate node. Bake them
+        # into the common armature-root mesh space; inverse-bind matrices then
+        # reconstruct the original rigid hierarchy at the bind pose.
+        prim = mesh_primitives(o, verts, uvs, materials, buf, doc, imagecache,
+                               texcache, matcache, vertex_transform=coordinate_globals[no])
         if not prim:
             continue
         ji = joint_index[no]
