@@ -166,6 +166,7 @@ def build_one(folder, outpath):
                 'runtimeRole': 'Attach a regular Unreal UCameraComponent to this bone/socket.',
                 'cameraRelativeRotationUnrealDegrees': [0.0, 0.0, 270.0],
                 'cameraRelativeScale': [1.0, 1.0, 1.0],
+                'unrealBoneNameHint': 'B_DOOR_00_Skeleton_4_FIXCameraAnchor_Node_61',
             })
         doc['nodes'].append({'name': node_name,
                              'translation': [tr[0] * UNIT, -tr[1] * UNIT, -tr[2] * UNIT],
@@ -296,6 +297,7 @@ def build_one(folder, outpath):
         doc['extras']['cameraRig'] = {
             'mode': 'animated bone anchor + regular Unreal CameraComponent',
             'anchorBone': 'FIXCameraAnchor_Node_61',
+            'unrealBoneNameHint': 'B_DOOR_00_Skeleton_4_FIXCameraAnchor_Node_61',
             'cameraComponent': 'UCameraComponent',
             'relativeRotationUnrealDegrees': [0.0, 0.0, 270.0],
             'relativeScale': [1.0, 1.0, 1.0],
