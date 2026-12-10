@@ -4,14 +4,21 @@ This directory stores a compact source snapshot for the door HMD exporter v2. Th
 - `source.tar.xz.part00` through `part04`: raw binary slices.
 - `source.tar.xz.part05.b64`: Base64 text for the final slice.
 
-From the repository root, run:
+Run the restore helper from the repository root.
 
+**Windows PowerShell**
+```powershell
+py .\tools\releases\door-exporter-v2\restore_source.py
+py .\tools\tests\test_door_exporter.py
+```
+
+**Linux**
 ```sh
 python3 tools/releases/door-exporter-v2/restore_source.py
 python3 tools/tests/test_door_exporter.py
 ```
 
-The restore script rebuilds the archive and extracts only its `tools/` subtree. It deliberately ignores the archive's top-level README so it cannot replace the repository README.
+The restore script rebuilds the archive and extracts only its `tools/` subtree. It deliberately ignores the archive's top-level README so it cannot replace the repository README. Existing local tool files are not overwritten.
 
 The door exporter uses the existing `tools/export_stage_rooms.py` module on this branch for shared HMD/texture parsing. Keep that dependency in place.
 
