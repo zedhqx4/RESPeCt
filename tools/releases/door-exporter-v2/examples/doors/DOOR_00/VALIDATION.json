@@ -1,0 +1,96 @@
+{
+  "glb_header_valid": true,
+  "gltf_version": "2.0",
+  "glb_bytes": 78008,
+  "mesh_count": 2,
+  "mesh_summary": [
+    {
+      "mesh_index": 0,
+      "name": "ModelBlock_2",
+      "vertices": 172,
+      "triangles": 140
+    },
+    {
+      "mesh_index": 1,
+      "name": "ModelBlock_3",
+      "vertices": 453,
+      "triangles": 332
+    }
+  ],
+  "triangle_count_total": 472,
+  "image_count": 1,
+  "embedded_image_count": 1,
+  "camera_count": 1,
+  "camera_summary": [
+    {
+      "name": "DOOR_00_FIXCamera",
+      "yfov_degrees": 33.39848846798724,
+      "aspect_ratio": 1.3333333333333333,
+      "projection_distance_ps1": 400,
+      "source_viewport": [
+        320,
+        240
+      ],
+      "horizontal_fov_degrees": 43.60281897270362
+    }
+  ],
+  "camera_is_child_of_empty": true,
+  "scene_node_count": 6,
+  "animation_count": 1,
+  "animation_channel_count": 6,
+  "animation_samples_per_channel": [
+    321
+  ],
+  "channels": [
+    {
+      "animation_index": 0,
+      "node": "DoorPivot_Node_01",
+      "path": "translation",
+      "interpolation": "LINEAR",
+      "samples": 321
+    },
+    {
+      "animation_index": 0,
+      "node": "DoorPivot_Node_01",
+      "path": "rotation",
+      "interpolation": "LINEAR",
+      "samples": 321
+    },
+    {
+      "animation_index": 0,
+      "node": "HandleLever_Block_02_Node_21",
+      "path": "translation",
+      "interpolation": "LINEAR",
+      "samples": 321
+    },
+    {
+      "animation_index": 0,
+      "node": "HandleLever_Block_02_Node_21",
+      "path": "rotation",
+      "interpolation": "LINEAR",
+      "samples": 321
+    },
+    {
+      "animation_index": 0,
+      "node": "FIXCameraRoot_Node_61",
+      "path": "translation",
+      "interpolation": "LINEAR",
+      "samples": 321
+    },
+    {
+      "animation_index": 0,
+      "node": "FIXCameraRoot_Node_61",
+      "path": "rotation",
+      "interpolation": "LINEAR",
+      "samples": 321
+    }
+  ],
+  "hierarchy_parent_indices": {
+    "1": 0,
+    "2": 3,
+    "3": 1,
+    "4": 0,
+    "5": 4
+  },
+  "sha256": "3e63abd875838c1065ae47d975cbda64ca77815bfcbfb31adcd1b426b8a34de1"
+}

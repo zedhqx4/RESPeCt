@@ -1,0 +1,167 @@
+# RESpeCt PS1 Door Exporter
+
+`export_door_assets.py` extracts door assets indexed by `modfs_pc.h` from
+`B/DOORANM.BIN` on the matching USA PS1 disc revision. It validates the CRC
+for every HMD/BIN segment before parsing it. The script reuses the stage
+exporter's TIM decoding and PS1 texture-coordinate helpers.
+
+## Usage
+
+From the repository root on Windows:
+
+```powershell
+py tools\export_door_assets.py "H:\Games\Resident Evil Survivor\extract\B\DOORANM.BIN" --door 00 --output ".\door_export"
+```
+
+Extract every complete door pair listed in `modfs_pc.h`:
+
+```powershell
+py tools\export_door_assets.py "H:\Games\Resident Evil Survivor\extract\B\DOORANM.BIN" --all --output ".\door_export"
+```
+
+Options:
+
+- `--door XX`: one hexadecimal door ID, such as `00`, `2A`, or `A4`.
+- `--all`: all complete door pairs in the table.
+- `--rotation-x DEGREES`: axis correction for exported mesh vertices; **default is 180**.
+- `--face-direction inward|outward`: triangle winding; default is `inward`.
+- `--no-raw`: omit duplicate HMD/BIN source copies.
+- `--table PATH`: alternate `modfs_pc.h`-format table.
+
+The default geometry conversion is:
+
+```text
+PS1 vertex (X, Y, Z) -> exported vertex (X, -Y, -Z)
+```
+
+This is the corrective 180-degree rotation around X. It is baked into the OBJ
+vertices, not an extra rotation that must be added in Unreal. Reimport the
+corrected OBJ rather than stacking another 180-degree actor rotation on top.
+
+## What changed in the HMD parser
+
+The extractor no longer searches all of the HMD for candidate primitive
+folders and chooses the candidate with the largest polygon count. That global
+ranking was the reason a complete part could disappear. Instead it follows
+the HMD root directory exactly as `n_model_Bind()` does:
+
+1. Read every non-null model-block root slot from the HMD header.
+2. Walk every unit in that slot's linked unit chain.
+3. Read every category-0 primitive descriptor in the chain.
+4. Decode all supported polygon types (`FT3`, `FT4`, `GT3`, `GT4`).
+5. Keep unsupported or zero-count descriptors in the manifest instead of
+   silently treating them as valid mesh data or discarding their presence.
+6. Associate model-block slot `b` with coordinate record `b - 1`, matching
+   `n_model_Bind()`'s `coords + (i - 1) * 0x50` mapping.
+
+The exported OBJ remains one combined file for easy inspection, but each
+active HMD model block is emitted as a separate named OBJ object. This allows
+Blender's OBJ importer to preserve rigid parts as separate objects. The
+manifest and `animation.json` include block index, HMD root pointer, unit
+chain, primitive groups, and coordinate-node word offset.
+
+## Output per door
+
+- `geometry/DOOR_XX_textured.obj`: textured, triangulated geometry, with one
+  named OBJ object per active HMD model block.
+- `geometry/DOOR_XX_geometry.obj`: geometry-only companion, with the same
+  object split.
+- `geometry/DOOR_XX.mtl`: material definitions.
+- `textures/TIM_XX.png`: TIM images decoded from the paired BIN.
+- `animation.json`: original animation tracks, coordinate hierarchy, and
+  explicit `model_blocks[]` ownership.
+- `manifest.json`: source CRCs, geometry groups, model-block mappings,
+  textures, animation summary, and any unsupported descriptors.
+- `raw/`: original HMD/BIN source copies unless `--no-raw` is used.
+
+## Animation data
+
+`animation.json` is source data, not an Unreal animation asset. The coordinate
+hierarchy is suitable for a rigid component scene; a skeletal mesh is not
+required for the door motion we have inspected.
+
+- `tracks[]`: one animation track per animated coordinate node.
+- `coordinate_list_index`: which coordinate list the track targets.
+- `coordinate_node_word_offset`: the node's word offset inside that list; it
+  is not a simple sequential bone number.
+- `keys[]`: source transform samples. `translation_raw` is signed PS1 X/Y/Z;
+  `rotation_raw` is signed PS1 RX/RY/RZ.
+- `duration_units`: source duration (`duration_byte * 16`). The original runtime
+  advances the track by `speed_raw` each game update. Runtime duration is
+  `duration_units / abs(speed_raw)` updates.
+- `coordinate_nodes[]`: initial transform and parent word offset for animated
+  nodes, their ancestors, and nodes that own geometry blocks. Static model
+  parts are retained even when the HMD has no animation driver.
+- `model_blocks[]`: the active HMD blocks and the coordinate node to which the
+  game binds each model part.
+
+The OBJ mesh gets the X=180 basis conversion by default. The Unreal importer
+must apply the corresponding basis conversion to animation transforms too.
+In matrix form, `S = diag(1,-1,-1)`: translations use `S * T`, and rotation
+matrices use `S * R * inverse(S)`. Convert the game's rotation convention to
+matrices/quaternions rather than guessing sign changes to Euler angles.
+
+## Blender 2.79 scene sample
+
+A tested scene sample from `DOOR_00` is included in
+`tools/examples/doors/DOOR_00/`:
+
+- `DOOR_00.glb`: two separate rigid meshes, the coordinate hierarchy, all
+  three animation tracks, and the FIX camera attached to its Empty.
+- `camera_calibration.json`: projection and Unreal-equivalent camera settings.
+- `README.md`: import steps and the GLB's current validation summary.
+
+Run the helper from Blender 2.79's Text Editor:
+
+```text
+Text Editor -> open tools/open_DOOR_00_in_blender279.py -> Run Script
+```
+
+Install the official [Khronos glTF-Blender-IO 2.79 release](https://github.com/KhronosGroup/glTF-Blender-IO/releases/tag/2.79).
+The helper looks for the bundled sample at
+`tools/examples/doors/DOOR_00/DOOR_00.glb`. It sets the scene to 30 FPS and
+320 updates, and uses a 640x480 render size so the 4:3 projection is preserved
+at double the game's 320x240 viewport resolution.
+
+The checked-in GLB is a DOOR_00 scene sample. The current command-line exporter
+writes OBJ/MTL, textures, coordinate/model-block metadata and `animation.json`;
+it does not yet generate a GLB automatically for every door. That reusable
+scene builder is a separate next step, not something this extractor pretends
+to have completed.
+
+## FIX camera calibration for DOOR_00
+
+The HMD does not store a physical sensor size or focal length. It stores a GTE
+projection distance of `400`, applied by `n_gs_ScreenBlock()` through
+`n_gte_SetGeomScreen(400)`. The game's display initialization configures a
+`320x240` drawing/display rectangle (`0x140 x 0xF0`). Therefore the equivalent
+perspective fields are:
+
+| Value | Result |
+|---|---:|
+| Projection distance | 400 source screen-space units |
+| Viewport | 320 x 240 |
+| Aspect ratio | 4:3 (1.333333) |
+| Horizontal FOV | 43.602819 degrees |
+| Vertical FOV | 33.398488 degrees |
+| Diagonal FOV | 53.130102 degrees |
+
+The formulas are `HFOV = 2 * atan(width / (2 * projection))` and
+`VFOV = 2 * atan(height / (2 * projection))`.
+
+For an ordinary UE 4.23 `CameraComponent`, use the horizontal FOV value
+`43.602819` degrees and aspect ratio `4/3`. For a UE 4.23 `CineCameraComponent`,
+a useful *equivalent* using the engine's default Super35 4-perf filmback
+(24.89 x 18.67 mm) is approximately `31.1125 mm` focal length. This is only a
+matching filmback/focal-length pair; it is not evidence that the PS1 game used
+that physical sensor or lens. The original HMD contains no such physical
+camera specification. Near/far clip planes are also not supplied by the HMD.
+
+## Validation status
+
+The block walker and block-to-coordinate mapping were checked against six
+available door HMDs (`00`, `02`, `09`, `0B`, `45`, `A4`). The synthetic tests in
+`tools/tests/test_door_exporter.py` cover multiple block roots, multiple
+category-0 units in a chain, unsupported descriptor retention, and static
+coordinate-node ownership. This does not claim that all 154 doors have been
+fully exported and visually inspected.

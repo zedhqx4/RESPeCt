@@ -1,0 +1,28 @@
+{
+  "door": "DOOR_00",
+  "source": "HMD category-7 projection block; runtime n_gs_ScreenBlock -> n_gte_SetGeomScreen(400)",
+  "projectionDistanceGTE": 400,
+  "projectionViewportPixels": [
+    320,
+    240
+  ],
+  "aspectRatio": 1.3333333333333333,
+  "horizontalFovDegrees": 43.60281897270362,
+  "verticalFovDegrees": 33.39848846798724,
+  "diagonalFovDegrees": 53.13010235415598,
+  "formulas": {
+    "horizontal": "2 * atan(viewport_width / (2 * projection_distance))",
+    "vertical": "2 * atan(viewport_height / (2 * projection_distance))",
+    "ueCameraComponent": "FieldOfView = horizontalFovDegrees; AspectRatio = 4/3",
+    "ueCineCamera": "FocalLength = SensorWidth / (2 * tan(horizontalFov / 2))"
+  },
+  "ue423CineCameraEquivalent": {
+    "filmbackSensorWidthMm": 24.89,
+    "filmbackSensorHeightMm": 18.67,
+    "currentFocalLengthMm": 31.1125,
+    "verticalFocalLengthCheckMm": 31.11666666666667,
+    "physicalValuesFromOriginalHMD": false
+  },
+  "important": "The PS1 file does not specify physical sensor dimensions. 400 is a GTE projection-distance value in screen-space pixel units. Filmback/focal values are only a UE4.23 CineCamera equivalent.",
+  "clipPlanes": "znear/zfar are not present in the HMD camera parameter block; GLB retains the prior placeholder values."
+}
