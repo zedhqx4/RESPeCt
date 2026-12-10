@@ -25,9 +25,11 @@ def main():
            if a.door else sorted(x.name[5:] for x in root.glob("DOOR_*") if x.is_dir()))
     report = {
         "doors_requested": len(ids), "doors_built": 0, "errors": [], "doors": [],
-        "qa_policy": "Every GLB must contain surface triangles matching the manifest, a valid skin with rigid per-block weights, exactly one OpenDoor clip, no non-triangle primitives, and no vertex-cloud fallback.",
+        "qa_policy": "Every GLB must contain a single centimeter-space skeletal mesh with bind-correct inverse matrices, rigid per-block weights, exactly one OpenDoor clip, and no point-cloud fallback.",
         "animation_policy": "One independent GLB entity per DOOR_XX HMD entry. All its component tracks are synchronized in one OpenDoor clip; separate HMD entries are never merged.",
-        "uv_policy": "Convert OBJ V to glTF T once using T=1-V.",
+        "uv_policy": "Convert OBJ V to texture T once using T=1-V.",
+        "unit_policy": "Coordinates are exported in centimeters; set Unreal glTF MeshScaleRatio to 1.0 (not 100).",
+        "camera_policy": "DOOR_00 exports FIXCameraAnchor_Node_61 as a neutral animated bone. Attach a regular UCameraComponent with relative yaw 270 degrees and scale 1; no glTF camera or Sequencer is required.",
     }
     for door in ids:
         folder = root / f"DOOR_{door}"
@@ -66,6 +68,9 @@ def main():
                 "skin_count": validation["skin_count"],
                 "joint_count": validation["joint_count"],
                 "skinned_mesh_node_count": validation["skinned_mesh_node_count"],
+                "unit_system": validation.get("unit_system"),
+                "ue_mesh_scale_ratio": validation.get("ue_mesh_scale_ratio"),
+                "camera_rig": validation.get("camera_rig"),
                 "point_cloud_fallback": False,
                 "sha256": validation["sha256"],
             }
