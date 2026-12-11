@@ -128,6 +128,7 @@ def fix_camera_local_pose(camera: dict[str, Any]) -> dict[str, Any]:
 
     expected_forward = None
     actual_forward = _rotate_vector(camera_rotation_gltf, (0.0, 0.0, -1.0))
+    actual_up = _rotate_vector(camera_rotation_gltf, (0.0, 1.0, 0.0))
     alignment = None
     if distance > 1e-15:
         expected_forward = _normalize((float(dx), -float(dy), -float(dz)))
@@ -144,6 +145,7 @@ def fix_camera_local_pose(camera: dict[str, Any]) -> dict[str, Any]:
         "rotation_gltf_matrix": camera_rotation_gltf,
         "expected_forward_gltf": list(expected_forward) if expected_forward else None,
         "actual_forward_gltf": list(actual_forward),
+        "actual_up_gltf": list(actual_up),
         "forward_alignment_dot": alignment,
         "source_view_raw": list(view),
         "source_lookat_raw": list(look_at),
