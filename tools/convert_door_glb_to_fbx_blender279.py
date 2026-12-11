@@ -72,6 +72,12 @@ def ensure_gltf_importer():
 
 
 def clear_scene():
+    active = bpy.context.object
+    if active is not None and active.mode != "OBJECT":
+        try:
+            bpy.ops.object.mode_set(mode="OBJECT")
+        except Exception:
+            pass
     bpy.ops.object.select_all(action="SELECT")
     bpy.ops.object.delete(use_global=False)
     for action in list(bpy.data.actions):
@@ -365,7 +371,21 @@ def export_one(glb_path, output_root):
         if obj.type == "MESH" and obj.data is None:
             raise RuntimeError("Mesh object has no mesh datablock: " + obj.name)
 
+    glb_animations = document.get("animations", [])
+    if len(glb_animations) > 1:
+        raise RuntimeError("Expected one OpenDoor clip per HMD GLB; found %d" %
+                           len(glb_animations))
+    if glb_animations and glb_animations[0].get("name") != "OpenDoor":
+        raise RuntimeError("GLB animation is not named OpenDoor")
+    if glb_animations and not glb_animations[0].get("channels"):
+        raise RuntimeError("GLB OpenDoor clip contains no animation channels")
+
     frame_range = animation_frame_range(nodes)
+    if glb_animations and glb_animations[0].get("channels") and frame_range is None:
+        raise RuntimeError(
+            "GLB contains OpenDoor channels, but Blender imported no object actions; "
+            "refusing to export a static FBX without animation."
+        )
     arm_obj, bone_names, camera_bone_name, socket_name, ordered = build_armature(
         scene, nodes, camera_obj, door_id
     )
