@@ -263,6 +263,12 @@ def validate(document: dict[str, Any], binary: bytes, raw: bytes,
     if not isinstance(camera_track_index, int) or camera_track_index not in animated_tracks:
         fail("GameCamera parent is not animated by its recorded FIX Camera track")
 
+    camera_translation = camera_node.get("translation", [0.0, 0.0, 0.0])
+    if not isinstance(camera_translation, list) or len(camera_translation) != 3:
+        fail("GameCamera has an invalid local translation")
+    if any(abs(float(value)) > 1e-9 for value in camera_translation):
+        fail("Validated DOORANM FIX camera child must have zero local translation")
+
     expected_forward = camera_extras.get("expectedForwardGLTF")
     if not isinstance(expected_forward, list) or len(expected_forward) != 3:
         fail("GameCamera is missing its expected FIX-camera forward vector")
@@ -273,6 +279,8 @@ def validate(document: dict[str, Any], binary: bytes, raw: bytes,
     if q_length <= 1e-12:
         fail("GameCamera has a zero-length quaternion")
     x, y, z, w = [float(value) / q_length for value in q]
+    if max(abs(x), abs(y), abs(z)) > 1e-9 or abs(abs(w) - 1.0) > 1e-9:
+        fail("Validated DOORANM FIX camera child must have identity local rotation")
     # glTF cameras look along local -Z. Rotate that axis by the node quaternion.
     actual_forward = (
         -2.0 * (x * z + w * y),
