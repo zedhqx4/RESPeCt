@@ -334,6 +334,9 @@ def export_one(glb_path, output_root):
     ensure_gltf_importer()
     log("Importing existing animated GLB: " + glb_path)
     bpy.ops.import_scene.gltf(filepath=glb_path)
+    # The armature rest pose must come from the exact GLB initial state.
+    scene.frame_set(0)
+    scene.update()
 
     imported = list(bpy.context.scene.objects)
     if not imported:
