@@ -322,7 +322,7 @@ def validate(document: dict[str, Any], binary: bytes, raw: bytes,
             fail(f"Scene node {node_index} has no readable name")
         if re.match(r"^(Coordinate_Node_|ModelBlock_)", name):
             fail(f"Scene node {node_index} still has a raw generated name: {name}")
-        if re.search(r"_Node_\\d+$", name):
+        if re.search(r"_Node_\d+$", name):
             fail(f"Scene node {node_index} exposes a raw coordinate ID in its name: {name}")
         if "ps1CoordinateNodeWordOffset" in node.get("extras", {}):
             if node.get("extras", {}).get("semanticRole") != name:
