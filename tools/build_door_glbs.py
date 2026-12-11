@@ -2,7 +2,6 @@
 """Build independent glTF 2.0 scenes for RESpeCt door HMD entries."""
 import argparse
 import json
-import shutil
 from pathlib import Path
 
 from door_glb_scene import build_one
@@ -15,7 +14,6 @@ def main():
     p.add_argument("export_root", type=Path)
     p.add_argument("--output-root", type=Path)
     p.add_argument("--door", action="append", default=[])
-    p.add_argument("--no-reference-door-00", action="store_true")
     p.add_argument("--report", type=Path)
     a = p.parse_args()
     root = a.export_root.resolve()
@@ -26,11 +24,10 @@ def main():
            if a.door else sorted(x.name[5:] for x in root.glob("DOOR_*") if x.is_dir()))
     report = {
         "doors_requested": len(ids), "doors_built": 0, "errors": [], "doors": [],
-        "qa_policy": "Every GLB must contain surface triangles matching the manifest, exactly one OpenDoor clip, no non-triangle primitives, and no vertex-cloud fallback.",
+        "qa_policy": "Every GLB must contain surface triangles matching the manifest, exactly one OpenDoor clip, exactly one FIX GameCamera child on the correct animated coordinate node, a forward-vector alignment of at least 0.99999, no non-triangle primitives, and no vertex-cloud fallback.",
         "animation_policy": "One independent GLB entity per DOOR_XX HMD entry. All its component tracks are synchronized in one OpenDoor clip; separate HMD entries are never merged.",
         "uv_policy": "Convert OBJ V to glTF T once using T=1-V.",
     }
-    ref = Path(__file__).resolve().parent / "examples" / "doors" / "DOOR_00" / "DOOR_00.glb"
     for door in ids:
         folder = root / f"DOOR_{door}"
         dst = out / f"DOOR_{door}" / "scene" / f"DOOR_{door}.glb"
@@ -51,13 +48,7 @@ def main():
             ))
             if expected_triangles <= 0:
                 raise ValueError("manifest reports zero expected surface triangles")
-            if door == "00" and not a.no_reference_door_00 and ref.is_file():
-                dst.parent.mkdir(parents=True, exist_ok=True)
-                shutil.copy2(ref, dst)
-                result = {"door_id": door, "path": str(dst), "reference_scene": True,
-                          "bytes": dst.stat().st_size}
-            else:
-                result = build_one(folder, dst)
+            result = build_one(folder, dst)
             raw = dst.read_bytes()
             gltf, binary = validate_door_glb.parse_glb(dst)
             validation = validate_door_glb.validate(
@@ -69,6 +60,11 @@ def main():
                 "expected_triangle_count": expected_triangles,
                 "animation_count": validation["animation_count"],
                 "animation_channel_count": validation["animation_channel_count"],
+                "camera_count": validation["camera_count"],
+                "camera_node_name": validation["camera_node_name"],
+                "camera_parent_coordinate_node": validation["camera_parent_coordinate_node"],
+                "camera_parent_coordinate_word_offset": validation["camera_parent_coordinate_word_offset"],
+                "camera_forward_alignment_dot": validation["camera_forward_alignment_dot"],
                 "point_cloud_fallback": False,
                 "sha256": validation["sha256"],
             }
