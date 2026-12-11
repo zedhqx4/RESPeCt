@@ -305,22 +305,51 @@ share a BIN. OBJ V coordinates are converted to glTF T coordinates once
 geometry-only OBJ rather than guessed UVs.
 
 
-### Repair existing GLB camera rigs
+### Legacy camera-socket batches: do not use as final assets
 
-The archived centimeter-scale batch had a legacy state: DOOR_00 carried an
-ad-hoc camera-parent rotation, while the other 153 scene GLBs had no real
-GameCamera node. Restoring that hierarchy alone was insufficient: a single
-fixed socket quaternion only matches cameras whose evaluated world orientation
-happens to match that one basis.
+Earlier camera-socket work aimed some sockets toward the centroid of the door
+mesh when the source camera differed by more than a threshold. That was not a
+valid reconstruction of the game's camera: the mesh centroid is not the
+camera's look-at target, and the view is expected to continue through the
+opening into the destination space. Those centroid-corrected socket packages
+and their numeric audits are superseded. They must not be treated as accepted
+camera orientation, even when their socket animation reproduces its own
+calibration formula.
 
-The corrected all-door package is
-RESPeCt_DOORANM_154_GLB_CAMERA_SOCKET_WORLDSPACE.zip. It contains 155 GLBs
-(154 HMD entries plus the DOOR_00 skeletal variant). Each socket is a direct
-child of DoorAssetRoot with its own per-door world-space animation derived
-from the evaluated GameCamera transform. The package preserves all original
-mesh/material/texture/camera data and every pre-existing animation channel;
-only the socket node/track and its parent links are added or changed. The
-companion audit checks 47,983 evaluated camera samples and the archive CRC.
+The correct source is the actual FIX Camera transform. Do not add a yaw,
+aim-at, centroid, or other per-door visual correction. The root-level
+`CameraComponentSocket` must be made from the evaluated `GameCamera` world
+transform at each source camera sample:
+
+- UE socket +X must match GameCamera's transformed glTF -Z forward axis.
+- UE socket +Z must match GameCamera's transformed glTF +Y up axis.
+- UE socket +Y must be +Z cross +X.
+- The socket origin must equal the GameCamera origin.
+
+The repository helper
+`tools/dooranm/calibrate_door_camera_sockets.py` now only rebuilds that exact
+axis mapping. It rejects missing camera/socket nodes, and its post-write audit
+checks forward, right, up, and position at every source sample. It does not
+use mesh geometry to choose a view direction.
+
+The FBX converter repeats the same comparison after importing the GLB and at
+every baked animation frame. A socket that is orthogonal but points in a
+different direction is rejected. This is a numeric transform check, not a
+substitute for final visual inspection in Blender 2.79 and Unreal 4.23.
+
+**Important:** the older GLB archives created before the per-door FIX Camera
+pointer metadata are not valid input for this socket rebuild. They preserve
+the original geometry and animation data, but most entries do not contain a
+real `GameCamera` node. Re-extract the existing `DOORANM.BIN` with the current
+`export_door_assets.py`, then rebuild every scene GLB through
+`build_door_glbs.py`. Do not use the old centroid-corrected socket package
+as a starting point or replace the door animation with a newly guessed one.
+
+Attach Unreal's `CameraComponent` to the `CameraComponentSocket` bone with
+identity relative transform. Do not rotate the component to compensate for
+the asset. The converter exports the socket anchor as a bone; Unreal may
+create a named `USkeletalMeshSocket` on that bone if the Blueprint needs a
+named socket rather than direct bone attachment.
 
 ## Animated skeletal FBX for Blender 2.79 / Unreal 4.23
 
