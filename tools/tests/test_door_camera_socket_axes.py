@@ -8,8 +8,10 @@ import unittest
 from pathlib import Path
 
 TOOLS = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(TOOLS))
 sys.path.insert(0, str(TOOLS / "dooranm"))
 
+import door_glb_scene as scene  # noqa: E402
 import calibrate_door_camera_sockets as sockets  # noqa: E402
 
 
@@ -75,6 +77,50 @@ class CameraSocketAxisTests(unittest.TestCase):
         dots, position_error = sockets.validate_axes(camera, socket)
         self.assertGreaterEqual(min(dots), 0.99999)
         self.assertGreater(position_error, 1e-5)
+
+    def test_builder_socket_tracks_static_camera_via_animated_ancestor(self):
+        identity = [4096, 0, 0, 0, 4096, 0, 0, 0, 4096]
+        coords = {
+            10: {
+                "parent_node_word_offset": None,
+                "initial_transform_raw": {
+                    "translation_s32": [0, 0, 0],
+                    "matrix_rotation_3x3_s16": identity,
+                },
+            },
+            20: {
+                "parent_node_word_offset": 10,
+                "initial_transform_raw": {
+                    "translation_s32": [0, 0, 0],
+                    "matrix_rotation_3x3_s16": identity,
+                },
+            },
+        }
+        ancestor_track = (
+            [0, 1, 2],
+            [[0.0, 0.0, 0.0]] * 3,
+            [
+                [0.0, 0.0, 0.0, 1.0],
+                quaternion_z(90.0),
+                quaternion_z(180.0),
+            ],
+            False,
+        )
+
+        frames, positions, rotations = scene._camera_socket_world_samples(
+            coords, 20, {10: ancestor_track}
+        )
+
+        self.assertEqual(frames, [0, 1, 2])
+        self.assertEqual(positions, [[0.0, 0.0, 0.0]] * 3)
+        up_at_frame_one = [
+            scene._quat_matrix(rotations[1])[row][2]
+            for row in range(3)
+        ]
+        for actual, expected in zip(up_at_frame_one, [-1.0, 0.0, 0.0]):
+            self.assertAlmostEqual(actual, expected, places=5)
+        self.assertNotEqual(rotations[0], rotations[1])
+
 
     def test_static_camera_node_still_follows_animated_ancestors(self):
         # Node 2 is the camera coordinate. It has no track, but ancestor 1
