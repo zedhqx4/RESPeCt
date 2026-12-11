@@ -5,6 +5,7 @@ import re
 import struct
 from pathlib import Path
 from door_glb_core import UNIT, FPS, Buffer, initial_quat, key_quat, read_obj, read_mtl, mesh_primitives
+from door_fix_camera import fix_camera_local_pose
 
 def sample_track(track):
     keys = track.get('keys') or []
@@ -80,6 +81,18 @@ def build_one(folder, outpath):
         expected_triangles = source_obj_triangles
     doc = {'asset': {'version': '2.0', 'generator': 'RESPeCt door GLB builder'}, 'scene': 0, 'scenes': [{'name': f'DOOR_{door}', 'nodes': [0]}], 'nodes': [{'name': f'DOOR_{door}_Root', 'children': []}], 'meshes': [], 'materials': [{'name': 'UntexturedFallback', 'pbrMetallicRoughness': {'baseColorFactor': [0.72, 0.72, 0.72, 1], 'metallicFactor': 0, 'roughnessFactor': 1}, 'doubleSided': True}], 'textures': [], 'images': [], 'samplers': [{'magFilter': 9729, 'minFilter': 9987, 'wrapS': 10497, 'wrapT': 10497}], 'animations': [], 'cameras': [], 'extras': {'doorId': door, 'assetEntity': {'id': f'DOOR_{door}', 'kind': 'door', 'sourceHmdEntry': door, 'independentHmdEntity': True}, 'sourceHmdCrc32': manifest.get('segments', {}).get('HMD', {}).get('crc32'), 'sourceBinCrc32': manifest.get('segments', {}).get('BIN', {}).get('crc32'), 'coordinateBasis': 'S=diag(1,-1,-1)', 'uvConversion': 'glTF T=1-OBJ V; applied once', 'sourceUpdateRateHz': FPS, 'animationSemantics': 'One independent door entity per HMD entry; all tracks belonging to this HMD are synchronized in its single OpenDoor clip. Other HMD entries are separate entities, even when BIN geometry/textures are shared.'}}
     coords = {int(n['node_word_offset']): n for n in anim.get('coordinate_nodes', [])}
+    camera = anim.get('camera')
+    if not isinstance(camera, dict) or not camera.get('present'):
+        raise ValueError(
+            f"DOOR_{door}: animation.json has no extracted FIX Camera metadata; "
+            "rerun export_door_assets.py for this door"
+        )
+    camera_node_offset = int(camera["coordinate_node_word_offset"])
+    if camera_node_offset not in coords:
+        raise ValueError(
+            f"DOOR_{door}: FIX Camera coordinate node {camera_node_offset} "
+            "is missing from coordinate_nodes"
+        )
     blocks = manifest.get('geometry', {}).get('model_blocks', [])
     block_nodes = {int(b['block_index']): b.get('coordinate_node_word_offset') for b in blocks if b.get('coordinate_node_word_offset') is not None}
     parsed = []
@@ -111,6 +124,61 @@ def build_one(folder, outpath):
         else:
             roots.append(nodeidx[off])
     doc['nodes'][0]['children'].extend(roots)
+
+    # The FIX camera is a real glTF camera child of its animated HMD
+    # coordinate. The child transform is computed from the inverse of the
+    # source driver's local view matrix; it is not a fixed Euler correction.
+    camera_pose = fix_camera_local_pose(camera)
+    projection = camera_pose["projection"]
+    gltf_camera_index = len(doc["cameras"])
+    doc["cameras"].append({
+        "name": f"FIXCamera_{door}",
+        "type": "perspective",
+        "perspective": {
+            "aspectRatio": projection["aspect_ratio"],
+            "yfov": projection["gltf_yfov_radians"],
+            "znear": projection["gltf_znear_meters"],
+        },
+        "extras": {
+            "projectionDistancePS1": projection["projection_distance_gte"],
+            "sourceViewport": projection["viewport_pixels"],
+            "horizontalFovDegrees": projection["horizontal_fov_degrees"],
+            "verticalFovDegrees": projection["vertical_fov_degrees"],
+            "cameraFlagRaw": int(camera.get("camera_flag", 0)),
+            "znearIsExporterDefault": projection["znear_is_export_default"],
+            "projectionSource": "HMD projection driver 0x07000100 / GTE SetGeomScreen",
+        },
+    })
+    game_camera_node = len(doc["nodes"])
+    doc["nodes"].append({
+        "name": "GameCamera",
+        "camera": gltf_camera_index,
+        "translation": camera_pose["translation_gltf_meters"],
+        "rotation": camera_pose["rotation_gltf_xyzw"],
+        "extras": {
+            "fixCameraDriverType": camera["fix_camera_driver_type"],
+            "projectionDriverType": camera["projection_driver_type"],
+            "ps1CoordinateNodeWordOffset": camera_node_offset,
+            "animationTrackIndex": camera.get("animation_track_index"),
+            "sourceViewRaw": camera_pose["source_view_raw"],
+            "sourceLookAtRaw": camera_pose["source_lookat_raw"],
+            "cameraTransformSource": camera_pose["transform_source"],
+            "basisConversion": camera_pose["basis_conversion"],
+            "expectedForwardGLTF": camera_pose["expected_forward_gltf"],
+            "actualForwardGLTF": camera_pose["actual_forward_gltf"],
+            "forwardAlignmentDot": camera_pose["forward_alignment_dot"],
+            "sourceCameraTransformSpace": camera.get("camera_transform_space"),
+        },
+    })
+    doc["nodes"][nodeidx[camera_node_offset]].setdefault("children", []).append(game_camera_node)
+    doc["extras"]["cameraRig"] = {
+        "cameraNode": "GameCamera",
+        "parentCoordinateNodeWordOffset": camera_node_offset,
+        "animationTrackIndex": camera.get("animation_track_index"),
+        "localTransformSource": camera_pose["transform_source"],
+        "forwardAlignmentDot": camera_pose["forward_alignment_dot"],
+    }
+
     buf = Buffer()
     imagecache = {}
     texcache = {}
@@ -194,4 +262,4 @@ def build_one(folder, outpath):
     raw.extend(bd)
     outpath.parent.mkdir(parents=True, exist_ok=True)
     outpath.write_bytes(raw)
-    return {'door_id': door, 'path': str(outpath), 'bytes': len(raw), 'mesh_count': len(doc['meshes']), 'node_count': len(doc['nodes']), 'animation_count': len(doc['animations']), 'track_count': len(trackmeta), 'channel_count': len(channels), 'image_count': len(doc['images']), 'texture_mode': 'textured' if obj == tobj else 'geometry_only', 'source_obj_triangles': source_obj_triangles, 'glb_triangles': actual_triangles, 'expected_triangles': expected_triangles, 'point_cloud_fallback': False}
+    return {'door_id': door, 'path': str(outpath), 'bytes': len(raw), 'mesh_count': len(doc['meshes']), 'node_count': len(doc['nodes']), 'animation_count': len(doc['animations']), 'track_count': len(trackmeta), 'channel_count': len(channels), 'image_count': len(doc['images']), 'camera_count': len(doc['cameras']), 'camera_node': 'GameCamera', 'camera_parent_coordinate_word_offset': camera_node_offset, 'camera_forward_alignment_dot': camera_pose['forward_alignment_dot'], 'texture_mode': 'textured' if obj == tobj else 'geometry_only', 'source_obj_triangles': source_obj_triangles, 'glb_triangles': actual_triangles, 'expected_triangles': expected_triangles, 'point_cloud_fallback': False}
