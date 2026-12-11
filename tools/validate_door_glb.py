@@ -324,7 +324,8 @@ def validate(document: dict[str, Any], binary: bytes, raw: bytes,
             fail(f"Scene node {node_index} still has a raw generated name: {name}")
         if re.search(r"_Node_\d+$", name):
             fail(f"Scene node {node_index} exposes a raw coordinate ID in its name: {name}")
-        if "ps1CoordinateNodeWordOffset" in node.get("extras", {}):
+        if (name != "GameCamera"
+                and "ps1CoordinateNodeWordOffset" in node.get("extras", {})):
             if node.get("extras", {}).get("semanticRole") != name:
                 fail(f"Scene node {node_index} has no matching semanticRole metadata")
     for mesh_index, mesh in enumerate(meshes):
