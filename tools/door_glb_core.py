@@ -91,13 +91,36 @@ class Buffer:
 def read_obj(path):
     verts, uvs, objects = [], [], []
     obj, mat = None, None
+    pending_part_metadata = {}
     for raw in path.read_text(encoding="utf-8",errors="replace").splitlines():
         p=raw.strip().split()
-        if not p or p[0].startswith("#"): continue
+        if not p:
+            continue
+        if p[0] == "#" and len(p) >= 2 and p[1] == "RESPeCtPart":
+            pending_part_metadata = {}
+            for token in p[2:]:
+                if "=" in token:
+                    key, value = token.split("=", 1)
+                    pending_part_metadata[key] = value
+            continue
+        if p[0].startswith("#"):
+            continue
         if p[0]=="v" and len(p)>=4: verts.append(tuple(map(float,p[1:4])))
         elif p[0]=="vt" and len(p)>=3: uvs.append((float(p[1]),float(p[2])))
         elif p[0]=="o":
-            obj={"name":" ".join(p[1:]) or "Object","faces":{}}; objects.append(obj); mat=None
+            obj={"name":" ".join(p[1:]) or "Object","faces":{}}
+            if pending_part_metadata:
+                try:
+                    obj["source_block_index"] = int(pending_part_metadata.get("block", "-1"))
+                    obj["source_coordinate_node_word_offset"] = int(
+                        pending_part_metadata.get("coordinate", "-1")
+                    )
+                except ValueError as exc:
+                    raise ValueError("Invalid RESPeCtPart OBJ metadata") from exc
+                obj["source_display_name"] = pending_part_metadata.get("role", obj["name"])
+            objects.append(obj)
+            pending_part_metadata = {}
+            mat=None
         elif p[0]=="usemtl": mat=" ".join(p[1:])
         elif p[0]=="f":
             if obj is None: obj={"name":"Object","faces":{}}; objects.append(obj)
