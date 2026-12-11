@@ -84,9 +84,13 @@ chain, primitive groups, and coordinate-node word offset.
 
 ## Animation data
 
-`animation.json` is source data, not an Unreal animation asset. The coordinate
-hierarchy is suitable for a rigid component scene; a skeletal mesh is not
-required for the door motion we have inspected.
+`animation.json` is the extracted source data, not an Unreal animation asset.
+The generated GLB is the complete animated scene: its nodes preserve the rigid
+part hierarchy, transforms, synchronized `OpenDoor` channels, and FIX camera.
+For Blender 2.79 / Unreal 4.23, use the GLB-to-FBX converter below. It turns
+the GLB node hierarchy into an armature and binds each rigid mesh to its
+corresponding bone with full vertex weight; it does not approximate the motion
+by rebuilding an OBJ or by discarding the existing GLB animation.
 
 - `tracks[]`: one animation track per animated coordinate node.
 - `coordinate_list_index`: which coordinate list the track targets.
@@ -241,10 +245,14 @@ local to that parent. The importer can attach the UE camera component to the
 generated `GameCamera` socket with identity relative transform after the
 socket transform has been derived in UE coordinates.
 
-This repository change generates and validates the source-correct glTF camera
-node and all data needed to create that UE socket. It does **not** yet include
-the Unreal Editor importer or create a native `USkeletalMeshSocket` asset;
-that remains a separate plugin implementation/testing task.
+The GLB-to-FBX converter also creates a child bone named
+`CameraComponentSocket` below `GameCamera`. Its local basis maps Unreal's
+`CameraComponent` axes (+X forward, +Z up) to the GLB camera's forward/up frame.
+Attach the component to that bone with an identity relative transform; do not
+add a fixed yaw. The FBX contains the bone anchor, not a serialized
+`USkeletalMeshSocket` object. A named socket asset can be created in the UE
+Editor on that exact bone when a socket asset (rather than direct bone
+attachment) is required.
 
 **Rebuild existing exports:** previously generated `animation.json` files do
 not include the FIX Camera pointer data. Re-run `export_door_assets.py` from
@@ -298,6 +306,60 @@ own GLB, and the rigid-part tracks from that HMD are synchronized in its one
 share a BIN. OBJ V coordinates are converted to glTF T coordinates once
 (`T = 1 - V`). Doors without a complete texture association use the complete
 geometry-only OBJ rather than guessed UVs.
+
+
+## Animated skeletal FBX for Blender 2.79 / Unreal 4.23
+
+Do **not** export the OBJ as the animated asset. Keep the GLB produced by
+`build_door_glbs.py`; it already contains the mesh nodes, hierarchy, animation
+channels, and FIX camera. Convert that existing GLB directly:
+
+```cmd
+blender.exe --background --python tools\convert_door_glb_to_fbx_blender279.py -- ".\door_glb_export" ".\door_fbx_export"
+```
+
+A single file can be converted without rebuilding the directory:
+
+```cmd
+blender.exe --background --python tools\convert_door_glb_to_fbx_blender279.py -- ".\door_glb_export\DOOR_00\scene\DOOR_00.glb" ".\door_fbx_export"
+```
+
+The converter uses the Blender 2.79 Khronos glTF add-on to import the **GLB
+itself**. It does not read OBJ files or regenerate animation from
+`animation.json`. It then:
+
+- creates an armature bone for every imported GLB transform node, retaining
+  the GLB's semantic node names and parent hierarchy;
+- binds each rigid mesh to its own corresponding bone with weight 1.0, so
+  doors with sliding parts, rotating parts, accessories, or multiple moving
+  sections keep their independent motion;
+- bakes the imported synchronized node animation into one `OpenDoor` action
+  at 30 FPS, using the frame range found in the imported GLB rather than a
+  hard-coded duration;
+- preserves `CameraRig` and `GameCamera` as bones and adds a child bone
+  `CameraComponentSocket`. That socket bone accounts for the difference
+  between the GLB camera frame (-Z forward, +Y up) and an Unreal
+  `CameraComponent` (+X forward, +Z up).
+
+Output per door:
+
+- `DOOR_XX/DOOR_XX.fbx`: skeletal mesh, armature, rigid bone weights, and
+  baked `OpenDoor` take.
+- `DOOR_XX/DOOR_XX.camera_socket.json`: source coordinate/track metadata,
+  camera bone names, socket axis mapping, and the instruction to attach the
+  UE camera component with identity relative transform.
+- `FBX_BUILD_REPORT.json`: batch success/failure report.
+
+Import the FBX into UE as a **Skeletal Mesh** with its animation enabled. The
+skeletal hierarchy includes `CameraComponentSocket`; attach the UE camera
+component to that bone, or create a UE socket on that bone if your Blueprint
+expects a named socket. The converter does not modify or replace the GLB files.
+
+The converter requires the Khronos glTF-Blender-IO add-on compatible with
+Blender 2.79 and Blender's FBX exporter. Structural code review is not a
+substitute for running it in that exact Blender build and checking the result
+in UE 4.23; those runtime import/playback checks remain outstanding until
+performed.
 
 ## FIX camera calibration for DOOR_00
 
