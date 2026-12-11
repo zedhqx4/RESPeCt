@@ -47,15 +47,15 @@ def _rotate_vector(m: list[list[float]],
     return tuple(sum(m[r][c] * v[c] for c in range(3)) for r in range(3))
 
 
-def _axis_x(sine_q12: int, cosine_q12: int) -> list[list[float]]:
-    s, c = sine_q12 / 4096.0, cosine_q12 / 4096.0
+def _axis_x(sine: float, cosine: float) -> list[list[float]]:
+    s, c = sine, cosine
     return [[1.0, 0.0, 0.0],
             [0.0, c, -s],
             [0.0, s, c]]
 
 
-def _axis_y(sine_q12: int, cosine_q12: int) -> list[list[float]]:
-    s, c = sine_q12 / 4096.0, cosine_q12 / 4096.0
+def _axis_y(sine: float, cosine: float) -> list[list[float]]:
+    s, c = sine, cosine
     return [[c, 0.0, s],
             [0.0, 1.0, 0.0],
             [-s, 0.0, c]]
@@ -88,31 +88,28 @@ def fix_camera_local_pose(camera: dict[str, Any]) -> dict[str, Any]:
     if int(camera.get("projection_value", 0)) <= 0:
         raise ValueError("FIX camera projection distance must be positive")
 
-    # n_gs_Fit16At8 scales all six source coordinates together only when
-    # required to fit the signed 16-bit input range. The common scale cancels
-    # from the direction ratios but is retained here to mirror that step.
-    source_values = view + look_at
-    max_abs = max(abs(value) for value in source_values)
-    shift = max(0, max_abs.bit_length() - 15)
-    fitted = tuple(value >> shift for value in source_values)
-    fitted_view, fitted_look_at = fitted[:3], fitted[3:]
-    dx = fitted_look_at[0] - fitted_view[0]
-    dy = fitted_look_at[1] - fitted_view[1]
-    dz = fitted_look_at[2] - fitted_view[2]
-    distance = math.isqrt(dx * dx + dy * dy + dz * dz)
-    horizontal = math.isqrt(dx * dx + dz * dz)
+    # n_gs_Fit16At8 applies one common power-of-two scale to the six
+    # source coordinates before computing the direction. That scale cancels
+    # from all direction ratios, so the equivalent orthonormal rotations can
+    # be computed directly in double precision. This avoids baking Q12/root
+    # rounding error into a camera quaternion.
+    dx = look_at[0] - view[0]
+    dy = look_at[1] - view[1]
+    dz = look_at[2] - view[2]
+    distance = math.sqrt(dx * dx + dy * dy + dz * dz)
+    horizontal = math.sqrt(dx * dx + dz * dz)
 
     rotation_view = _rotate_z_from_ps1_degrees(-look_at[2])
-    if distance:
-        # These are the signed Q12 sine/cosine values passed to AxisMatrix
-        # by n_gs_SetRefViewL (axis 0x78, then axis 0x79).
-        sin_x = _trunc_div(dy * 4096, distance)
-        cos_x = _trunc_div(horizontal * 4096, distance)
+    if distance > 1e-15:
+        # n_gs_SetRefViewL composes its X-axis alignment first, followed by
+        # its Y-axis alignment, after the negative screen-twist rotation.
+        sin_x = dy / distance
+        cos_x = horizontal / distance
         rotation_x = _axis_x(sin_x, cos_x)
         rotation_view = _mat_mul(rotation_view, rotation_x)
-        if horizontal:
-            sin_y = _trunc_div(-dx * 4096, horizontal)
-            cos_y = _trunc_div(dz * 4096, horizontal)
+        if horizontal > 1e-15:
+            sin_y = -dx / horizontal
+            cos_y = dz / horizontal
             rotation_y = _axis_y(sin_y, cos_y)
             rotation_view = _mat_mul(rotation_view, rotation_y)
 
@@ -132,7 +129,7 @@ def fix_camera_local_pose(camera: dict[str, Any]) -> dict[str, Any]:
     expected_forward = None
     actual_forward = _rotate_vector(camera_rotation_gltf, (0.0, 0.0, -1.0))
     alignment = None
-    if distance:
+    if distance > 1e-15:
         expected_forward = _normalize((float(dx), -float(dy), -float(dz)))
         alignment = sum(actual_forward[i] * expected_forward[i] for i in range(3))
         if alignment < 0.99999:
@@ -150,7 +147,6 @@ def fix_camera_local_pose(camera: dict[str, Any]) -> dict[str, Any]:
         "forward_alignment_dot": alignment,
         "source_view_raw": list(view),
         "source_lookat_raw": list(look_at),
-        "view_fit_shift": shift,
         "projection": camera_projection(camera),
         "transform_source": "inverse(n_gs_SetRefViewL local view matrix)",
         "basis_conversion": "S=diag(1,-1,-1); camera pose = S * inverse(ViewRotation) * S",
