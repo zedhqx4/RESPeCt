@@ -6,6 +6,7 @@ on:
       - feature/stage-exporter
     paths:
       - "tools/dooranm/calibrate_door_camera_sockets.py"
+      - "tools/door_glb_scene.py"
       - "tools/convert_door_glb_to_fbx_blender279.py"
       - "tools/tests/test_door_camera_socket_axes.py"
       - ".github/workflows/door-camera-socket-tests.yml"
