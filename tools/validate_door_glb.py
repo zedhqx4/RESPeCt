@@ -268,6 +268,50 @@ def validate(document: dict[str, Any], binary: bytes, raw: bytes,
     if not isinstance(camera_track_index, int) or camera_track_index not in animated_tracks:
         fail("GameCamera parent is not animated by its recorded FIX Camera track")
 
+    socket_nodes = [
+        i for i, node in enumerate(nodes)
+        if node.get("name") == "CameraComponentSocket"
+    ]
+    if len(socket_nodes) != 1:
+        fail(
+            "Door GLB must contain exactly one CameraComponentSocket; "
+            f"found {len(socket_nodes)}"
+        )
+    socket_node_index = socket_nodes[0]
+    socket_node = nodes[socket_node_index]
+    if parents.get(socket_node_index) != 0 or nodes[0].get("name") != "DoorAssetRoot":
+        fail("CameraComponentSocket must be a direct child of DoorAssetRoot")
+    socket_extras = socket_node.get("extras", {})
+    if socket_extras.get("socketSpace") != "DoorAssetRoot":
+        fail("CameraComponentSocket is missing its DoorAssetRoot space metadata")
+    if socket_extras.get("sourceCameraCoordinateNodeWordOffset") != camera_coordinate_offset:
+        fail("CameraComponentSocket refers to a different HMD camera coordinate")
+    if socket_extras.get("sourceCameraAnimationTrackIndex") != camera_track_index:
+        fail("CameraComponentSocket refers to a different camera animation track")
+    socket_channels = [
+        channel for channel in animations[0].get("channels", [])
+        if channel.get("target", {}).get("node") == socket_node_index
+    ]
+    socket_paths = [channel.get("target", {}).get("path") for channel in socket_channels]
+    socket_animated = bool(socket_extras.get("worldSpaceAnimationBaked"))
+    if socket_animated:
+        if sorted(socket_paths) != ["rotation", "translation"]:
+            fail(
+                "Animated CameraComponentSocket must have exactly one translation "
+                "and one rotation channel"
+            )
+        socket_input_counts = []
+        for channel in socket_channels:
+            sampler = animations[0]["samplers"][channel["sampler"]]
+            input_accessor = require_index(
+                sampler.get("input"), accessors, "CameraComponentSocket input accessor"
+            )
+            socket_input_counts.append(input_accessor.get("count"))
+        if len(set(socket_input_counts)) != 1 or socket_input_counts[0] < 2:
+            fail("CameraComponentSocket animation channels have inconsistent sample counts")
+    elif socket_channels:
+        fail("Static CameraComponentSocket must not have synthetic animation channels")
+
     camera_translation = camera_node.get("translation", [0.0, 0.0, 0.0])
     if not isinstance(camera_translation, list) or len(camera_translation) != 3:
         fail("GameCamera has an invalid local translation")
@@ -361,6 +405,13 @@ def validate(document: dict[str, Any], binary: bytes, raw: bytes,
         "camera_forward_alignment_dot": forward_dot,
         "camera_up_alignment_dot": up_dot,
         "camera_track_index": camera_track_index,
+        "camera_socket_node_name": socket_node.get("name"),
+        "camera_socket_parent_node": nodes[parents[socket_node_index]].get("name"),
+        "camera_socket_animated": socket_animated,
+        "camera_socket_channel_count": len(socket_channels),
+        "camera_socket_sample_count": (
+            socket_input_counts[0] if socket_animated else 1
+        ),
         "scene_node_count": len(nodes),
         "animation_count": len(animations),
         "animation_channel_count": len(channel_summary),
