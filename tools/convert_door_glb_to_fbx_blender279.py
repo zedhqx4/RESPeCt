@@ -157,7 +157,7 @@ def build_armature(scene, nodes, camera_obj, door_id):
     socket_bone.matrix = camera_obj.matrix_world.copy() * CAMERA_SOCKET_LOCAL
     socket_bone.length = BONE_LENGTH
     socket_bone.use_deform = False
-    socket_bone.parent = edit_bones[camera_obj]
+    socket_bone.parent = edit_bones[camera_obj.name]
     socket_bone.use_connect = False
 
     bpy.ops.object.mode_set(mode="OBJECT")
