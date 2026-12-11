@@ -138,13 +138,32 @@ The GLB builder creates one real glTF perspective camera node named
 camera's animation track. The coordinate node supplies the animated position
 and orientation; `GameCamera` supplies only the camera-local transform.
 
-The local camera transform is calculated by reconstructing the FIX driver's
-world-to-view matrix from View, LookAt, and screen twist, inverting that matrix,
-and converting the resulting camera pose with the same
-`S = diag(1,-1,-1)` basis conversion used by the mesh and animation data.
-The glTF camera's local forward axis is `-Z`, so after this basis conversion it
-looks down the original PS1 camera's `+Z` direction. No universal quaternion,
-fixed 270-degree correction, or hand-placed camera transform is used.
+The complete 154-entry camera map was checked against the extracted
+HMD camera records. All 154 use the same local FIX parameters:
+`View=(0,0,0)` and `LookAt=(0,0,1)`. Therefore the source driver's local
+view matrix is identity for every currently mapped entry:
+
+- screen twist is `-1` degree, and `n_gs_RotateZDeg` integer-divides its
+  angle by 360, producing zero;
+- the X-axis and Y-axis alignment rotations both resolve to identity because
+  the reference direction is exactly local +Z;
+- the translated view point is zero;
+- the driver then composes the inverse of the animated super-coordinate.
+
+Consequently, inverting the source view matrix gives exactly the animated
+camera coordinate's world transform. The glTF `GameCamera` child must have
+**zero local translation and identity local rotation**. The per-door position
+and orientation come from that door's own camera coordinate node, its initial
+matrix, and its animation track. The node offset and track index vary; they
+must be read from each HMD, not hardcoded. DOOR_15 and DOOR_16 have a camera
+track with zero key samples, so their camera coordinate is retained as a
+static node rather than discarded.
+
+The glTF camera's local forward axis is `-Z` and up is `+Y`; the generated
+child stores those validated axes. No per-door camera quaternion, universal
+270-degree correction, or hand-placed camera transform is needed for this
+validated DOORANM profile. The helper deliberately rejects a different
+View/LookAt pair until that camera-driver case is implemented and tested.
 
 The HMD's projection value is the GTE projection distance, not an FOV. For the
 source 320x240 viewport and projection distance 400, the exporter creates a
@@ -154,12 +173,10 @@ planes; the GLB's 1 cm near plane is an exporter default, not recovered game
 data.
 
 The GLB validator requires exactly one `GameCamera`, checks that its parent is
-the HMD camera coordinate node, and compares its rotated local `-Z` forward
-vector against the transformed FIX LookAt direction (dot product at least
-0.99999). The validator also checks the camera up/roll vector and verifies that the
-camera's parent coordinate is driven by the recorded animation track. This is
-a mathematical consistency check; Blender 2.79 and Unreal 4.23 visual/import
-testing remain separate.
+the HMD camera coordinate node, verifies that this parent is driven by the
+recorded camera track, and checks the identity camera-local transform and
+forward/up axes. This is a structural/source-profile check; Blender 2.79 and
+Unreal 4.23 visual/import testing remain separate.
 
 ### Unreal CameraComponent socket
 
