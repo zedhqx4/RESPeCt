@@ -120,12 +120,16 @@ geometry:
 | `DoorPivot` | Transform ancestor whose track changes rotation but not translation |
 | `DoorSlide` | Transform ancestor whose track changes translation but not rotation |
 | `DoorMotionRoot` | Transform ancestor whose track changes both |
+| `DoorAssemblyRoot` | Static root for the geometry hierarchy |
 | `DoorPanel` | Dominant rigid surface part |
 | `DoorPanel_02` etc. | Additional panel-sized rigid parts |
 | `DoorAccessory` | Clearly smaller secondary part; not automatically called a handle |
 | `CameraRig` | HMD coordinate node that drives the FIX camera |
+| `CameraMotionRoot` | Animated ancestor of the camera coordinate |
+| `CameraRigTransform` | Static intermediate coordinate in the camera chain |
 | `GameCamera` | Perspective camera child of `CameraRig` |
 | `DoorRigTransform` | Structural coordinate with no more specific inferred role |
+| `DoorPartAssembly` | One coordinate shared by multiple rigid geometry parts |
 | `DoorAuxiliaryMotion` | Animated coordinate not classified as camera or door-part motion |
 
 Repeated roles receive a readable suffix such as `_02`. These are structural
