@@ -423,8 +423,7 @@ def export_one(glb_path, output_root):
         bake_anim_step=1.0,
         bake_anim_simplify_factor=0.0,
         path_mode="COPY",
-        embed_textures=True,
-        use_default_take=True
+        embed_textures=True
     )
 
     metadata["source_glb"] = os.path.abspath(glb_path)
