@@ -1,0 +1,33 @@
+name: Door camera socket regression tests
+
+on:
+  push:
+    branches:
+      - feature/stage-exporter
+    paths:
+      - "tools/dooranm/calibrate_door_camera_sockets.py"
+      - "tools/convert_door_glb_to_fbx_blender279.py"
+      - "tools/tests/test_door_camera_socket_axes.py"
+      - ".github/workflows/door-camera-socket-tests.yml"
+  pull_request:
+    branches:
+      - feature/stage-exporter
+
+jobs:
+  camera-socket-tests:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+      - name: Compile camera pipeline scripts
+        run: |
+          python -m py_compile \
+            tools/dooranm/calibrate_door_camera_sockets.py \
+            tools/convert_door_glb_to_fbx_blender279.py \
+            tools/door_glb_scene.py
+      - name: Run camera socket axis tests
+        run: python -m unittest discover -s tools/tests -p "test_door_camera_socket_axes.py" -v
