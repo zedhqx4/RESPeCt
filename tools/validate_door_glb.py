@@ -215,6 +215,14 @@ def validate(document: dict[str, Any], binary: bytes, raw: bytes,
                 fail(f"Perspective camera {camera_index} has an invalid yfov")
             if aspect is not None and (not isinstance(aspect, (int, float)) or aspect <= 0):
                 fail(f"Perspective camera {camera_index} has an invalid aspectRatio")
+            znear = perspective.get("znear")
+            if not isinstance(znear, (int, float)) or znear <= 0:
+                fail(f"Perspective camera {camera_index} has an invalid znear")
+            zfar = perspective.get("zfar")
+            if zfar is not None and (
+                not isinstance(zfar, (int, float)) or zfar <= znear
+            ):
+                fail(f"Perspective camera {camera_index} has an invalid zfar")
             extras = camera.get("extras", {})
             camera_summary.append({
                 "name": camera.get("name"),
@@ -228,16 +236,57 @@ def validate(document: dict[str, Any], binary: bytes, raw: bytes,
     images = document.get("images", [])
     embedded_images = sum(1 for image in images if "bufferView" in image)
     camera_nodes = [i for i, node in enumerate(nodes) if "camera" in node]
-    camera_is_child_of_empty = False
-    if len(camera_nodes) == 1:
-        camera_node_index = camera_nodes[0]
-        parent_index = parents.get(camera_node_index)
-        if parent_index is not None:
-            parent_node = nodes[parent_index]
-            camera_is_child_of_empty = (
-                "mesh" not in parent_node and "camera" not in parent_node
-                and "skin" not in parent_node
-            )
+    if len(cameras) != 1:
+        fail(f"Door GLB must contain exactly one FIX camera; found {len(cameras)}")
+    if len(camera_nodes) != 1:
+        fail(f"Door GLB must contain exactly one camera node; found {len(camera_nodes)}")
+    camera_node_index = camera_nodes[0]
+    camera_node = nodes[camera_node_index]
+    if camera_node.get("name") != "GameCamera":
+        fail("The FIX camera node must be named GameCamera")
+    camera_extras = camera_node.get("extras", {})
+    if camera_extras.get("fixCameraDriverType") != "0x07020100":
+        fail("GameCamera is missing the 0x07020100 FIX Camera driver metadata")
+    camera_coordinate_offset = camera_extras.get("ps1CoordinateNodeWordOffset")
+    if not isinstance(camera_coordinate_offset, int):
+        fail("GameCamera is missing its HMD coordinate-node word offset")
+    camera_parent_index = parents.get(camera_node_index)
+    if camera_parent_index is None:
+        fail("GameCamera must be parented to its animated FIX Camera coordinate node")
+    camera_parent = nodes[camera_parent_index]
+    if camera_parent.get("name") != f"Coordinate_Node_{camera_coordinate_offset}":
+        fail("GameCamera is not attached to its designated coordinate node")
+    if camera_parent.get("extras", {}).get("ps1CoordinateNodeWordOffset") != camera_coordinate_offset:
+        fail("GameCamera parent coordinate metadata does not match its HMD node offset")
+
+    expected_forward = camera_extras.get("expectedForwardGLTF")
+    if not isinstance(expected_forward, list) or len(expected_forward) != 3:
+        fail("GameCamera is missing its expected FIX-camera forward vector")
+    q = camera_node.get("rotation", [0.0, 0.0, 0.0, 1.0])
+    if not isinstance(q, list) or len(q) != 4:
+        fail("GameCamera has an invalid quaternion")
+    q_length = math.sqrt(sum(float(value) ** 2 for value in q))
+    if q_length <= 1e-12:
+        fail("GameCamera has a zero-length quaternion")
+    x, y, z, w = [float(value) / q_length for value in q]
+    # glTF cameras look along local -Z. Rotate that axis by the node quaternion.
+    actual_forward = (
+        -2.0 * (x * z - w * y),
+        -2.0 * (y * z + w * x),
+        -(1.0 - 2.0 * (x * x + y * y)),
+    )
+    expected_length = math.sqrt(sum(float(value) ** 2 for value in expected_forward))
+    if expected_length <= 1e-12:
+        fail("GameCamera expected forward vector is zero length")
+    expected_forward = tuple(float(value) / expected_length for value in expected_forward)
+    forward_dot = sum(actual_forward[i] * expected_forward[i] for i in range(3))
+    if forward_dot < 0.99999:
+        fail(f"GameCamera faces away from its FIX LookAt point (dot={forward_dot:.8f})")
+
+    camera_is_child_of_empty = (
+        "mesh" not in camera_parent and "camera" not in camera_parent
+        and "skin" not in camera_parent
+    )
 
     return {
         "glb_header_valid": True,
@@ -251,6 +300,10 @@ def validate(document: dict[str, Any], binary: bytes, raw: bytes,
         "camera_count": len(cameras),
         "camera_summary": camera_summary,
         "camera_is_child_of_empty": camera_is_child_of_empty,
+        "camera_node_name": camera_node.get("name"),
+        "camera_parent_coordinate_node": camera_parent.get("name"),
+        "camera_parent_coordinate_word_offset": camera_coordinate_offset,
+        "camera_forward_alignment_dot": forward_dot,
         "scene_node_count": len(nodes),
         "animation_count": len(animations),
         "animation_channel_count": len(channel_summary),
