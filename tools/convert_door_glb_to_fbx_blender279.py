@@ -212,11 +212,28 @@ def find_camera_socket_object(objects, camera_obj):
             len(sockets)
         )
     socket = sockets[0]
-    if socket.parent != camera_obj:
-        raise RuntimeError("CameraComponentSocket must be a direct child of GameCamera")
+    root = camera_obj
+    while root.parent is not None:
+        root = root.parent
+    if socket.parent != root:
+        raise RuntimeError(
+            "CameraComponentSocket must be a direct child of the asset root; "
+            "the socket carries its own per-door world-space animation"
+        )
     validate_camera_socket_axes(
         camera_obj.matrix_world, socket.matrix_world, "imported GLB rest pose"
     )
+    expected = camera_socket_world_matrix(camera_obj)
+    actual = socket.matrix_world.copy()
+    matrix_error = max(
+        abs(expected[row][column] - actual[row][column])
+        for row in range(4) for column in range(4)
+    )
+    if matrix_error > 1e-4:
+        raise RuntimeError(
+            "CameraComponentSocket is not the evaluated GameCamera world frame; "
+            "maximum matrix error %.8f" % matrix_error
+        )
     return socket
 
 
@@ -252,14 +269,21 @@ def build_armature(scene, nodes, camera_obj, socket_obj, door_id):
 
     camera_bone_name = bone_names[camera_obj.name]
     socket_bone_name = bone_names[socket_obj.name]
-    if edit_bones[socket_obj.name].parent != edit_bones[camera_obj.name]:
-        raise RuntimeError("CameraComponentSocket bone is not parented to GameCamera")
+    socket_parent_bone_name = bone_names[socket_obj.parent.name]
+    if edit_bones[socket_obj.name].parent != edit_bones[socket_obj.parent.name]:
+        raise RuntimeError(
+            "CameraComponentSocket bone parent does not match its GLB root-space parent"
+        )
+    if socket_parent_bone_name == camera_bone_name:
+        raise RuntimeError(
+            "CameraComponentSocket must not inherit its transform through the GameCamera bone"
+        )
     edit_bones[socket_obj.name].use_deform = False
 
     bpy.ops.object.mode_set(mode="OBJECT")
     arm_obj.select = False
     scene.update()
-    return arm_obj, bone_names, camera_bone_name, socket_bone_name, ordered
+    return arm_obj, bone_names, camera_bone_name, socket_bone_name, socket_parent_bone_name, ordered
 
 
 def make_skinned_meshes(scene, nodes, arm_obj, bone_names):
@@ -312,7 +336,8 @@ def join_skinned_meshes(scene, output_meshes, door_id):
 
 
 def validate_built_rig(arm_obj, output_meshes, source_nodes, bone_names,
-                       camera_bone_name, socket_name, action, frame_range):
+                       camera_bone_name, socket_name, socket_parent_bone_name,
+                       action, frame_range):
     if len(output_meshes) != 1:
         raise RuntimeError("Expected one combined Skeletal Mesh object")
     mesh_obj = output_meshes[0]
@@ -322,8 +347,12 @@ def validate_built_rig(arm_obj, output_meshes, source_nodes, bone_names,
     socket_bone = bones.get(socket_name)
     if socket_bone is None or socket_bone.parent is None:
         raise RuntimeError("CameraComponentSocket is missing or has no parent")
-    if socket_bone.parent.name != camera_bone_name:
-        raise RuntimeError("CameraComponentSocket is not parented to GameCamera")
+    if socket_bone.parent.name != socket_parent_bone_name:
+        raise RuntimeError(
+            "CameraComponentSocket is not parented to its independent root-space bone"
+        )
+    if socket_bone.parent.name == camera_bone_name:
+        raise RuntimeError("CameraComponentSocket still inherits through GameCamera")
 
     camera_bone = bones.get(camera_bone_name)
     validate_camera_socket_axes(
@@ -415,13 +444,25 @@ def bake_scene_animation(scene, arm_obj, nodes, bone_names, camera_obj,
             pose_bone = arm_obj.pose.bones[bone_names[source.name]]
             pose_bone.matrix = source.matrix_world.copy()
 
-        # The GLB socket node is parented to GameCamera and carries the
-        # explicit UE-to-glTF axis basis. Bake that imported node as-is.
+        # The GLB socket is a separate root-level bone. Its per-door keys were
+        # baked from the evaluated camera world matrix, so it does not depend on
+        # UE/FBX composing a camera-bone child transform correctly.
         scene.update()
+        expected_socket_world = camera_socket_world_matrix(camera_obj)
         validate_camera_socket_axes(
             camera_obj.matrix_world, socket_obj.matrix_world,
             "source animation frame %d" % frame
         )
+        actual_socket_world = socket_obj.matrix_world.copy()
+        matrix_error = max(
+            abs(expected_socket_world[row][column] - actual_socket_world[row][column])
+            for row in range(4) for column in range(4)
+        )
+        if matrix_error > 1e-4:
+            raise RuntimeError(
+                "World-baked CameraComponentSocket diverges from evaluated "
+                "GameCamera at frame %d: %.8f" % (frame, matrix_error)
+            )
         validate_camera_socket_axes(
             camera_obj.matrix_world, socket_pose.matrix,
             "skeletal animation frame %d" % frame
@@ -469,6 +510,8 @@ def camera_metadata(document, camera_obj, socket_obj, camera_bone_name, socket_n
         "camera_bone": camera_bone_name,
         "camera_parent_bone": parent_name,
         "camera_component_socket_bone": socket_name,
+        "camera_component_socket_parent_bone": socket_obj.parent.name,
+        "camera_component_socket_space": "DoorAssetRoot; independent world-space animation",
         "ps1_coordinate_node_word_offset": extras.get("ps1CoordinateNodeWordOffset"),
         "animation_track_index": extras.get("animationTrackIndex"),
         "forward_gltf": extras.get("actualForwardGLTF", [0.0, 0.0, -1.0]),
@@ -544,7 +587,7 @@ def export_one(glb_path, output_root):
             "GLB contains OpenDoor channels, but Blender imported no object actions; "
             "refusing to export a static FBX without animation."
         )
-    arm_obj, bone_names, camera_bone_name, socket_name, ordered = build_armature(
+    arm_obj, bone_names, camera_bone_name, socket_name, socket_parent_bone_name, ordered = build_armature(
         scene, nodes, camera_obj, socket_obj, door_id
     )
     source_mesh_count = sum(1 for obj in nodes if obj.type == "MESH")
@@ -556,7 +599,7 @@ def export_one(glb_path, output_root):
     )
     validate_built_rig(
         arm_obj, output_meshes, nodes, bone_names,
-        camera_bone_name, socket_name, action, frame_range
+        camera_bone_name, socket_name, socket_parent_bone_name, action, frame_range
     )
 
     # Capture camera names/IDs before deleting the imported source objects.
