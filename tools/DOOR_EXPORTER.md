@@ -162,13 +162,17 @@ matrices/quaternions rather than guessing sign changes to Euler angles.
 
 ## FIX Camera rig generation
 
-The extractor now follows HMD pointer section 2 for each door. It verifies that
-the HMD's linked unit chains contain the category-7 FIX Camera driver
-`0x07020100` and projection driver `0x07000100`, reads the eight signed words
-at the camera-parameter pointer, and resolves the camera-coordinate pointer
-against the coordinate-list base. The matching animation track is recorded in
-`animation.json.camera`, and the camera coordinate node is retained even if
-it is not attached to a drawable model part.
+The extractor follows HMD pointer section 2 for each door. It reads
+the eight signed words at the camera-parameter pointer and resolves the
+camera-coordinate pointer against the coordinate-list base. It then requires
+exactly one animation track for that coordinate node and retains the node even
+when it is not attached to a drawable model part.
+
+The category-7 driver scan (`0x07020100` FIX Camera and `0x07000100`
+projection) is recorded as corroborating metadata, not used as a fatal gate:
+valid camera pointer records can exist even when those driver words are not
+visible in the model-block root-chain scan. The generated `animation.json`
+and GLB preserve whether each driver type was actually observed.
 
 The GLB builder creates one real glTF perspective camera node named
 `GameCamera` for every door. That node is a child of `CameraRig`, the semantically named HMD
