@@ -464,6 +464,17 @@ def build_one(folder, outpath):
     samplers = []
     channels = []
     trackmeta = []
+    camera_chain_offsets = set()
+    chain_offset = camera_node_offset
+    while chain_offset is not None:
+        chain_offset = int(chain_offset)
+        if chain_offset in camera_chain_offsets:
+            raise ValueError(f"DOOR_{door}: cycle in camera coordinate hierarchy")
+        if chain_offset not in coords:
+            raise ValueError(f"DOOR_{door}: missing camera ancestor coordinate {chain_offset}")
+        camera_chain_offsets.add(chain_offset)
+        parent_offset = coords[chain_offset].get('parent_node_word_offset')
+        chain_offset = None if parent_offset is None else int(parent_offset)
     sampled_tracks = {}
     for track in anim.get('tracks', []):
         off = int(track.get('coordinate_node_word_offset', track.get('coordinate_node_index', 0)))
@@ -472,9 +483,12 @@ def build_one(folder, outpath):
         sampled = sample_track(track)
         if sampled is None:
             continue
-        if off in sampled_tracks:
-            raise ValueError(f\"DOOR_{door}: multiple sampled tracks target coordinate node {off}\")
-        sampled_tracks[off] = sampled
+        if off in camera_chain_offsets:
+            if off in sampled_tracks:
+                raise ValueError(
+                    f"DOOR_{door}: multiple sampled tracks target camera ancestor {off}"
+                )
+            sampled_tracks[off] = sampled
         frames, ts, qs, loop = sampled
         times = [f / FPS for f in frames]
         ti = buf.acc(times, 'SCALAR', bounds=True)
@@ -500,7 +514,7 @@ def build_one(folder, outpath):
         camera.get('animation_track_index'), sampled_tracks, door
     )
     if doc['nodes'][camera_socket_index].get('name') != 'CameraComponentSocket':
-        raise ValueError(f\"DOOR_{door}: failed to add the camera component socket\")
+        raise ValueError(f"DOOR_{door}: failed to add the camera component socket")
     doc['animations'].append({
         'name': 'OpenDoor',
         'samplers': samplers,
