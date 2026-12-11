@@ -456,6 +456,19 @@ def main():
     with zipfile.ZipFile(out) as z:
         bad=z.testzip(); audit['zip_test']='passed' if bad is None else 'failed:'+str(bad)
     audit['glbs_processed']=len(audit['doors'])
+    processed_doors={d['door'] for d in audit['doors']}
+    audit['door_entities_processed']=len(processed_doors)
+    audit['missing_door_ids']=sorted(set(rows)-processed_doors)
+    by_door={}
+    for item in audit['doors']:
+        by_door.setdefault(item['door'],[]).append(item['file'])
+    audit['duplicate_door_glbs']={
+        door:files for door,files in by_door.items()
+        if len(files)>1 and not (
+            door=='DOOR_00' and len(files)==2 and
+            any('SKELETAL_CAMERA' in name for name in files)
+        )
+    }
     audit['errors_count']=len(audit['errors'])
     audit['output_bytes']=out.stat().st_size
     audit['output_sha256']=hashlib.sha256(out.read_bytes()).hexdigest()
@@ -471,5 +484,8 @@ def main():
                          'no_fixed_common_socket_quaternion':True}
     Path(a.audit).write_text(json.dumps(audit,indent=2),encoding='utf-8')
     print(json.dumps({'output':str(out),'glbs_processed':audit['glbs_processed'],'errors':audit['errors'],'sample_count_total':audit['sample_count_total'],'sha256':audit['output_sha256'],'audit':str(a.audit)},indent=2))
-    if audit['errors_count'] or audit['glbs_processed']!=155: raise SystemExit(2)
+    if (audit['errors_count'] or audit['missing_door_ids'] or
+            audit['duplicate_door_glbs'] or audit['door_entities_processed']!=len(rows) or
+            audit['glbs_processed'] not in (len(rows),len(rows)+1)):
+        raise SystemExit(2)
 if __name__=='__main__': main()
