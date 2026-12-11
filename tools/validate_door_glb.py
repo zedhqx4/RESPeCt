@@ -258,6 +258,10 @@ def validate(document: dict[str, Any], binary: bytes, raw: bytes,
         fail("GameCamera is not attached to its designated coordinate node")
     if camera_parent.get("extras", {}).get("ps1CoordinateNodeWordOffset") != camera_coordinate_offset:
         fail("GameCamera parent coordinate metadata does not match its HMD node offset")
+    camera_track_index = camera_extras.get("animationTrackIndex")
+    animated_tracks = camera_parent.get("extras", {}).get("animatedByTracks", [])
+    if not isinstance(camera_track_index, int) or camera_track_index not in animated_tracks:
+        fail("GameCamera parent is not animated by its recorded FIX Camera track")
 
     expected_forward = camera_extras.get("expectedForwardGLTF")
     if not isinstance(expected_forward, list) or len(expected_forward) != 3:
@@ -282,6 +286,21 @@ def validate(document: dict[str, Any], binary: bytes, raw: bytes,
     forward_dot = sum(actual_forward[i] * expected_forward[i] for i in range(3))
     if forward_dot < 0.99999:
         fail(f"GameCamera faces away from its FIX LookAt point (dot={forward_dot:.8f})")
+    expected_up = camera_extras.get("actualUpGLTF")
+    if not isinstance(expected_up, list) or len(expected_up) != 3:
+        fail("GameCamera is missing its camera-up vector")
+    actual_up = (
+        2.0 * (x * y - z * w),
+        1.0 - 2.0 * (x * x + z * z),
+        2.0 * (y * z + x * w),
+    )
+    expected_up_length = math.sqrt(sum(float(value) ** 2 for value in expected_up))
+    if expected_up_length <= 1e-12:
+        fail("GameCamera expected up vector is zero length")
+    expected_up = tuple(float(value) / expected_up_length for value in expected_up)
+    up_dot = sum(actual_up[i] * expected_up[i] for i in range(3))
+    if up_dot < 0.99999:
+        fail(f"GameCamera roll/up axis does not match its FIX camera frame (dot={up_dot:.8f})")
 
     camera_is_child_of_empty = (
         "mesh" not in camera_parent and "camera" not in camera_parent
@@ -304,6 +323,8 @@ def validate(document: dict[str, Any], binary: bytes, raw: bytes,
         "camera_parent_coordinate_node": camera_parent.get("name"),
         "camera_parent_coordinate_word_offset": camera_coordinate_offset,
         "camera_forward_alignment_dot": forward_dot,
+        "camera_up_alignment_dot": up_dot,
+        "camera_track_index": camera_track_index,
         "scene_node_count": len(nodes),
         "animation_count": len(animations),
         "animation_channel_count": len(channel_summary),
