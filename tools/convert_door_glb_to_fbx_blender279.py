@@ -199,6 +199,22 @@ def make_skinned_meshes(scene, nodes, arm_obj, bone_names):
     return output_meshes
 
 
+def join_skinned_meshes(scene, output_meshes, door_id):
+    # UE should receive one Skeletal Mesh asset. Joining retains each component's
+    # separate vertex group, so rigid pieces still follow their own bone.
+    for obj in scene.objects:
+        obj.select = False
+    for obj in output_meshes:
+        obj.select = True
+    scene.objects.active = output_meshes[0]
+    if len(output_meshes) > 1:
+        bpy.ops.object.join()
+    joined = scene.objects.active
+    joined.name = door_id + "_SkeletalMesh"
+    joined.data.name = door_id + "_SkeletalMesh"
+    return [joined]
+
+
 def animation_frame_range(nodes):
     minimum = None
     maximum = None
@@ -353,7 +369,9 @@ def export_one(glb_path, output_root):
     arm_obj, bone_names, camera_bone_name, socket_name, ordered = build_armature(
         scene, nodes, camera_obj, door_id
     )
+    source_mesh_count = sum(1 for obj in nodes if obj.type == "MESH")
     output_meshes = make_skinned_meshes(scene, nodes, arm_obj, bone_names)
+    output_meshes = join_skinned_meshes(scene, output_meshes, door_id)
     action = bake_scene_animation(
         scene, arm_obj, nodes, bone_names, camera_obj, socket_name, frame_range
     )
@@ -412,6 +430,8 @@ def export_one(glb_path, output_root):
     metadata["source_glb"] = os.path.abspath(glb_path)
     metadata["fbx"] = os.path.abspath(fbx_path)
     metadata["animation"] = "OpenDoor" if action is not None else None
+    metadata["rigid_source_mesh_count"] = source_mesh_count
+    metadata["skeletal_mesh_object_count"] = len(output_meshes)
     metadata["fps"] = FPS
     metadata["frame_range"] = list(frame_range) if frame_range is not None else None
     metadata_path = os.path.join(output_dir, door_id + ".camera_socket.json")
