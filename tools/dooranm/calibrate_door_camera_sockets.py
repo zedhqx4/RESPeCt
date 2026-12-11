@@ -290,7 +290,7 @@ def process_glb(raw,door,expected_offset,expected_track,expected_key_count):
     old_socket_parent=parents.get(socket_idx)
     if old_socket_parent is None: raise ValueError(door+': source socket has no parent')
     nodes[old_socket_parent]['children']=[c for c in nodes[old_socket_parent].get('children',[]) if c!=socket_idx]
-    # Remove stale socket channels before rebuilding the calibrated animation.
+    # Remove stale socket channels before rebuilding the source-camera animation.
     anim['channels']=[ch for ch in anim.get('channels',[]) if ch.get('target',{}).get('node')!=socket_idx]
     nodes[root_idx].setdefault('children',[])
     if socket_idx not in nodes[root_idx]['children']: nodes[root_idx]['children'].append(socket_idx)
@@ -466,7 +466,7 @@ def main():
         door:files for door,files in by_door.items()
         if len(files)>1 and not (
             door=='DOOR_00' and len(files)==2 and
-            any('SKELETAL_CAMERA' in name for name in files)
+            sum('SKELETAL_CAMERA' in name for name in files)==1
         )
     }
     audit['errors_count']=len(audit['errors'])
