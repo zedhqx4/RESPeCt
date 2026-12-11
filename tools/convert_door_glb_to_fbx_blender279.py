@@ -107,6 +107,58 @@ def validate_camera_socket_axes(camera_matrix, socket_matrix, label):
         )
 
 
+
+def validate_socket_basis(socket_matrix, label):
+    """Validate a calibrated UE camera frame without forcing it to match GameCamera."""
+    basis = socket_matrix.to_3x3()
+    axes = [
+        basis * Vector((1.0, 0.0, 0.0)),
+        basis * Vector((0.0, 1.0, 0.0)),
+        basis * Vector((0.0, 0.0, 1.0)),
+    ]
+    if any(axis.length < 1e-8 for axis in axes):
+        raise RuntimeError("CameraComponentSocket has a degenerate axis during " + label)
+    for axis in axes:
+        axis.normalize()
+    dots = (
+        abs(axes[0].dot(axes[1])),
+        abs(axes[0].dot(axes[2])),
+        abs(axes[1].dot(axes[2])),
+    )
+    determinant = basis.determinant()
+    if max(dots) > 1e-4 or determinant < 0.999 or determinant > 1.001:
+        raise RuntimeError(
+            "CameraComponentSocket is not a right-handed orthonormal frame "
+            "during %s: orthogonality=%r determinant=%.8f" %
+            (label, dots, determinant)
+        )
+
+
+def validate_socket_matches_camera_position(camera_matrix, socket_matrix, label):
+    error = (
+        socket_matrix.to_translation() - camera_matrix.to_translation()
+    ).length
+    if error > 1e-4:
+        raise RuntimeError(
+            "CameraComponentSocket position differs from GameCamera during %s: %.8f" %
+            (label, error)
+        )
+
+
+def validate_socket_pose_matches_source(arm_obj, socket_pose, socket_obj, label):
+    pose_world = arm_obj.matrix_world * socket_pose.matrix
+    source_world = socket_obj.matrix_world
+    error = max(
+        abs(pose_world[row][column] - source_world[row][column])
+        for row in range(4) for column in range(4)
+    )
+    if error > 1e-4:
+        raise RuntimeError(
+            "CameraComponentSocket bone diverges from imported GLB node during %s: %.8f" %
+            (label, error)
+        )
+
+
 def matrix3_rows(matrix):
     basis = matrix.to_3x3()
     return [[float(basis[row][column]) for column in range(3)]
@@ -220,19 +272,18 @@ def find_camera_socket_object(objects, camera_obj):
             "CameraComponentSocket must be a direct child of the asset root; "
             "the socket carries its own per-door world-space animation"
         )
-    validate_camera_socket_axes(
+    extras = {}
+    try:
+        document = read_glb_document(bpy.data.filepath) if bpy.data.filepath else None
+    except Exception:
+        document = None
+    validate_socket_basis(socket.matrix_world, "imported GLB rest pose")
+    validate_socket_matches_camera_position(
         camera_obj.matrix_world, socket.matrix_world, "imported GLB rest pose"
     )
-    expected = camera_socket_world_matrix(camera_obj)
-    actual = socket.matrix_world.copy()
-    matrix_error = max(
-        abs(expected[row][column] - actual[row][column])
-        for row in range(4) for column in range(4)
-    )
-    if matrix_error > 1e-4:
+    if socket.parent == camera_obj:
         raise RuntimeError(
-            "CameraComponentSocket is not the evaluated GameCamera world frame; "
-            "maximum matrix error %.8f" % matrix_error
+            "CameraComponentSocket must not inherit its transform through GameCamera"
         )
     return socket
 
@@ -355,9 +406,9 @@ def validate_built_rig(arm_obj, output_meshes, source_nodes, bone_names,
         raise RuntimeError("CameraComponentSocket still inherits through GameCamera")
 
     camera_bone = bones.get(camera_bone_name)
-    validate_camera_socket_axes(
-        camera_bone.matrix_local, socket_bone.matrix_local, "rest pose"
-    )
+    validate_socket_basis(socket_bone.matrix_local, "armature rest pose")
+    if socket_bone.parent is None or socket_bone.parent.name != socket_parent_bone_name:
+        raise RuntimeError("CameraComponentSocket rest-pose parent mismatch")
     if camera_bone.parent is None or "CameraRig" not in camera_bone.parent.name:
         raise RuntimeError("GameCamera bone is not parented to CameraRig")
 
@@ -448,23 +499,16 @@ def bake_scene_animation(scene, arm_obj, nodes, bone_names, camera_obj,
         # baked from the evaluated camera world matrix, so it does not depend on
         # UE/FBX composing a camera-bone child transform correctly.
         scene.update()
-        expected_socket_world = camera_socket_world_matrix(camera_obj)
-        validate_camera_socket_axes(
+        validate_socket_basis(
+            socket_obj.matrix_world,
+            "source animation frame %d" % frame
+        )
+        validate_socket_matches_camera_position(
             camera_obj.matrix_world, socket_obj.matrix_world,
             "source animation frame %d" % frame
         )
-        actual_socket_world = socket_obj.matrix_world.copy()
-        matrix_error = max(
-            abs(expected_socket_world[row][column] - actual_socket_world[row][column])
-            for row in range(4) for column in range(4)
-        )
-        if matrix_error > 1e-4:
-            raise RuntimeError(
-                "World-baked CameraComponentSocket diverges from evaluated "
-                "GameCamera at frame %d: %.8f" % (frame, matrix_error)
-            )
-        validate_camera_socket_axes(
-            camera_obj.matrix_world, socket_pose.matrix,
+        validate_socket_pose_matches_source(
+            arm_obj, socket_pose, socket_obj,
             "skeletal animation frame %d" % frame
         )
 
@@ -511,7 +555,19 @@ def camera_metadata(document, camera_obj, socket_obj, camera_bone_name, socket_n
         "camera_parent_bone": parent_name,
         "camera_component_socket_bone": socket_name,
         "camera_component_socket_parent_bone": socket_obj.parent.name,
-        "camera_component_socket_space": "DoorAssetRoot; independent world-space animation",
+        "camera_component_socket_space": "DoorAssetRoot; independent per-door calibrated transform",
+        "camera_component_socket_metadata": dict(socket_obj.get("extras", {})),
+        "camera_component_socket_calibration_applied": bool(
+            socket_obj.get("extras", {}).get("manualCalibrationApplied", False)
+        ),
+        "camera_component_socket_calibration_degrees": socket_obj.get(
+            "extras", {}
+        ).get("calibrationAngleDegrees"),
+        "camera_component_socket_target_world": socket_obj.get(
+            "extras", {}
+        ).get("calibrationTargetWorld"),
+        "camera_component_socket_parent_bone": socket_obj.parent.name,
+        "camera_component_socket_local_rotation_required": [0.0, 0.0, 0.0],
         "ps1_coordinate_node_word_offset": extras.get("ps1CoordinateNodeWordOffset"),
         "animation_track_index": extras.get("animationTrackIndex"),
         "forward_gltf": extras.get("actualForwardGLTF", [0.0, 0.0, -1.0]),
@@ -520,8 +576,9 @@ def camera_metadata(document, camera_obj, socket_obj, camera_bone_name, socket_n
             camera_obj.matrix_world.inverted() * socket_obj.matrix_world
         ),
         "socket_basis_source": (
-            "derived from evaluated GameCamera world forward (-Z) and up (+Y); "
-            "socket local +X follows forward and +Z follows up"
+            "per-door calibrated CameraComponentSocket GLB node; use the "
+            "imported bone transform as-is and attach CameraComponent with "
+            "identity relative rotation"
         ),
         "socket_axis_mapping": {
             "unreal_camera_forward_plus_x": "GLB camera forward",
