@@ -19,6 +19,7 @@ from pathlib import Path
 from typing import Any
 
 import export_stage_rooms as stage
+from door_naming import assign_part_roles, make_part_stats_from_polygons
 
 ROOT = Path(__file__).resolve().parents[1]
 DEFAULT_TABLE = ROOT / "port" / "src" / "mods" / "tables" / "modfs_pc.h"
@@ -925,6 +926,14 @@ def export_door(door_id: str, pair: dict[str, DoorSegment], archive: bytes,
     textured_obj = geometry_dir / f"DOOR_{door_id}_textured.obj"
     geometry_obj = geometry_dir / f"DOOR_{door_id}_geometry.obj"
     mtl_path = geometry_dir / f"DOOR_{door_id}.mtl"
+    part_stats = make_part_stats_from_polygons(model.polygons_by_group, model.vertices)
+    part_roles = assign_part_roles(part_stats)
+    part_stats_by_block = {int(item["block_index"]): item for item in part_stats}
+    part_display_names = {
+        int(block["block_index"]): part_roles.get(int(block["block_index"]), "DoorPart")
+        for block in model.model_blocks
+    }
+
     textured_lines = [f"# RESPeCt door {door_id} extracted from DOORANM.BIN",
                       f"# Vertex coordinates include an X-axis conversion of {rotation_x} degrees.",
                       f"mtllib {mtl_path.name}", "", f"o DOOR_{door_id}"]
@@ -943,15 +952,17 @@ def export_door(door_id: str, pair: dict[str, DoorSegment], archive: bytes,
         block = next((item for item in model.model_blocks
                       if item["block_index"] == block_index), None)
         coordinate_node = (block.get("coordinate_node_word_offset") if block else None)
-        object_name = (f"DOOR_{door_id}_Block_{block_index:02d}_Node_{coordinate_node}"
-                       if block_index is not None else f"DOOR_{door_id}_UnboundGeometry")
+        part_name = (part_display_names.get(int(block_index), "DoorPart")
+                      if block_index is not None else "UnboundDoorGeometry")
+        object_name = (f"{part_name}_Block_{block_index:02d}"
+                       if block_index is not None else part_name)
         if object_name != current_object:
             # OBJ `o` directives let Blender split the rigid HMD parts into
             # distinct objects while sharing the source vertex table.
             textured_lines.append(f"o {object_name}")
             geometry_lines.append(f"o {object_name}")
             current_object = object_name
-        group_name = f"Block_{block_index:02d}_{group.kind}" if block_index is not None else group.kind
+        group_name = f"DoorSurface_{group.kind}" if block_index is not None else f"DoorSurface_{group.kind}"
         textured_lines.append(f"g {group_name}")
         geometry_lines.append(f"g {group_name}")
         current_material = None
@@ -1100,6 +1111,8 @@ def export_door(door_id: str, pair: dict[str, DoorSegment], archive: bytes,
                     "root_word_offset": block["root_word_offset"],
                     "unit_offsets": block["unit_offsets"],
                     "coordinate_node_word_offset": block["coordinate_node_word_offset"],
+                    "display_name": part_display_names.get(int(block["block_index"]), "DoorPart"),
+                    "triangle_count": part_stats_by_block.get(int(block["block_index"]), {}).get("triangle_count", 0),
                     "groups": [
                         {"kind": g.kind, "raw_type": f"0x{g.raw_type:08X}",
                          "count": g.count, "record_offset": g.start, "stride": g.stride}
@@ -1111,6 +1124,17 @@ def export_door(door_id: str, pair: dict[str, DoorSegment], archive: bytes,
             ],
             "face_direction": "inward" if inward else "outward",
             "rotation_x_degrees": rotation_x,
+            "display_parts": [
+                {
+                    "block_index": int(block["block_index"]),
+                    "coordinate_node_word_offset": block.get("coordinate_node_word_offset"),
+                    "display_name": part_display_names.get(int(block["block_index"]), "DoorPart"),
+                    "triangle_count": part_stats_by_block.get(int(block["block_index"]), {}).get("triangle_count", 0),
+                    "bounds_min_raw": part_stats_by_block.get(int(block["block_index"]), {}).get("bounds_min", [0, 0, 0]),
+                    "bounds_max_raw": part_stats_by_block.get(int(block["block_index"]), {}).get("bounds_max", [0, 0, 0]),
+                }
+                for block in model.model_blocks
+            ],
         },
         "textures": [
             {"index": t.index, "bpp": t.image.bpp, "width": t.image.width,
