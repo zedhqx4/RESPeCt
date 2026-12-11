@@ -138,20 +138,20 @@ def build_armature(scene, nodes, camera_obj, door_id):
     edit_bones = {}
     for source in ordered:
         name = unique_bone_name(source.name, used_names)
-        bone_names[source] = name
+        bone_names[source.name] = name
         bone = arm_data.edit_bones.new(name)
         bone.matrix = source.matrix_world.copy()
         bone.length = BONE_LENGTH
         bone.use_deform = True
-        edit_bones[source] = bone
+        edit_bones[source.name] = bone
 
     for source in ordered:
         parent = source.parent
-        if parent in edit_bones:
-            edit_bones[source].parent = edit_bones[parent]
-            edit_bones[source].use_connect = False
+        if parent is not None and parent.name in edit_bones:
+            edit_bones[source.name].parent = edit_bones[parent.name]
+            edit_bones[source.name].use_connect = False
 
-    camera_bone_name = bone_names[camera_obj]
+    camera_bone_name = bone_names[camera_obj.name]
     socket_name = unique_bone_name("CameraComponentSocket", used_names)
     socket_bone = arm_data.edit_bones.new(socket_name)
     socket_bone.matrix = camera_obj.matrix_world.copy() * CAMERA_SOCKET_LOCAL
@@ -183,7 +183,7 @@ def make_skinned_meshes(scene, nodes, arm_obj, bone_names):
         mesh_obj.matrix_parent_inverse = Matrix.Identity(4)
         mesh_obj.matrix_world = Matrix.Identity(4)
 
-        group = mesh_obj.vertex_groups.new(name=bone_names[source])
+        group = mesh_obj.vertex_groups.new(name=bone_names[source.name])
         indices = [vertex.index for vertex in mesh.vertices]
         if indices:
             group.add(indices, 1.0, "REPLACE")
@@ -244,7 +244,7 @@ def bake_scene_animation(scene, arm_obj, nodes, bone_names, camera_obj,
         scene.update()
 
         for source in ordered:
-            pose_bone = arm_obj.pose.bones[bone_names[source]]
+            pose_bone = arm_obj.pose.bones[bone_names[source.name]]
             pose_bone.matrix = source.matrix_world.copy()
 
         # This socket follows the imported camera's complete world transform,
