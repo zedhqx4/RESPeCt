@@ -6,6 +6,11 @@ import struct
 from pathlib import Path
 from door_glb_core import UNIT, FPS, Buffer, initial_quat, key_quat, read_obj, read_mtl, mesh_primitives
 from door_fix_camera import fix_camera_local_pose
+from door_naming import (
+    assign_part_roles,
+    build_coordinate_node_names,
+    make_part_stats_from_obj_objects,
+)
 
 def sample_track(track):
     keys = track.get('keys') or []
@@ -79,7 +84,7 @@ def build_one(folder, outpath):
         )
     if not expected_triangles:
         expected_triangles = source_obj_triangles
-    doc = {'asset': {'version': '2.0', 'generator': 'RESPeCt door GLB builder'}, 'scene': 0, 'scenes': [{'name': f'DOOR_{door}', 'nodes': [0]}], 'nodes': [{'name': f'DOOR_{door}_Root', 'children': []}], 'meshes': [], 'materials': [{'name': 'UntexturedFallback', 'pbrMetallicRoughness': {'baseColorFactor': [0.72, 0.72, 0.72, 1], 'metallicFactor': 0, 'roughnessFactor': 1}, 'doubleSided': True}], 'textures': [], 'images': [], 'samplers': [{'magFilter': 9729, 'minFilter': 9987, 'wrapS': 10497, 'wrapT': 10497}], 'animations': [], 'cameras': [], 'extras': {'doorId': door, 'assetEntity': {'id': f'DOOR_{door}', 'kind': 'door', 'sourceHmdEntry': door, 'independentHmdEntity': True}, 'sourceHmdCrc32': manifest.get('segments', {}).get('HMD', {}).get('crc32'), 'sourceBinCrc32': manifest.get('segments', {}).get('BIN', {}).get('crc32'), 'coordinateBasis': 'S=diag(1,-1,-1)', 'uvConversion': 'glTF T=1-OBJ V; applied once', 'sourceUpdateRateHz': FPS, 'animationSemantics': 'One independent door entity per HMD entry; all tracks belonging to this HMD are synchronized in its single OpenDoor clip. Other HMD entries are separate entities, even when BIN geometry/textures are shared.'}}
+    doc = {'asset': {'version': '2.0', 'generator': 'RESPeCt door GLB builder'}, 'scene': 0, 'scenes': [{'name': f'DOOR_{door}', 'nodes': [0]}], 'nodes': [{'name': 'DoorAssetRoot', 'children': []}], 'meshes': [], 'materials': [{'name': 'UntexturedFallback', 'pbrMetallicRoughness': {'baseColorFactor': [0.72, 0.72, 0.72, 1], 'metallicFactor': 0, 'roughnessFactor': 1}, 'doubleSided': True}], 'textures': [], 'images': [], 'samplers': [{'magFilter': 9729, 'minFilter': 9987, 'wrapS': 10497, 'wrapT': 10497}], 'animations': [], 'cameras': [], 'extras': {'doorId': door, 'assetEntity': {'id': f'DOOR_{door}', 'kind': 'door', 'sourceHmdEntry': door, 'independentHmdEntity': True}, 'sourceHmdCrc32': manifest.get('segments', {}).get('HMD', {}).get('crc32'), 'sourceBinCrc32': manifest.get('segments', {}).get('BIN', {}).get('crc32'), 'coordinateBasis': 'S=diag(1,-1,-1)', 'uvConversion': 'glTF T=1-OBJ V; applied once', 'sourceUpdateRateHz': FPS, 'animationSemantics': 'One independent door entity per HMD entry; all tracks belonging to this HMD are synchronized in its single OpenDoor clip. Other HMD entries are separate entities, even when BIN geometry/textures are shared.'}}
     coords = {int(n['node_word_offset']): n for n in anim.get('coordinate_nodes', [])}
     camera = anim.get('camera')
     if not isinstance(camera, dict) or not camera.get('present'):
@@ -102,6 +107,15 @@ def build_one(folder, outpath):
             bi = int(m.group(1))
             no = int(m.group(2)) if m.group(2) else int(block_nodes.get(bi, 1 + (bi - 1) * 20))
             parsed.append((bi, no, o))
+    part_stats = make_part_stats_from_obj_objects(parsed, verts)
+    part_roles_by_block = assign_part_roles(part_stats)
+    part_roles_by_node = {}
+    for block_index, node_offset, _obj in parsed:
+        role = part_roles_by_block.get(block_index, "DoorPart")
+        if node_offset in part_roles_by_node and part_roles_by_node[node_offset] != role:
+            part_roles_by_node[node_offset] = "DoorPartAssembly"
+        else:
+            part_roles_by_node[node_offset] = role
     for _, no, _ in parsed:
         if no not in coords:
             coords[no] = {'node_word_offset': no, 'parent_node_word_offset': None, 'initial_transform_raw': {'matrix_rotation_3x3_s16': [4096, 0, 0, 0, 4096, 0, 0, 0, 4096], 'translation_s32': [0, 0, 0]}, 'placeholder_parent': True}
@@ -109,13 +123,27 @@ def build_one(folder, outpath):
         p = n.get('parent_node_word_offset')
         if p is not None and int(p) not in coords:
             coords[int(p)] = {'node_word_offset': int(p), 'parent_node_word_offset': None, 'initial_transform_raw': {'matrix_rotation_3x3_s16': [4096, 0, 0, 0, 4096, 0, 0, 0, 4096], 'translation_s32': [0, 0, 0]}, 'placeholder_parent': True}
+    node_names = build_coordinate_node_names(
+        coords, part_roles_by_node, camera_node_offset, anim.get('tracks', [])
+    )
     nodeidx = {}
     for off, n in sorted(coords.items()):
         raw = n.get('initial_transform_raw', {})
         tr = raw.get('translation_s32', [0, 0, 0])
         rot = raw.get('matrix_rotation_3x3_s16', [4096, 0, 0, 0, 4096, 0, 0, 0, 4096])
+        node_name = node_names[off]
         nodeidx[off] = len(doc['nodes'])
-        doc['nodes'].append({'name': f'Coordinate_Node_{off}', 'translation': [tr[0] * UNIT, -tr[1] * UNIT, -tr[2] * UNIT], 'rotation': initial_quat(rot), 'extras': {'ps1CoordinateNodeWordOffset': off, 'ps1ParentNodeWordOffset': n.get('parent_node_word_offset'), 'animatedByTracks': n.get('animated_by_tracks', [])}})
+        doc['nodes'].append({
+            'name': node_name,
+            'translation': [tr[0] * UNIT, -tr[1] * UNIT, -tr[2] * UNIT],
+            'rotation': initial_quat(rot),
+            'extras': {
+                'semanticRole': node_name,
+                'ps1CoordinateNodeWordOffset': off,
+                'ps1ParentNodeWordOffset': n.get('parent_node_word_offset'),
+                'animatedByTracks': n.get('animated_by_tracks', []),
+            },
+        })
     roots = []
     for off, n in sorted(coords.items()):
         p = n.get('parent_node_word_offset')
@@ -133,7 +161,7 @@ def build_one(folder, outpath):
     projection = camera_pose["projection"]
     gltf_camera_index = len(doc["cameras"])
     doc["cameras"].append({
-        "name": f"FIXCamera_{door}",
+        "name": "GameCameraProjection",
         "type": "perspective",
         "perspective": {
             "aspectRatio": projection["aspect_ratio"],
@@ -201,13 +229,29 @@ def build_one(folder, outpath):
         prim = mesh_primitives(o, verts, uvs, materials, buf, doc, imagecache, texcache, matcache)
         if not prim:
             continue
+        part_name = part_roles_by_block.get(bi, f"DoorPart_{bi:02d}")
         mi = len(doc['meshes'])
-        doc['meshes'].append({'name': f'ModelBlock_{bi:02d}', 'primitives': prim})
+        doc['meshes'].append({'name': f'{part_name}_Geometry', 'primitives': prim})
         if no in nodeidx and 'mesh' not in doc['nodes'][nodeidx[no]]:
             doc['nodes'][nodeidx[no]]['mesh'] = mi
+            doc['nodes'][nodeidx[no]]['extras']['geometryPartName'] = part_name
         else:
             ni = len(doc['nodes'])
-            doc['nodes'].append({'name': f'ModelBlock_{bi:02d}_Node_{no}', 'mesh': mi})
+            mesh_node_name = part_name
+            existing_names = {item.get('name') for item in doc['nodes']}
+            suffix = 2
+            while mesh_node_name in existing_names:
+                mesh_node_name = f'{part_name}_{suffix:02d}'
+                suffix += 1
+            doc['nodes'].append({
+                'name': mesh_node_name,
+                'mesh': mi,
+                'extras': {
+                    'semanticRole': part_name,
+                    'sourceModelBlockIndex': bi,
+                    'sourceCoordinateNodeWordOffset': no,
+                },
+            })
             doc['nodes'][nodeidx[no] if no in nodeidx else 0].setdefault('children', []).append(ni)
         built.add(bi)
     # No point-cloud fallback: unsupported drawable descriptors stop the export
@@ -233,10 +277,43 @@ def build_one(folder, outpath):
         si = len(samplers)
         samplers.append({'input': ti, 'output': qa, 'interpolation': 'LINEAR'})
         channels.append({'sampler': si, 'target': {'node': nodeidx[off], 'path': 'rotation'}})
-        trackmeta.append({'trackIndex': track.get('track_index'), 'coordinateNodeWordOffset': off, 'sampleCount': len(frames), 'looping': loop})
+        trackmeta.append({
+            'trackIndex': track.get('track_index'),
+            'coordinateNodeWordOffset': off,
+            'targetNodeName': node_names.get(off, 'DoorRigTransform'),
+            'sampleCount': len(frames),
+            'looping': loop,
+        })
     if not channels or not trackmeta:
         raise ValueError(f"DOOR_{door}: no animated coordinate tracks were exported")
-    doc['animations'].append({'name': 'OpenDoor', 'samplers': samplers, 'channels': channels, 'extras': {'tracks': trackmeta, 'note': 'Single opening clip for this HMD entity; all component tracks stay synchronized.'}})
+    doc['animations'].append({
+        'name': 'OpenDoor',
+        'samplers': samplers,
+        'channels': channels,
+        'extras': {
+            'tracks': trackmeta,
+            'note': 'Single opening clip for this HMD entity; all component tracks stay synchronized.',
+        },
+    })
+    doc['extras']['nodeNaming'] = {
+        'policy': 'Semantic role names; raw HMD identifiers are retained in node extras.',
+        'coordinateNodes': [
+            {
+                'name': node_names[offset],
+                'sourceCoordinateNodeWordOffset': offset,
+                'role': node_names[offset],
+            }
+            for offset in sorted(node_names)
+        ],
+        'geometryParts': [
+            {
+                'name': part_roles_by_block.get(block_index, f"DoorPart_{block_index:02d}"),
+                'sourceModelBlockIndex': block_index,
+                'sourceCoordinateNodeWordOffset': node_offset,
+            }
+            for block_index, node_offset, _obj in parsed
+        ],
+    }
     actual_triangles = sum(
         int(buf.accessors[primitive['indices']]['count']) // 3
         for mesh in doc['meshes'] for primitive in mesh['primitives']
