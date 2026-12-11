@@ -380,6 +380,12 @@ def export_one(glb_path, output_root):
     metadata = camera_metadata(
         document, camera_obj, camera_bone_name, socket_name
     )
+    metadata["skeleton_bone_count"] = len(arm_obj.data.bones)
+    metadata["skeleton_bones"] = [bone.name for bone in arm_obj.data.bones]
+    metadata["rigid_part_nodes"] = [
+        {"mesh_node": obj.name, "bone": bone_names[obj.name]}
+        for obj in nodes if obj.type == "MESH"
+    ]
 
     # Keep source actions alive until baking is complete, then remove their
     # source objects so the FBX contains only one armature and its skinned mesh.
