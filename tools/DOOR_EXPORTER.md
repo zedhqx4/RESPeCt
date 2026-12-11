@@ -302,6 +302,21 @@ share a BIN. OBJ V coordinates are converted to glTF T coordinates once
 geometry-only OBJ rather than guessed UVs.
 
 
+### Repair existing GLB camera rigs
+
+The archived centimeter-scale batch had a legacy state: DOOR_00 carried an
+ad-hoc camera-parent rotation, while the other 153 scene GLBs had no real
+GameCamera node. The complete camera rig map records the source coordinate
+node and its animation track for all 154 HMDs. Rebuild those GLBs with the
+camera coordinate node restored from that map, an identity-local
+`GameCamera`, and a `CameraComponentSocket` child with the UE basis above.
+Do not add a fixed yaw to the parent or camera component.
+
+The corrected all-door package is `RESPeCt_DOORANM_154_GLB_CAMERA_SOCKET_FIXED.zip`.
+It preserves each GLB's mesh/BIN chunk and animation channels; the camera
+coordinate node is parented to its original animation track. Its companion
+audit checks all 154 hierarchies and socket axes.
+
 ## Animated skeletal FBX for Blender 2.79 / Unreal 4.23
 
 Do **not** export the OBJ as the animated asset. Keep the GLB produced by
@@ -330,14 +345,14 @@ itself**. It does not read OBJ files or regenerate animation from
 - bakes the imported synchronized node animation into one `OpenDoor` action
   at 30 FPS, using the frame range found in the imported GLB rather than a
   hard-coded duration;
-- preserves `CameraRig` and `GameCamera` as bones and adds a child bone
-  `CameraComponentSocket`. Its world basis is derived from the imported
-  camera's evaluated forward (-Z) and up (+Y) vectors, not from a hard-coded
-  quaternion or Euler correction. The converter verifies that socket local
-  +X follows camera forward, socket local +Z follows camera up, the derived
-  right axis is orthogonal, and the socket origin matches the camera origin.
-  These checks run on the rest pose and on every baked animation frame; a
-  mismatch aborts that door's FBX export.
+- preserves `CameraRig`, `GameCamera`, and the explicit child node
+  `CameraComponentSocket` as bones. The socket node is part of the corrected
+  GLB and carries the proper UE-to-glTF basis:
+  UE +X forward -> GLB -Z, UE +Y right -> GLB -X, UE +Z up -> GLB +Y.
+  The converter does not create a second socket or apply a post-import
+  quaternion. It validates the imported socket against the evaluated camera
+  axes in the rest pose and on every baked animation frame; a mismatch aborts
+  that door's FBX export.
 
 Output per door:
 
