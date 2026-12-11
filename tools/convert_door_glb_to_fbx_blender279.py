@@ -221,6 +221,59 @@ def join_skinned_meshes(scene, output_meshes, door_id):
     return [joined]
 
 
+def validate_built_rig(arm_obj, output_meshes, source_nodes, bone_names,
+                       camera_bone_name, socket_name, action, frame_range):
+    if len(output_meshes) != 1:
+        raise RuntimeError("Expected one combined Skeletal Mesh object")
+    mesh_obj = output_meshes[0]
+    bones = arm_obj.data.bones
+    if bones.get(camera_bone_name) is None:
+        raise RuntimeError("GameCamera bone is missing from the armature")
+    socket_bone = bones.get(socket_name)
+    if socket_bone is None or socket_bone.parent is None:
+        raise RuntimeError("CameraComponentSocket is missing or has no parent")
+    if socket_bone.parent.name != camera_bone_name:
+        raise RuntimeError("CameraComponentSocket is not parented to GameCamera")
+
+    camera_bone = bones.get(camera_bone_name)
+    if camera_bone.parent is None or "CameraRig" not in camera_bone.parent.name:
+        raise RuntimeError("GameCamera bone is not parented to CameraRig")
+
+    armature_modifiers = [
+        modifier for modifier in mesh_obj.modifiers
+        if modifier.type == "ARMATURE" and modifier.object == arm_obj
+    ]
+    if not armature_modifiers:
+        raise RuntimeError("Combined Skeletal Mesh has no modifier for this armature")
+
+    vertex_groups = {group.name: group for group in mesh_obj.vertex_groups}
+    for source in source_nodes:
+        if source.type != "MESH":
+            continue
+        bone_name = bone_names[source.name]
+        group = vertex_groups.get(bone_name)
+        if group is None:
+            raise RuntimeError("Rigid mesh has no vertex group for bone " + bone_name)
+        assigned = sum(
+            1 for vertex in mesh_obj.data.vertices
+            if any(item.group == group.index and item.weight > 0.0
+                   for item in vertex.groups)
+        )
+        if assigned <= 0:
+            raise RuntimeError("Rigid mesh bone group has no weighted vertices: " + bone_name)
+
+    if frame_range is not None:
+        if action is None or action.name != "OpenDoor" or len(action.fcurves) == 0:
+            raise RuntimeError("Imported GLB animation was not baked into OpenDoor")
+    elif action is not None:
+        raise RuntimeError("Unexpected OpenDoor action without a source frame range")
+
+    log("Rig QA passed: %d bones, 1 skeletal mesh, %d rigid source parts." %
+        (len(bones), len(output_meshes), sum(
+            1 for source in source_nodes if source.type == "MESH"
+        )))
+
+
 def animation_frame_range(nodes):
     minimum = None
     maximum = None
@@ -394,6 +447,10 @@ def export_one(glb_path, output_root):
     output_meshes = join_skinned_meshes(scene, output_meshes, door_id)
     action = bake_scene_animation(
         scene, arm_obj, nodes, bone_names, camera_obj, socket_name, frame_range
+    )
+    validate_built_rig(
+        arm_obj, output_meshes, nodes, bone_names,
+        camera_bone_name, socket_name, action, frame_range
     )
 
     # Capture camera names/IDs before deleting the imported source objects.
