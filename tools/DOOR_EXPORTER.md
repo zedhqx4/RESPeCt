@@ -339,6 +339,12 @@ every baked animation frame. A socket that is orthogonal but points in a
 different direction is rejected. This is a numeric transform check, not a
 substitute for final visual inspection in Blender 2.79 and Unreal 4.23.
 
+The file
+`docs/dooranm/RESPeCt_DOORANM_154_GLB_CAMERA_SOCKET_REVIEWED_AUDIT.json`
+is retained as a correction record with status `SUPERSEDED_REJECTED`; it is
+not a passing audit for the current pipeline. The old projection contact
+sheets likewise do not count as a complete per-door visual review.
+
 **Important:** the older GLB archives created before the per-door FIX Camera
 pointer metadata are not valid input for this socket rebuild. They preserve
 the original geometry and animation data, but most entries do not contain a
