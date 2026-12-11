@@ -344,6 +344,8 @@ def process_glb(raw,door,expected_offset,expected_track,expected_key_count):
         'worldSpaceAnimationBaked':not socket_static,
         'sampleCount':len(times),
         'cameraRelativeRotationRequired':[0.0,0.0,0.0],
+        'sourceCameraAxesPreserved':True,
+        'centroidTargetingUsed':False,
         'manualCalibrationApplied':False,
         'calibrationStatus':'source_camera_axes_preserved',
         'centroidTargetingUsed':False,
