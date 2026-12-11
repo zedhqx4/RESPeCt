@@ -27,19 +27,29 @@
     "centroid_targeting": false,
     "fixed_common_quaternion": false
   },
-  "replacement_implementation": [
-    "tools/door_glb_scene.py",
-    "tools/dooranm/calibrate_door_camera_sockets.py",
-    "tools/convert_door_glb_to_fbx_blender279.py",
-    "tools/tests/test_door_camera_socket_axes.py"
-  ],
-  "automated_checks": {
-    "socket_axes_match_source_camera_at_every_evaluated_sample": true,
-    "socket_position_matches_source_camera": true,
-    "fbx_converter_checks_rest_pose_and_every_baked_frame": true,
-    "Blender_2_79_import_test": "NOT_RUN",
-    "Unreal_4_23_import_and_zero_relative_rotation_test": "NOT_RUN",
+  "implementation_status": {
+    "source_axis_mapping_in_glb_builder": "IMPLEMENTED",
+    "ancestor_animation_sampling": "IMPLEMENTED",
+    "socket_rebuild_axis_and_position_checks": "IMPLEMENTED",
+    "fbx_rest_pose_and_per_frame_axis_checks": "IMPLEMENTED",
+    "all_154_camera_aware_glbs_rebuilt": "NOT_RUN",
+    "all_154_glbs_audited": "NOT_RUN",
+    "blender_2_79_import_and_animation_test": "NOT_RUN",
+    "unreal_4_23_import_and_zero_relative_rotation_test": "NOT_RUN",
     "human_visual_review_of_all_doors": "NOT_RUN"
+  },
+  "automated_tests": {
+    "workflow": "Door camera socket regression tests",
+    "result": "PASSED",
+    "tested_commit": "eb9a9fb6edcb117d494a2625192dcf15e39d62ea",
+    "scope": [
+      "Python syntax compilation for the camera builder, socket rebuilder, and FBX converter.",
+      "Camera-to-UE axis mapping and position checks.",
+      "Rejection of an orthogonal but wrongly rotated socket.",
+      "A zero-key camera node following animated ancestor transforms.",
+      "Union of camera and ancestor animation sample timelines."
+    ],
+    "not_asset_batch_validation": true
   },
   "note": "Keep this file as a correction record only. It is not a passing audit for a current all-door asset package. Regenerate camera-aware GLBs from the source DOORANM.BIN using the current extractor and generic builder before producing a new asset audit."
 }
