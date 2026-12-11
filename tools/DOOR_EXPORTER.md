@@ -74,8 +74,8 @@ chain, primitive groups, and coordinate-node word offset.
   textured polygon has an unresolved texture association.
 - `geometry/DOOR_XX.mtl`: material definitions.
 - `textures/TIM_XX.png`: TIM images decoded from the paired BIN.
-- `animation.json`: original animation tracks, coordinate hierarchy, and
-  explicit `model_blocks[]` ownership.
+- `animation.json`: original animation tracks, coordinate hierarchy, explicit
+  `model_blocks[]` ownership, and the raw FIX Camera parameters/coordinate link.
 - `manifest.json`: source CRCs, geometry groups, model-block mappings,
   textures, animation summary, unsupported descriptors, expected triangle
   count, actual OBJ face count, and per-polygon unresolved texture diagnostics.
@@ -97,10 +97,14 @@ required for the door motion we have inspected.
   advances the track by `speed_raw` each game update. Runtime duration is
   `duration_units / abs(speed_raw)` updates.
 - `coordinate_nodes[]`: initial transform and parent word offset for animated
-  nodes, their ancestors, and nodes that own geometry blocks. Static model
-  parts are retained even when the HMD has no animation driver.
+  nodes, their ancestors, nodes that own geometry blocks, and the FIX Camera node.
+  Static model parts are retained even when the HMD has no animation driver.
 - `model_blocks[]`: the active HMD blocks and the coordinate node to which the
   game binds each model part.
+- `camera`: the FIX Camera and projection driver IDs, pointer offsets, PS1
+  View/LookAt values, camera coordinate-node offset, and matching animation
+  track index. This data is extracted from HMD pointer section 2; it is not a
+  manually authored per-door camera table.
 
 ## Door animation entity semantics
 
@@ -117,6 +121,48 @@ must apply the corresponding basis conversion to animation transforms too.
 In matrix form, `S = diag(1,-1,-1)`: translations use `S * T`, and rotation
 matrices use `S * R * inverse(S)`. Convert the game's rotation convention to
 matrices/quaternions rather than guessing sign changes to Euler angles.
+
+## FIX Camera rig generation
+
+The extractor now follows HMD pointer section 2 for each door. It verifies that
+the HMD's linked unit chains contain the category-7 FIX Camera driver
+`0x07020100` and projection driver `0x07000100`, reads the eight signed words
+at the camera-parameter pointer, and resolves the camera-coordinate pointer
+against the coordinate-list base. The matching animation track is recorded in
+`animation.json.camera`, and the camera coordinate node is retained even if
+it is not attached to a drawable model part.
+
+The GLB builder creates one real glTF perspective camera node named
+`GameCamera` for every door. That node is a child of
+`Coordinate_Node_<camera offset>`, which is the HMD coordinate driven by the
+camera's animation track. The coordinate node supplies the animated position
+and orientation; `GameCamera` supplies only the camera-local transform.
+
+The local camera transform is calculated by reconstructing the FIX driver's
+world-to-view matrix from View, LookAt, and screen twist, inverting that matrix,
+and converting the resulting camera pose with the same
+`S = diag(1,-1,-1)` basis conversion used by the mesh and animation data.
+The glTF camera's local forward axis is `-Z`, so after this basis conversion it
+looks down the original PS1 camera's `+Z` direction. No universal quaternion,
+fixed 270-degree correction, or hand-placed camera transform is used.
+
+The HMD's projection value is the GTE projection distance, not an FOV. For the
+source 320x240 viewport and projection distance 400, the exporter creates a
+4:3 glTF perspective camera with a vertical `yfov` of 33.398488 degrees
+(equivalent horizontal FOV 43.602819 degrees). The HMD does not supply clip
+planes; the GLB's 1 cm near plane is an exporter default, not recovered game
+data.
+
+The GLB validator requires exactly one `GameCamera`, checks that its parent is
+the HMD camera coordinate node, and compares its rotated local `-Z` forward
+vector against the transformed FIX LookAt direction (dot product at least
+0.99999). The validator also checks the perspective-camera fields. This is a
+mathematical consistency check; Blender 2.79 and Unreal 4.23 visual/import
+testing remain separate.
+
+**Rebuild existing exports:** previously generated `animation.json` files do
+not include the FIX Camera pointer data. Re-run `export_door_assets.py` from
+the original `B/DOORANM.BIN` before running `build_door_glbs.py`.
 
 ## Blender 2.79 scene sample
 
@@ -140,8 +186,9 @@ The helper looks for the bundled sample at
 320 updates, and uses a 640x480 render size so the 4:3 projection is preserved
 at double the game's 320x240 viewport resolution.
 
-The checked-in GLB is a camera-bearing DOOR_00 scene sample. Build a separate
-GLB for every HMD entry after extraction:
+The checked-in `DOOR_00.glb` is a legacy scene fixture and is not used as an
+output or camera-orientation reference by the current builder. Build every
+door through the same generic path after re-extraction:
 
 ```powershell
 py tools\build_door_glbs.py .\door_export --output-root .\door_glb_export
@@ -149,8 +196,8 @@ py tools\build_door_glbs.py .\door_export --output-root .\door_glb_export
 
 The output for each independent door entity is
 `DOOR_XX/scene/DOOR_XX.glb`. Use `--door XX` (repeatable) to select entries.
-By default, DOOR_00 reuses the checked-in camera-bearing reference scene;
-`--no-reference-door-00` forces it through the generic builder.
+There is no special-case door or bundled-camera substitution: DOOR_00 and all
+other HMD entries are constructed from their freshly extracted source data.
 
 The builder keeps the one-entity/one-clip rule: every HMD entry produces its
 own GLB, and the rigid-part tracks from that HMD are synchronized in its one
@@ -219,7 +266,8 @@ The audit compares the primitive-derived surface total, manifest, every
 model-block face count, and both OBJ outputs. The GLB builder independently
 checks the OBJ surface count against the generated GLB's indexed triangle
 count. It rejects zero-face doors, point-cloud/line primitives, count
-mismatches, and GLBs without exactly one `OpenDoor` clip.
+mismatches, GLBs without exactly one `OpenDoor` clip, and FIX camera nodes
+whose parent or facing direction does not match the source HMD data.
 
 The untextured PS1 formats are exported as actual polygon faces with a neutral
 material. Their source vertex colours, Gouraud lighting and runtime shading
