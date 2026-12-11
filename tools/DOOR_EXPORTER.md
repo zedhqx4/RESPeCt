@@ -206,20 +206,19 @@ must be read from each HMD, not hardcoded. DOOR_15 and DOOR_16 have a camera
 track with zero key samples, so their camera coordinate is retained as a
 static node rather than discarded.
 
-The glTF camera's local forward axis is `-Z` and up is `+Y`; the generated
-child stores those validated axes. No per-door camera quaternion, universal
-270-degree correction, or hand-placed camera transform is needed for this
-validated DOORANM profile. The helper deliberately rejects a different
-View/LookAt pair until that camera-driver case is implemented and tested.
+The glTF camera's local forward axis is -Z and up is +Y. The genuine
+FIX camera remains GameCamera, an identity-local child of the HMD camera
+coordinate node. That coordinate node's evaluated world transform is the
+source camera transform for each door.
 
 The HMD's projection value is the GTE projection distance, not an FOV. For the
 source 320x240 viewport and projection distance 400, the exporter creates a
-4:3 glTF perspective camera with a vertical `yfov` of 33.398488 degrees
+4:3 glTF perspective camera with a vertical yfov of 33.398488 degrees
 (equivalent horizontal FOV 43.602819 degrees). The HMD does not supply clip
 planes; the GLB's 1 cm near plane is an exporter default, not recovered game
 data.
 
-The GLB validator requires exactly one `GameCamera`, checks that its parent is
+The GLB validator requires exactly one GameCamera, checks that its parent is
 the HMD camera coordinate node, verifies that this parent is driven by the
 recorded camera track, and checks the identity camera-local transform and
 forward/up axes. This is a structural/source-profile check; Blender 2.79 and
@@ -227,30 +226,31 @@ Unreal 4.23 visual/import testing remain separate.
 
 ### Unreal CameraComponent socket
 
-glTF cameras look along local `-Z`; Unreal `UCameraComponent` looks along local
-`+X` and uses `+Z` as up. The GLB retains the genuine FIX camera as `GameCamera`,
-parented to the HMD coordinate node identified by `ps1CoordinateNodeWordOffset`.
-The node's extras preserve its forward/up vectors, source coordinate offset,
-and animation track index. In the FBX conversion, a `CameraComponentSocket`
-child bone is added below `GameCamera`; its local basis maps UE +X/+Z to the
-GLB camera's actual forward/up. Attach the UE camera component to
-`CameraComponentSocket` with identity relative transform. Do not copy the GLB
-camera quaternion directly to the component and do not add a fixed `Yaw=270°`.
-The FBX contains this socket anchor as a bone; see the FBX section below for
-the distinction between a bone attachment and a serialized `USkeletalMeshSocket`.
+A universal child quaternion is not valid for all HMD entries. The socket is
+therefore a separate node directly under DoorAssetRoot, not a child of
+GameCamera. For each door and every camera-track sample, its world transform
+is rebuilt from the evaluated GameCamera world matrix:
 
-The GLB-to-FBX converter also creates a child bone named
-`CameraComponentSocket` below `GameCamera`. Its local basis maps Unreal's
-`CameraComponent` axes (+X forward, +Z up) to the GLB camera's forward/up frame.
-Attach the component to that bone with an identity relative transform; do not
-add a fixed yaw. The FBX contains the bone anchor, not a serialized
-`USkeletalMeshSocket` object. A named socket asset can be created in the UE
-Editor on that exact bone when a socket asset (rather than direct bone
-attachment) is required.
+- socket +X follows the evaluated camera's transformed glTF -Z forward vector;
+- socket +Z follows the evaluated camera's transformed glTF +Y up vector;
+- socket +Y is +Z cross +X, preserving a right-handed frame;
+- socket translation is the evaluated camera position.
 
-**Rebuild existing exports:** previously generated `animation.json` files do
-not include the FIX Camera pointer data. Re-run `export_door_assets.py` from
-the original `B/DOORANM.BIN` before running `build_door_glbs.py`.
+The resulting socket gets its own per-door translation and rotation animation.
+This is deliberately a world-space track, so Blender/FBX/Unreal do not have to
+compose a fixed socket correction through a differently oriented parent bone.
+DOOR_15 and DOOR_16 have no camera animation keys and keep their individually
+derived static socket transform. Attach the Unreal CameraComponent to the
+CameraComponentSocket bone with identity relative transform.
+
+The socket node is a bone anchor in the FBX, not a serialized
+USkeletalMeshSocket object. A named Unreal socket can be created in the UE
+Editor on the CameraComponentSocket bone if the Blueprint requires a named
+socket rather than direct bone attachment. No fixed yaw is applied.
+
+**Rebuild existing exports:** previously generated animation.json files do
+not include the FIX Camera pointer data. Re-run export_door_assets.py from
+the original B/DOORANM.BIN before running build_door_glbs.py.
 
 ## Legacy Blender 2.79 scene fixture
 
@@ -306,16 +306,18 @@ geometry-only OBJ rather than guessed UVs.
 
 The archived centimeter-scale batch had a legacy state: DOOR_00 carried an
 ad-hoc camera-parent rotation, while the other 153 scene GLBs had no real
-GameCamera node. The complete camera rig map records the source coordinate
-node and its animation track for all 154 HMDs. Rebuild those GLBs with the
-camera coordinate node restored from that map, an identity-local
-`GameCamera`, and a `CameraComponentSocket` child with the UE basis above.
-Do not add a fixed yaw to the parent or camera component.
+GameCamera node. Restoring that hierarchy alone was insufficient: a single
+fixed socket quaternion only matches cameras whose evaluated world orientation
+happens to match that one basis.
 
-The corrected all-door package is `RESPeCt_DOORANM_154_GLB_CAMERA_SOCKET_FIXED.zip`.
-It preserves each GLB's mesh/BIN chunk and animation channels; the camera
-coordinate node is parented to its original animation track. Its companion
-audit checks all 154 hierarchies and socket axes.
+The corrected all-door package is
+RESPeCt_DOORANM_154_GLB_CAMERA_SOCKET_WORLDSPACE.zip. It contains 155 GLBs
+(154 HMD entries plus the DOOR_00 skeletal variant). Each socket is a direct
+child of DoorAssetRoot with its own per-door world-space animation derived
+from the evaluated GameCamera transform. The package preserves all original
+mesh/material/texture/camera data and every pre-existing animation channel;
+only the socket node/track and its parent links are added or changed. The
+companion audit checks 47,983 evaluated camera samples and the archive CRC.
 
 ## Animated skeletal FBX for Blender 2.79 / Unreal 4.23
 
@@ -345,14 +347,13 @@ itself**. It does not read OBJ files or regenerate animation from
 - bakes the imported synchronized node animation into one `OpenDoor` action
   at 30 FPS, using the frame range found in the imported GLB rather than a
   hard-coded duration;
-- preserves `CameraRig`, `GameCamera`, and the explicit child node
-  `CameraComponentSocket` as bones. The socket node is part of the corrected
-  GLB and carries the proper UE-to-glTF basis:
-  UE +X forward -> GLB -Z, UE +Y right -> GLB -X, UE +Z up -> GLB +Y.
+- preserves `CameraRig`, `GameCamera`, and the root-level
+  `CameraComponentSocket` node as bones. The socket bone has its own per-door
+  world-space animation and is parented to `DoorAssetRoot`, not `GameCamera`.
   The converter does not create a second socket or apply a post-import
   quaternion. It validates the imported socket against the evaluated camera
-  axes in the rest pose and on every baked animation frame; a mismatch aborts
-  that door's FBX export.
+  axes and position in the rest pose and on every baked animation frame; a
+  mismatch aborts that door's FBX export.
 
 Output per door:
 
