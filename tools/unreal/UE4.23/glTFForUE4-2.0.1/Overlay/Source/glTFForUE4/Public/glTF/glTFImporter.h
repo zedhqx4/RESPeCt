@@ -75,71 +75,80 @@ struct GLTFFORUE4_API FglTFImporterNodeInfo
     static const FglTFImporterNodeInfo Default;
 };
 
-/** DataTable row for one RESPeCt door's derived Unreal camera attachment orientation.
- * The CSV row-name column is "Name"; the remaining columns map to these UPROPERTY
- * names exactly. The raw PS1 camera parameter map uses a different struct.
+/** DataTable row for the complete RESPeCt camera transform in UE coordinates.
+ * CSV first column "Name" is the DataTable row key. Nested FVector/FRotator
+ * properties use dotted CSV headers (CameraWorldLocation.X, etc.).
+ * World values are in DoorAssetRoot space at frame 0; CameraLocalRotation is
+ * the glTF-camera to UE CameraComponent local-axis correction.
  */
 USTRUCT(BlueprintType)
-struct GLTFFORUE4_API FRESPeCtDoorCameraRotationRow : public FTableRowBase
+struct GLTFFORUE4_API FRESPeCtDoorCameraWorldRow : public FTableRowBase
 {
     GENERATED_USTRUCT_BODY()
 
     UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "RESPeCt|Camera")
-    FString DoorID;
+    FVector CameraWorldLocation;
 
     UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "RESPeCt|Camera")
-    int32 CameraCoordinateWordOffset;
+    FRotator CameraWorldRotation;
 
-    UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "RESPeCt|Animation")
-    int32 AnimationTrackIndex;
+    UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "RESPeCt|Camera")
+    FRotator CameraLocalRotation;
 
-    UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "RESPeCt|Animation")
-    int32 AnimationKeyCount;
+    UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "RESPeCt|Camera")
+    FVector CameraForward;
 
-    UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "RESPeCt|Animation")
-    FString RotationSourceAtSpawn;
+    UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "RESPeCt|Camera")
+    FVector CameraRight;
 
-    UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "RESPeCt|Animation")
-    bool RotationChangesDuringAnimation;
+    UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "RESPeCt|Camera")
+    FVector CameraUp;
 
-    UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "RESPeCt|Camera|Rotation")
-    float DoorRootRollDeg;
+    UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "RESPeCt|Camera")
+    FVector AnchorWorldLocation;
 
-    UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "RESPeCt|Camera|Rotation")
-    float DoorRootPitchDeg;
-
-    UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "RESPeCt|Camera|Rotation")
-    float DoorRootYawDeg;
+    UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "RESPeCt|Camera")
+    FRotator AnchorWorldRotation;
 
     UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "RESPeCt|Camera|Quaternion")
-    float DoorRootQuaternionX;
+    float CameraQuaternionX;
 
     UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "RESPeCt|Camera|Quaternion")
-    float DoorRootQuaternionY;
+    float CameraQuaternionY;
 
     UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "RESPeCt|Camera|Quaternion")
-    float DoorRootQuaternionZ;
+    float CameraQuaternionZ;
 
     UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "RESPeCt|Camera|Quaternion")
-    float DoorRootQuaternionW;
+    float CameraQuaternionW;
 
-    UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "RESPeCt|Camera|Axes")
-    float ForwardX_UE;
+    UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "RESPeCt|Animation")
+    int32 SampleCount;
 
-    UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "RESPeCt|Camera|Axes")
-    float ForwardY_UE;
+    UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "RESPeCt|Animation")
+    bool PositionAnimated;
 
-    UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "RESPeCt|Camera|Axes")
-    float ForwardZ_UE;
+    UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "RESPeCt|Animation")
+    bool RotationAnimated;
 
-    UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "RESPeCt|Camera|Axes")
-    float UpX_UE;
-
-    UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "RESPeCt|Camera|Axes")
-    float UpY_UE;
-
-    UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "RESPeCt|Camera|Axes")
-    float UpZ_UE;
+    FRESPeCtDoorCameraWorldRow()
+        : CameraWorldLocation(FVector::ZeroVector)
+        , CameraWorldRotation(FRotator::ZeroRotator)
+        , CameraLocalRotation(FRotator(0.0f, -90.0f, 0.0f))
+        , CameraForward(FVector::ForwardVector)
+        , CameraRight(FVector::RightVector)
+        , CameraUp(FVector::UpVector)
+        , AnchorWorldLocation(FVector::ZeroVector)
+        , AnchorWorldRotation(FRotator::ZeroRotator)
+        , CameraQuaternionX(0.0f)
+        , CameraQuaternionY(0.0f)
+        , CameraQuaternionZ(0.0f)
+        , CameraQuaternionW(1.0f)
+        , SampleCount(1)
+        , PositionAnimated(false)
+        , RotationAnimated(false)
+    {
+    }
 };
 
 USTRUCT()
