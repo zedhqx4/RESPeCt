@@ -4,13 +4,198 @@ import math
 import re
 import struct
 from pathlib import Path
-from door_glb_core import UNIT, FPS, Buffer, initial_quat, key_quat, read_obj, read_mtl, mesh_primitives
+from door_glb_core import UNIT, FPS, Buffer, initial_quat, key_quat, quat_from_matrix, read_obj, read_mtl, mesh_primitives
 from door_fix_camera import fix_camera_local_pose
 from door_naming import (
     assign_part_roles,
     build_coordinate_node_names,
     make_part_stats_from_obj_objects,
 )
+
+
+def _identity4():
+    return [[1.0 if r == c else 0.0 for c in range(4)] for r in range(4)]
+
+
+def _quat_matrix(q):
+    x, y, z, w = [float(v) for v in q]
+    n = math.sqrt(x*x + y*y + z*z + w*w)
+    if n < 1e-12:
+        raise ValueError("zero quaternion in camera ancestor")
+    x, y, z, w = x/n, y/n, z/n, w/n
+    return [
+        [1-2*(y*y+z*z), 2*(x*y-z*w), 2*(x*z+y*w)],
+        [2*(x*y+z*w), 1-2*(x*x+z*z), 2*(y*z-x*w)],
+        [2*(x*z-y*w), 2*(y*z+x*w), 1-2*(x*x+y*y)],
+    ]
+
+
+def _trs_matrix(translation, rotation):
+    result = _identity4()
+    basis = _quat_matrix(rotation)
+    for r in range(3):
+        for c in range(3):
+            result[r][c] = basis[r][c]
+        result[r][3] = float(translation[r])
+    return result
+
+
+def _mul4(a, b):
+    return [[sum(a[r][k] * b[k][c] for k in range(4))
+             for c in range(4)] for r in range(4)]
+
+
+def _normalize3(v):
+    length = math.sqrt(sum(float(x) * float(x) for x in v))
+    if length < 1e-10:
+        raise ValueError("degenerate camera axis while building UE socket")
+    return [float(x) / length for x in v]
+
+
+def _cross3(a, b):
+    return [
+        a[1]*b[2] - a[2]*b[1],
+        a[2]*b[0] - a[0]*b[2],
+        a[0]*b[1] - a[1]*b[0],
+    ]
+
+
+def _camera_socket_world_samples(coords, camera_node_offset, sampled_tracks):
+    """Evaluate the HMD camera coordinate hierarchy and make a UE-axis socket.
+
+    Animated coordinate tracks replace that coordinate's local TRS at runtime;
+    they are not multiplied by the coordinate record's static initial matrix.
+    Static ancestors retain their initial coordinate matrix. The final socket
+    is emitted in DoorAssetRoot space, so it is independent of parent-bone
+    rotation composition in downstream FBX/Unreal importers.
+    """
+    chain = []
+    offset = int(camera_node_offset)
+    seen = set()
+    while offset is not None:
+        if offset in seen:
+            raise ValueError("cycle in camera coordinate parent chain")
+        if offset not in coords:
+            raise ValueError("camera parent coordinate %d is missing" % offset)
+        seen.add(offset)
+        chain.append(offset)
+        parent = coords[offset].get("parent_node_word_offset")
+        offset = None if parent is None else int(parent)
+    chain.reverse()
+
+    maximum_frame = max(
+        [sampled_tracks[offset][0][-1]
+         for offset in chain
+         if offset in sampled_tracks and sampled_tracks[offset][0]]
+        or [0]
+    )
+    frames = list(range(int(maximum_frame) + 1))
+    positions = []
+    rotations = []
+
+    for frame in frames:
+        world = _identity4()
+        for node_offset in chain:
+            sampled = sampled_tracks.get(node_offset)
+            if sampled is not None:
+                sample_frames, translations, quaternions, _loop = sampled
+                index = max(0, min(int(frame), len(sample_frames) - 1))
+                translation = translations[index]
+                rotation = quaternions[index]
+            else:
+                raw = coords[node_offset].get("initial_transform_raw", {})
+                t = raw.get("translation_s32", [0, 0, 0])
+                translation = (t[0] * UNIT, -t[1] * UNIT, -t[2] * UNIT)
+                rotation = initial_quat(raw.get(
+                    "matrix_rotation_3x3_s16",
+                    [4096, 0, 0, 0, 4096, 0, 0, 0, 4096]
+                ))
+            world = _mul4(world, _trs_matrix(translation, rotation))
+
+        # glTF camera: local -Z forward, +Y up.
+        forward = _normalize3([
+            -world[r][2] for r in range(3)
+        ])
+        up = _normalize3([
+            world[r][1] for r in range(3)
+        ])
+        # UE CameraComponent: local +X forward, +Z up, +Y right.
+        right = _normalize3(_cross3(up, forward))
+        up = _normalize3(_cross3(forward, right))
+        socket_basis = [
+            [forward[r], right[r], up[r]] for r in range(3)
+        ]
+        positions.append([world[r][3] for r in range(3)])
+        rotations.append(quat_from_matrix(socket_basis))
+
+    return frames, positions, rotations
+
+
+def _append_camera_component_socket(doc, buf, samplers, channels,
+                                    coords, camera_node_offset,
+                                    camera_track_index, sampled_tracks, door):
+    frames, positions, rotations = _camera_socket_world_samples(
+        coords, camera_node_offset, sampled_tracks
+    )
+    socket_index = len(doc["nodes"])
+    doc["nodes"].append({
+        "name": "CameraComponentSocket",
+        "translation": positions[0],
+        "rotation": rotations[0],
+        "extras": {
+            "semanticRole": "CameraComponentSocket",
+            "socketSpace": "DoorAssetRoot",
+            "sourceCameraCoordinateNodeWordOffset": int(camera_node_offset),
+            "sourceCameraAnimationTrackIndex": int(camera_track_index),
+            "worldSpaceAnimationBaked": len(frames) > 1,
+            "sampleCount": len(frames),
+            "axisRule": (
+                "socket +X = evaluated GameCamera -Z forward; "
+                "+Z = evaluated GameCamera +Y up; +Y = +Z cross +X"
+            ),
+            "fixedCommonQuaternion": False,
+        },
+    })
+    doc["nodes"][0].setdefault("children", []).append(socket_index)
+
+    if len(frames) > 1:
+        times = [float(frame) / FPS for frame in frames]
+        time_accessor = buf.acc(times, "SCALAR", bounds=True)
+        translation_accessor = buf.acc(positions, "VEC3")
+        rotation_accessor = buf.acc(rotations, "VEC4")
+        sampler_index = len(samplers)
+        samplers.append({
+            "input": time_accessor,
+            "output": translation_accessor,
+            "interpolation": "LINEAR",
+        })
+        channels.append({
+            "sampler": sampler_index,
+            "target": {"node": socket_index, "path": "translation"},
+        })
+        sampler_index = len(samplers)
+        samplers.append({
+            "input": time_accessor,
+            "output": rotation_accessor,
+            "interpolation": "LINEAR",
+        })
+        channels.append({
+            "sampler": sampler_index,
+            "target": {"node": socket_index, "path": "rotation"},
+        })
+
+    doc.setdefault("extras", {})["cameraComponentSocket"] = {
+        "node": "CameraComponentSocket",
+        "parent": "DoorAssetRoot",
+        "sourceCameraCoordinateNodeWordOffset": int(camera_node_offset),
+        "sourceCameraAnimationTrackIndex": int(camera_track_index),
+        "sampleCount": len(frames),
+        "worldSpaceAnimation": len(frames) > 1,
+        "staticWhenCameraHierarchyHasNoAnimation": len(frames) == 1,
+        "source": "evaluated HMD camera coordinate hierarchy per frame",
+    }
+    return socket_index
+
 
 def sample_track(track):
     keys = track.get('keys') or []
@@ -279,6 +464,7 @@ def build_one(folder, outpath):
     samplers = []
     channels = []
     trackmeta = []
+    sampled_tracks = {}
     for track in anim.get('tracks', []):
         off = int(track.get('coordinate_node_word_offset', track.get('coordinate_node_index', 0)))
         if off not in nodeidx:
@@ -286,6 +472,9 @@ def build_one(folder, outpath):
         sampled = sample_track(track)
         if sampled is None:
             continue
+        if off in sampled_tracks:
+            raise ValueError(f\"DOOR_{door}: multiple sampled tracks target coordinate node {off}\")
+        sampled_tracks[off] = sampled
         frames, ts, qs, loop = sampled
         times = [f / FPS for f in frames]
         ti = buf.acc(times, 'SCALAR', bounds=True)
@@ -306,6 +495,12 @@ def build_one(folder, outpath):
         })
     if not channels or not trackmeta:
         raise ValueError(f"DOOR_{door}: no animated coordinate tracks were exported")
+    camera_socket_index = _append_camera_component_socket(
+        doc, buf, samplers, channels, coords, camera_node_offset,
+        camera.get('animation_track_index'), sampled_tracks, door
+    )
+    if doc['nodes'][camera_socket_index].get('name') != 'CameraComponentSocket':
+        raise ValueError(f\"DOOR_{door}: failed to add the camera component socket\")
     doc['animations'].append({
         'name': 'OpenDoor',
         'samplers': samplers,
