@@ -954,15 +954,22 @@ def export_door(door_id: str, pair: dict[str, DoorSegment], archive: bytes,
         coordinate_node = (block.get("coordinate_node_word_offset") if block else None)
         part_name = (part_display_names.get(int(block_index), "DoorPart")
                       if block_index is not None else "UnboundDoorGeometry")
-        object_name = (f"{part_name}_Block_{block_index:02d}"
-                       if block_index is not None else part_name)
+        object_name = part_name
         if object_name != current_object:
-            # OBJ `o` directives let Blender split the rigid HMD parts into
-            # distinct objects while sharing the source vertex table.
+            # The metadata comment preserves the HMD identifiers without
+            # polluting the visible OBJ object name.
+            if block_index is not None:
+                metadata = (
+                    f"# RESPeCtPart block={int(block_index)} "
+                    f"coordinate={int(coordinate_node) if coordinate_node is not None else -1} "
+                    f"role={part_name}"
+                )
+                textured_lines.append(metadata)
+                geometry_lines.append(metadata)
             textured_lines.append(f"o {object_name}")
             geometry_lines.append(f"o {object_name}")
             current_object = object_name
-        group_name = f"DoorSurface_{group.kind}" if block_index is not None else f"DoorSurface_{group.kind}"
+        group_name = f"Surface_{group.kind}"
         textured_lines.append(f"g {group_name}")
         geometry_lines.append(f"g {group_name}")
         current_material = None
