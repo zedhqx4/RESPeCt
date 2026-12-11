@@ -352,13 +352,16 @@ def process_glb(raw,door,expected_offset,expected_track,expected_key_count):
     # Reuse the exact source camera timeline for animated cameras. Static cameras
     # retain the per-door rest transform and intentionally receive no fake animation.
     if not socket_static:
-        input_accessor=anim['samplers'][next(ch['sampler'] for ch in anim['channels'] if ch['target']['node']==camera_parent and ch['target']['path']=='rotation')]['input']
+        # The union timeline may include animated camera ancestors even when
+        # the camera coordinate itself has zero keys. Store that exact timeline
+        # for the root-space socket rather than borrowing one track's sampler.
+        time_accessor=add_accessor(doc,binary,times,'SCALAR')
         out_t=add_accessor(doc,binary,trans_values,'VEC3')
         out_r=add_accessor(doc,binary,rot_values,'VEC4')
         samp=anim.setdefault('samplers',[])
-        st=len(samp); samp.append({'input':input_accessor,'output':out_t,'interpolation':'LINEAR'})
+        st=len(samp); samp.append({'input':time_accessor,'output':out_t,'interpolation':'LINEAR'})
         anim.setdefault('channels',[]).append({'sampler':st,'target':{'node':socket_idx,'path':'translation'}})
-        sr=len(samp); samp.append({'input':input_accessor,'output':out_r,'interpolation':'LINEAR'})
+        sr=len(samp); samp.append({'input':time_accessor,'output':out_r,'interpolation':'LINEAR'})
         anim.setdefault('channels',[]).append({'sampler':sr,'target':{'node':socket_idx,'path':'rotation'}})
     anim.setdefault('extras',{})['cameraSocketWorldBake']={
         'node':'CameraComponentSocket',
