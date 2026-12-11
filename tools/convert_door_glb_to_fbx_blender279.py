@@ -267,16 +267,13 @@ def find_camera_socket_object(objects, camera_obj):
     root = camera_obj
     while root.parent is not None:
         root = root.parent
+    if root.name != "DoorAssetRoot":
+        raise RuntimeError("The imported GLB root must be DoorAssetRoot")
     if socket.parent != root:
         raise RuntimeError(
-            "CameraComponentSocket must be a direct child of the asset root; "
+            "CameraComponentSocket must be a direct child of DoorAssetRoot; "
             "the socket carries its own per-door world-space animation"
         )
-    extras = {}
-    try:
-        document = read_glb_document(bpy.data.filepath) if bpy.data.filepath else None
-    except Exception:
-        document = None
     validate_socket_basis(socket.matrix_world, "imported GLB rest pose")
     validate_socket_matches_camera_position(
         camera_obj.matrix_world, socket.matrix_world, "imported GLB rest pose"
@@ -543,6 +540,15 @@ def camera_metadata(document, camera_obj, socket_obj, camera_bone_name, socket_n
         raise RuntimeError("GLB JSON has no GameCamera node")
     camera_node = nodes[camera_index]
     extras = camera_node.get("extras", {})
+    socket_nodes = [
+        node for node in nodes
+        if node.get("name") == "CameraComponentSocket"
+    ]
+    if len(socket_nodes) != 1:
+        raise RuntimeError(
+            "GLB JSON must contain exactly one CameraComponentSocket node"
+        )
+    socket_extras = socket_nodes[0].get("extras", {})
     parent_index = None
     for index, node in enumerate(nodes):
         if camera_index in node.get("children", []):
@@ -556,16 +562,16 @@ def camera_metadata(document, camera_obj, socket_obj, camera_bone_name, socket_n
         "camera_component_socket_bone": socket_name,
         "camera_component_socket_parent_bone": socket_obj.parent.name,
         "camera_component_socket_space": "DoorAssetRoot; independent per-door calibrated transform",
-        "camera_component_socket_metadata": dict(socket_obj.get("extras", {})),
+        "camera_component_socket_metadata": dict(socket_extras),
         "camera_component_socket_calibration_applied": bool(
-            socket_obj.get("extras", {}).get("manualCalibrationApplied", False)
+            socket_extras.get("manualCalibrationApplied", False)
         ),
-        "camera_component_socket_calibration_degrees": socket_obj.get(
-            "extras", {}
-        ).get("calibrationAngleDegrees"),
-        "camera_component_socket_target_world": socket_obj.get(
-            "extras", {}
-        ).get("calibrationTargetWorld"),
+        "camera_component_socket_calibration_degrees": socket_extras.get(
+            "calibrationAngleDegrees"
+        ),
+        "camera_component_socket_target_world": socket_extras.get(
+            "calibrationTargetWorld"
+        ),
         "camera_component_socket_parent_bone": socket_obj.parent.name,
         "camera_component_socket_local_rotation_required": [0.0, 0.0, 0.0],
         "ps1_coordinate_node_word_offset": extras.get("ps1CoordinateNodeWordOffset"),
