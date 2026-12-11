@@ -22,19 +22,95 @@ from mathutils import Matrix, Vector
 FPS = 30
 BONE_LENGTH = 0.05
 
-# A UE CameraComponent uses local +X forward and +Z up. The GLB camera uses
-# local -Z forward and +Y up. This child-bone basis maps UE component axes to
-# the camera's local frame: X -> -Z, Z -> +Y, Y -> -X.
-CAMERA_SOCKET_LOCAL = Matrix((
-    (0.0, -1.0, 0.0, 0.0),
-    (0.0,  0.0, 1.0, 0.0),
-    (-1.0, 0.0, 0.0, 0.0),
-    (0.0,  0.0, 0.0, 1.0),
-))
+# The socket basis is derived from the imported camera at runtime.
+# UE CameraComponent local axes are +X forward / +Z up. The source GLB
+# camera axes are -Z forward / +Y up. Never copy a preselected Euler or
+# quaternion: construct a proper orthonormal frame from the actual camera.
 
 
 def log(message):
     print("[RESPeCt FBX] " + str(message))
+
+
+def camera_socket_world_matrix(camera_obj):
+    """Build the socket world frame from the camera's evaluated world axes."""
+    camera_world = camera_obj.matrix_world.copy()
+    camera_basis = camera_world.to_3x3()
+
+    forward = camera_basis * Vector((0.0, 0.0, -1.0))
+    up = camera_basis * Vector((0.0, 1.0, 0.0))
+    if forward.length < 1e-8 or up.length < 1e-8:
+        raise RuntimeError("GameCamera has a degenerate forward/up basis")
+
+    forward.normalize()
+    up.normalize()
+    up = up - forward * up.dot(forward)
+    if up.length < 1e-8:
+        raise RuntimeError("GameCamera forward and up axes are parallel")
+    up.normalize()
+
+    # UE's component frame is X-forward, Z-up; its Y axis is Z cross X.
+    right = up.cross(forward)
+    if right.length < 1e-8:
+        raise RuntimeError("Could not derive CameraComponentSocket right axis")
+    right.normalize()
+    up = forward.cross(right)
+    up.normalize()
+
+    # Matrix constructor takes rows; transpose the three world-space columns.
+    basis = Matrix((forward, right, up)).transposed()
+    result = basis.to_4x4()
+    result.translation = camera_world.to_translation()
+    return result
+
+
+def validate_camera_socket_axes(camera_matrix, socket_matrix, label):
+    """Fail export unless socket X/Z exactly follow camera forward/up."""
+    camera_basis = camera_matrix.to_3x3()
+    socket_basis = socket_matrix.to_3x3()
+
+    expected_forward = camera_basis * Vector((0.0, 0.0, -1.0))
+    expected_up = camera_basis * Vector((0.0, 1.0, 0.0))
+    actual_forward = socket_basis * Vector((1.0, 0.0, 0.0))
+    actual_right = socket_basis * Vector((0.0, 1.0, 0.0))
+    actual_up = socket_basis * Vector((0.0, 0.0, 1.0))
+
+    vectors = (expected_forward, expected_up, actual_forward,
+               actual_right, actual_up)
+    if any(vector.length < 1e-8 for vector in vectors):
+        raise RuntimeError("Degenerate camera/socket axis during " + label)
+    for vector in vectors:
+        vector.normalize()
+
+    expected_right = expected_up.cross(expected_forward)
+    expected_right.normalize()
+    expected_up = expected_forward.cross(expected_right)
+    expected_up.normalize()
+
+    forward_dot = actual_forward.dot(expected_forward)
+    right_dot = actual_right.dot(expected_right)
+    up_dot = actual_up.dot(expected_up)
+    if min(forward_dot, right_dot, up_dot) < 0.99999:
+        raise RuntimeError(
+            "CameraComponentSocket orientation mismatch during %s: "
+            "forward=%.8f right=%.8f up=%.8f" %
+            (label, forward_dot, right_dot, up_dot)
+        )
+
+    translation_error = (
+        socket_matrix.to_translation() - camera_matrix.to_translation()
+    ).length
+    if translation_error > 1e-5:
+        raise RuntimeError(
+            "CameraComponentSocket is displaced from GameCamera during %s: %.8f" %
+            (label, translation_error)
+        )
+
+
+def matrix3_rows(matrix):
+    basis = matrix.to_3x3()
+    return [[float(basis[row][column]) for column in range(3)]
+            for row in range(3)]
 
 
 def read_glb_document(path):
@@ -160,11 +236,11 @@ def build_armature(scene, nodes, camera_obj, door_id):
     camera_bone_name = bone_names[camera_obj.name]
     socket_name = unique_bone_name("CameraComponentSocket", used_names)
     socket_bone = arm_data.edit_bones.new(socket_name)
-    socket_bone.matrix = camera_obj.matrix_world.copy() * CAMERA_SOCKET_LOCAL
-    socket_bone.length = BONE_LENGTH
-    socket_bone.use_deform = False
     socket_bone.parent = edit_bones[camera_obj.name]
     socket_bone.use_connect = False
+    socket_bone.matrix = camera_socket_world_matrix(camera_obj)
+    socket_bone.length = BONE_LENGTH
+    socket_bone.use_deform = False
 
     bpy.ops.object.mode_set(mode="OBJECT")
     arm_obj.select = False
@@ -236,6 +312,9 @@ def validate_built_rig(arm_obj, output_meshes, source_nodes, bone_names,
         raise RuntimeError("CameraComponentSocket is not parented to GameCamera")
 
     camera_bone = bones.get(camera_bone_name)
+    validate_camera_socket_axes(
+        camera_bone.matrix_local, socket_bone.matrix_local, "rest pose"
+    )
     if camera_bone.parent is None or "CameraRig" not in camera_bone.parent.name:
         raise RuntimeError("GameCamera bone is not parented to CameraRig")
 
@@ -322,10 +401,14 @@ def bake_scene_animation(scene, arm_obj, nodes, bone_names, camera_obj,
             pose_bone = arm_obj.pose.bones[bone_names[source.name]]
             pose_bone.matrix = source.matrix_world.copy()
 
-        # This socket follows the imported camera's complete world transform,
-        # while its local axes are rotated for an Unreal CameraComponent.
-        socket_pose.matrix = camera_obj.matrix_world.copy() * CAMERA_SOCKET_LOCAL
+        # Re-derive the socket frame from this frame's evaluated camera
+        # transform; this preserves per-door and animated camera orientation.
+        socket_pose.matrix = camera_socket_world_matrix(camera_obj)
         scene.update()
+        validate_camera_socket_axes(
+            camera_obj.matrix_world, socket_pose.matrix,
+            "animation frame %d" % frame
+        )
 
         for pose_bone in arm_obj.pose.bones:
             pose_bone.keyframe_insert(
@@ -373,11 +456,14 @@ def camera_metadata(document, camera_obj, camera_bone_name, socket_name):
         "animation_track_index": extras.get("animationTrackIndex"),
         "forward_gltf": extras.get("actualForwardGLTF", [0.0, 0.0, -1.0]),
         "up_gltf": extras.get("actualUpGLTF", [0.0, 1.0, 0.0]),
-        "socket_basis_in_camera_local_space": [
-            [0.0, -1.0, 0.0],
-            [0.0, 0.0, 1.0],
-            [-1.0, 0.0, 0.0]
-        ],
+        "socket_basis_in_camera_local_space": matrix3_rows(
+            camera_obj.matrix_world.inverted() *
+            camera_socket_world_matrix(camera_obj)
+        ),
+        "socket_basis_source": (
+            "derived from evaluated GameCamera world forward (-Z) and up (+Y); "
+            "socket local +X follows forward and +Z follows up"
+        ),
         "socket_axis_mapping": {
             "unreal_camera_forward_plus_x": "GLB camera forward",
             "unreal_camera_up_plus_z": "GLB camera up",
