@@ -66,12 +66,13 @@ chain, primitive groups, and coordinate-node word offset.
 ## Output per door
 
 - `geometry/DOOR_XX_textured.obj`: complete triangulated surfaces, with one
-  named OBJ object per active HMD model block. It is emitted when all textured
-  polygons have a resolved TIM/CLUT/TPAGE/UV association. Supported untextured
-  PS1 primitive types are still emitted as faces, using a neutral material.
+  descriptively named OBJ object per active HMD model block (for example
+  `DoorPanel` or `DoorAccessory`). Source block/coordinate identifiers are
+  stored in a metadata comment, not exposed in the object name. It is emitted
+  when all textured polygons have a resolved TIM/CLUT/TPAGE/UV association.
 - `geometry/DOOR_XX_geometry.obj`: complete geometry-only output, always
-  emitted with the same object split. It is the safe fallback when any
-  textured polygon has an unresolved texture association.
+  emitted with the same object split and naming. It is the safe fallback when
+  any textured polygon has an unresolved texture association.
 - `geometry/DOOR_XX.mtl`: material definitions.
 - `textures/TIM_XX.png`: TIM images decoded from the paired BIN.
 - `animation.json`: original animation tracks, coordinate hierarchy, explicit
@@ -106,6 +107,39 @@ required for the door motion we have inspected.
   track index. This data is extracted from HMD pointer section 2; it is not a
   manually authored per-door camera table.
 
+## Generated rig and geometry names
+
+The visible asset hierarchy no longer exposes raw labels such as
+`Coordinate_Node_61` or `ModelBlock_03`. The builder assigns names from each
+HMD's actual coordinate relationships, animation changes, and model-block
+geometry:
+
+| Generated name | Meaning |
+|---|---|
+| `DoorAssetRoot` | Scene root |
+| `DoorPivot` | Transform ancestor whose track changes rotation but not translation |
+| `DoorSlide` | Transform ancestor whose track changes translation but not rotation |
+| `DoorMotionRoot` | Transform ancestor whose track changes both |
+| `DoorPanel` | Dominant rigid surface part |
+| `DoorPanel_02` etc. | Additional panel-sized rigid parts |
+| `DoorAccessory` | Clearly smaller secondary part; not automatically called a handle |
+| `CameraRig` | HMD coordinate node that drives the FIX camera |
+| `GameCamera` | Perspective camera child of `CameraRig` |
+| `DoorRigTransform` | Structural coordinate with no more specific inferred role |
+| `DoorAuxiliaryMotion` | Animated coordinate not classified as camera or door-part motion |
+
+Repeated roles receive a readable suffix such as `_02`. These are structural
+names, not guesses about a specific handle, hinge, or sliding mechanism. For
+example, the exporter only calls a node `DoorPivot` when its source track
+actually rotates without translating.
+
+The same names are used for OBJ objects and GLB meshes/nodes. Original
+identifiers remain available as metadata: `ps1CoordinateNodeWordOffset`,
+`sourceModelBlockIndex`, `sourceCoordinateNodeWordOffset`, animation track
+indices, and the exported manifest's `display_parts[]`. This keeps exact
+source traceability without cluttering the Blender/Unreal hierarchy with
+binary offsets.
+
 ## Door animation entity semantics
 
 Each HMD entry is one complete door-animation entity. DoorA-Entry and
@@ -133,10 +167,11 @@ against the coordinate-list base. The matching animation track is recorded in
 it is not attached to a drawable model part.
 
 The GLB builder creates one real glTF perspective camera node named
-`GameCamera` for every door. That node is a child of
-`Coordinate_Node_<camera offset>`, which is the HMD coordinate driven by the
-camera's animation track. The coordinate node supplies the animated position
-and orientation; `GameCamera` supplies only the camera-local transform.
+`GameCamera` for every door. That node is a child of `CameraRig`, the semantically named HMD
+coordinate node driven by the camera's animation track. Its exact word offset
+remains in `ps1CoordinateNodeWordOffset`. The coordinate node supplies the
+animated position and orientation; `GameCamera` supplies only the
+camera-local transform.
 
 The complete 154-entry camera map was checked against the extracted
 HMD camera records. All 154 use the same local FIX parameters:
