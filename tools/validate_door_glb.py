@@ -271,8 +271,8 @@ def validate(document: dict[str, Any], binary: bytes, raw: bytes,
     x, y, z, w = [float(value) / q_length for value in q]
     # glTF cameras look along local -Z. Rotate that axis by the node quaternion.
     actual_forward = (
-        -2.0 * (x * z - w * y),
-        -2.0 * (y * z + w * x),
+        -2.0 * (x * z + w * y),
+        -2.0 * (y * z - w * x),
         -(1.0 - 2.0 * (x * x + y * y)),
     )
     expected_length = math.sqrt(sum(float(value) ** 2 for value in expected_forward))
