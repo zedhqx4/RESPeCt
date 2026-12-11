@@ -23,6 +23,7 @@ class FixCameraTests(unittest.TestCase):
         self.assertAlmostEqual(pose["rotation_gltf_xyzw"][2], 0.0, places=7)
         self.assertAlmostEqual(abs(pose["rotation_gltf_xyzw"][3]), 1.0, places=7)
         self.assertGreater(pose["forward_alignment_dot"], 0.99999)
+        self.assertEqual(pose["actual_up_gltf"], [0.0, 1.0, 0.0])
 
     def test_camera_local_translation_uses_the_source_view_point(self):
         pose = fix_camera_local_pose(
