@@ -739,13 +739,15 @@ def parse_door_coordinates(hmd: bytes, sections: list[list[int]],
     if not sections or len(sections[0]) < 4:
         return []
     coordinate_list_indexes = {t["coordinate_list_index"] for t in animation.get("tracks", [])}
-    if not coordinate_list_indexes and model_blocks and any(
-        block.get("coordinate_node_word_offset") is not None for block in model_blocks
+    if not coordinate_list_indexes and (
+        (model_blocks and any(
+            block.get("coordinate_node_word_offset") is not None for block in model_blocks
+        )) or extra_node_word_offsets
     ):
-        # Static model parts still need their coordinate nodes even when the
-        # HMD has no animation driver. Door HMDs use coordinate-list index 4.
+        # Static model parts and the FIX Camera still need their coordinate
+        # nodes when no animation track contributes one. Door HMDs use list 4.
         coordinate_list_indexes = {4}
-    if not coordinate_list_indexes and not model_blocks:
+    if not coordinate_list_indexes and not model_blocks and not extra_node_word_offsets:
         return []
     if coordinate_list_indexes != {4}:
         raise ValueError(
