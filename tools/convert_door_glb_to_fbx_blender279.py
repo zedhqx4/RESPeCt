@@ -425,7 +425,7 @@ def export_one(glb_path, output_root):
         mesh_obj.select = True
     scene.objects.active = arm_obj
 
-    bpy.ops.export_scene.fbx(
+    export_result = bpy.ops.export_scene.fbx(
         filepath=fbx_path,
         check_existing=False,
         use_selection=True,
@@ -451,6 +451,10 @@ def export_one(glb_path, output_root):
         path_mode="COPY",
         embed_textures=True
     )
+    if "FINISHED" not in export_result:
+        raise RuntimeError("Blender FBX exporter did not finish: %r" % (export_result,))
+    if not os.path.isfile(fbx_path) or os.path.getsize(fbx_path) < 128:
+        raise RuntimeError("FBX exporter returned without creating a valid-sized file")
 
     metadata["source_glb"] = os.path.abspath(glb_path)
     metadata["fbx"] = os.path.abspath(fbx_path)
