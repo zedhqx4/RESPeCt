@@ -1,0 +1,474 @@
+# RESPeCt GLB -> FBX skeletal door exporter
+# Blender 2.79 / Python 3.5 compatible.
+#
+# Usage:
+#   blender.exe --background --python convert_door_glb_to_fbx_blender279.py -- input.glb output_folder
+#   blender.exe --background --python convert_door_glb_to_fbx_blender279.py -- glb_folder output_folder
+#
+# This consumes the already-built animated GLB. It does not read/rebuild OBJ,
+# animation.json, or DOORANM.BIN. Every GLB node becomes a bone so the original
+# rigid-part hierarchy and all synchronized node animation survive as a
+# Skeletal Mesh + one baked OpenDoor take.
+
+import bpy
+import json
+import math
+import os
+import struct
+import sys
+from mathutils import Matrix, Vector
+
+
+FPS = 30
+BONE_LENGTH = 0.05
+
+# A UE CameraComponent uses local +X forward and +Z up. The GLB camera uses
+# local -Z forward and +Y up. This child-bone basis maps UE component axes to
+# the camera's local frame: X -> -Z, Z -> +Y, Y -> -X.
+CAMERA_SOCKET_LOCAL = Matrix((
+    (0.0, -1.0, 0.0, 0.0),
+    (0.0,  0.0, 1.0, 0.0),
+    (-1.0, 0.0, 0.0, 0.0),
+    (0.0,  0.0, 0.0, 1.0),
+))
+
+
+def log(message):
+    print("[RESPeCt FBX] " + str(message))
+
+
+def read_glb_document(path):
+    raw = open(path, "rb").read()
+    if len(raw) < 20:
+        raise RuntimeError("GLB is too short: " + path)
+    magic, version, total = struct.unpack_from("<4sII", raw, 0)
+    if magic != b"glTF" or version != 2 or total != len(raw):
+        raise RuntimeError("Invalid GLB 2.0 header: " + path)
+    offset = 12
+    while offset < len(raw):
+        size, kind = struct.unpack_from("<I4s", raw, offset)
+        offset += 8
+        chunk = raw[offset:offset + size]
+        offset += size
+        if kind == b"JSON":
+            return json.loads(chunk.decode("utf-8").rstrip(" \t\r\n\0"))
+    raise RuntimeError("GLB has no JSON chunk: " + path)
+
+
+def ensure_gltf_importer():
+    if hasattr(bpy.ops.import_scene, "gltf"):
+        return
+    try:
+        import addon_utils
+        addon_utils.enable("io_scene_gltf2", default_set=True)
+    except Exception as exc:
+        raise RuntimeError(
+            "Could not enable the Blender 2.79 Khronos glTF importer: " + str(exc)
+        )
+    if not hasattr(bpy.ops.import_scene, "gltf"):
+        raise RuntimeError(
+            "Install/enable the Khronos glTF-Blender-IO 2.79 add-on first."
+        )
+
+
+def clear_scene():
+    bpy.ops.object.select_all(action="SELECT")
+    bpy.ops.object.delete(use_global=False)
+    for action in list(bpy.data.actions):
+        if action.users == 0:
+            bpy.data.actions.remove(action)
+
+
+def object_depth(obj):
+    depth = 0
+    parent = obj.parent
+    visited = set()
+    while parent is not None:
+        key = parent.as_pointer()
+        if key in visited:
+            raise RuntimeError("Cycle in imported GLB object hierarchy at " + obj.name)
+        visited.add(key)
+        depth += 1
+        parent = parent.parent
+    return depth
+
+
+def unique_bone_name(name, used):
+    base = name.strip() or "DoorNode"
+    value = base
+    suffix = 2
+    while value in used:
+        value = "%s_%02d" % (base, suffix)
+        suffix += 1
+    used.add(value)
+    return value
+
+
+def find_camera_object(objects):
+    cameras = [obj for obj in objects if obj.type == "CAMERA"]
+    if len(cameras) != 1:
+        raise RuntimeError(
+            "Expected exactly one imported GLB camera object; found %d" % len(cameras)
+        )
+    camera = cameras[0]
+    if "GameCamera" not in camera.name:
+        raise RuntimeError("Imported camera is not GameCamera: " + camera.name)
+    if camera.parent is None or "CameraRig" not in camera.parent.name:
+        raise RuntimeError(
+            "GameCamera must remain parented to CameraRig; got parent %r" %
+            (camera.parent.name if camera.parent else None)
+        )
+    return camera
+
+
+def build_armature(scene, nodes, camera_obj, door_id):
+    arm_data = bpy.data.armatures.new(door_id + "_Skeleton")
+    arm_obj = bpy.data.objects.new(door_id + "_Armature", arm_data)
+    scene.objects.link(arm_obj)
+    arm_obj.matrix_world = Matrix.Identity(4)
+
+    ordered = sorted(nodes, key=lambda obj: (object_depth(obj), obj.name))
+    bone_names = {}
+    used_names = set()
+
+    bpy.context.scene.objects.active = arm_obj
+    arm_obj.select = True
+    bpy.ops.object.mode_set(mode="EDIT")
+
+    edit_bones = {}
+    for source in ordered:
+        name = unique_bone_name(source.name, used_names)
+        bone_names[source] = name
+        bone = arm_data.edit_bones.new(name)
+        bone.matrix = source.matrix_world.copy()
+        bone.length = BONE_LENGTH
+        bone.use_deform = True
+        edit_bones[source] = bone
+
+    for source in ordered:
+        parent = source.parent
+        if parent in edit_bones:
+            edit_bones[source].parent = edit_bones[parent]
+            edit_bones[source].use_connect = False
+
+    camera_bone_name = bone_names[camera_obj]
+    socket_name = unique_bone_name("CameraComponentSocket", used_names)
+    socket_bone = arm_data.edit_bones.new(socket_name)
+    socket_bone.matrix = camera_obj.matrix_world.copy() * CAMERA_SOCKET_LOCAL
+    socket_bone.length = BONE_LENGTH
+    socket_bone.use_deform = False
+    socket_bone.parent = edit_bones[camera_obj]
+    socket_bone.use_connect = False
+
+    bpy.ops.object.mode_set(mode="OBJECT")
+    arm_obj.select = False
+    scene.update()
+    return arm_obj, bone_names, camera_bone_name, socket_name, ordered
+
+
+def make_skinned_meshes(scene, nodes, arm_obj, bone_names):
+    output_meshes = []
+    armature_inverse = arm_obj.matrix_world.inverted()
+    for source in nodes:
+        if source.type != "MESH" or source.data is None:
+            continue
+        source_world = source.matrix_world.copy()
+        mesh = source.data.copy()
+        mesh.transform(armature_inverse * source_world)
+        mesh.update()
+
+        mesh_obj = bpy.data.objects.new(source.name, mesh)
+        scene.objects.link(mesh_obj)
+        mesh_obj.parent = arm_obj
+        mesh_obj.matrix_parent_inverse = Matrix.Identity(4)
+        mesh_obj.matrix_world = Matrix.Identity(4)
+
+        group = mesh_obj.vertex_groups.new(name=bone_names[source])
+        indices = [vertex.index for vertex in mesh.vertices]
+        if indices:
+            group.add(indices, 1.0, "REPLACE")
+
+        modifier = mesh_obj.modifiers.new("DoorArmature", "ARMATURE")
+        modifier.object = arm_obj
+        modifier.use_vertex_groups = True
+        modifier.use_bone_envelopes = False
+        output_meshes.append(mesh_obj)
+
+    if not output_meshes:
+        raise RuntimeError("GLB has no mesh objects to bind to the skeleton")
+    return output_meshes
+
+
+def animation_frame_range(nodes):
+    minimum = None
+    maximum = None
+    for obj in nodes:
+        animation_data = obj.animation_data
+        if animation_data is None or animation_data.action is None:
+            continue
+        for curve in animation_data.action.fcurves:
+            for point in curve.keyframe_points:
+                frame = float(point.co.x)
+                minimum = frame if minimum is None else min(minimum, frame)
+                maximum = frame if maximum is None else max(maximum, frame)
+    if maximum is None:
+        return None
+    return int(math.floor(minimum)), int(math.ceil(maximum))
+
+
+def bake_scene_animation(scene, arm_obj, nodes, bone_names, camera_obj,
+                         socket_name, frame_range):
+    if frame_range is None:
+        log("GLB has no imported transform keys; exporting a static skeletal asset.")
+        return None
+
+    start, end = frame_range
+    if end < start:
+        raise RuntimeError("Invalid imported GLB animation frame range")
+    scene.frame_start = start
+    scene.frame_end = end
+    scene.render.fps = FPS
+    scene.render.fps_base = 1.0
+
+    action = bpy.data.actions.new("OpenDoor")
+    arm_obj.animation_data_create()
+    arm_obj.animation_data.action = action
+    for pose_bone in arm_obj.pose.bones:
+        pose_bone.rotation_mode = "QUATERNION"
+
+    ordered = sorted(nodes, key=lambda obj: (object_depth(obj), obj.name))
+    socket_pose = arm_obj.pose.bones[socket_name]
+
+    for frame in range(start, end + 1):
+        scene.frame_set(frame)
+        scene.update()
+
+        for source in ordered:
+            pose_bone = arm_obj.pose.bones[bone_names[source]]
+            pose_bone.matrix = source.matrix_world.copy()
+
+        # This socket follows the imported camera's complete world transform,
+        # while its local axes are rotated for an Unreal CameraComponent.
+        socket_pose.matrix = camera_obj.matrix_world.copy() * CAMERA_SOCKET_LOCAL
+        scene.update()
+
+        for pose_bone in arm_obj.pose.bones:
+            pose_bone.keyframe_insert(
+                data_path="location", frame=frame, group=pose_bone.name
+            )
+            pose_bone.keyframe_insert(
+                data_path="rotation_quaternion", frame=frame, group=pose_bone.name
+            )
+            pose_bone.keyframe_insert(
+                data_path="scale", frame=frame, group=pose_bone.name
+            )
+
+    for curve in action.fcurves:
+        for point in curve.keyframe_points:
+            point.interpolation = "LINEAR"
+        curve.update()
+
+    log("Baked OpenDoor: frames %d-%d at %d FPS." % (start, end, FPS))
+    return action
+
+
+def camera_metadata(document, camera_obj, camera_bone_name, socket_name):
+    nodes = document.get("nodes", [])
+    camera_index = None
+    for index, node in enumerate(nodes):
+        if node.get("name") == "GameCamera":
+            camera_index = index
+            break
+    if camera_index is None:
+        raise RuntimeError("GLB JSON has no GameCamera node")
+    camera_node = nodes[camera_index]
+    extras = camera_node.get("extras", {})
+    parent_index = None
+    for index, node in enumerate(nodes):
+        if camera_index in node.get("children", []):
+            parent_index = index
+            break
+    parent_name = nodes[parent_index].get("name") if parent_index is not None else None
+    return {
+        "camera_object": camera_obj.name,
+        "camera_bone": camera_bone_name,
+        "camera_parent_bone": parent_name,
+        "camera_component_socket_bone": socket_name,
+        "ps1_coordinate_node_word_offset": extras.get("ps1CoordinateNodeWordOffset"),
+        "animation_track_index": extras.get("animationTrackIndex"),
+        "forward_gltf": extras.get("actualForwardGLTF", [0.0, 0.0, -1.0]),
+        "up_gltf": extras.get("actualUpGLTF", [0.0, 1.0, 0.0]),
+        "socket_basis_in_camera_local_space": [
+            [0.0, -1.0, 0.0],
+            [0.0, 0.0, 1.0],
+            [-1.0, 0.0, 0.0]
+        ],
+        "socket_axis_mapping": {
+            "unreal_camera_forward_plus_x": "GLB camera forward",
+            "unreal_camera_up_plus_z": "GLB camera up",
+            "unreal_camera_right_plus_y": "negative GLB camera right"
+        },
+        "attach_camera_component_with_identity_relative_transform": True,
+        "fixed_yaw_correction": False
+    }
+
+
+def export_one(glb_path, output_root):
+    document = read_glb_document(glb_path)
+    door_id = os.path.splitext(os.path.basename(glb_path))[0]
+    parent_name = os.path.basename(os.path.dirname(os.path.dirname(glb_path)))
+    if parent_name.startswith("DOOR_"):
+        door_id = parent_name
+    elif not door_id.startswith("DOOR_"):
+        door_id = "DOOR_" + door_id
+
+    clear_scene()
+    scene = bpy.context.scene
+    scene.render.fps = FPS
+    scene.render.fps_base = 1.0
+    scene.frame_start = 0
+    scene.frame_end = 1
+    scene.unit_settings.system = "METRIC"
+    scene.unit_settings.scale_length = 1.0
+
+    ensure_gltf_importer()
+    log("Importing existing animated GLB: " + glb_path)
+    bpy.ops.import_scene.gltf(filepath=glb_path)
+
+    imported = list(bpy.context.scene.objects)
+    if not imported:
+        raise RuntimeError("glTF importer created no scene objects")
+    camera_obj = find_camera_object(imported)
+
+    # Only objects belonging to the GLB scene are present after clear_scene().
+    nodes = imported
+    for obj in nodes:
+        if obj.type == "MESH" and obj.data is None:
+            raise RuntimeError("Mesh object has no mesh datablock: " + obj.name)
+
+    frame_range = animation_frame_range(nodes)
+    arm_obj, bone_names, camera_bone_name, socket_name, ordered = build_armature(
+        scene, nodes, camera_obj, door_id
+    )
+    output_meshes = make_skinned_meshes(scene, nodes, arm_obj, bone_names)
+    action = bake_scene_animation(
+        scene, arm_obj, nodes, bone_names, camera_obj, socket_name, frame_range
+    )
+
+    # Keep source actions alive until baking is complete, then remove their
+    # source objects so the FBX contains only one armature and its skinned mesh.
+    for source in nodes:
+        bpy.data.objects.remove(source, do_unlink=True)
+    scene.update()
+
+    output_dir = os.path.join(output_root, door_id)
+    if not os.path.isdir(output_dir):
+        os.makedirs(output_dir)
+    fbx_path = os.path.join(output_dir, door_id + ".fbx")
+
+    for obj in scene.objects:
+        obj.select = False
+    arm_obj.select = True
+    for mesh_obj in output_meshes:
+        mesh_obj.select = True
+    scene.objects.active = arm_obj
+
+    bpy.ops.export_scene.fbx(
+        filepath=fbx_path,
+        check_existing=False,
+        use_selection=True,
+        global_scale=1.0,
+        apply_unit_scale=True,
+        axis_forward="-Z",
+        axis_up="Y",
+        object_types={"ARMATURE", "MESH"},
+        use_mesh_modifiers=True,
+        mesh_smooth_type="FACE",
+        use_armature_deform_only=False,
+        add_leaf_bones=False,
+        primary_bone_axis="Y",
+        secondary_bone_axis="X",
+        use_custom_props=True,
+        bake_anim=(action is not None),
+        bake_anim_use_all_bones=True,
+        bake_anim_use_nla_strips=False,
+        bake_anim_use_all_actions=False,
+        bake_anim_force_startend_keying=True,
+        bake_anim_step=1.0,
+        bake_anim_simplify_factor=0.0,
+        path_mode="COPY",
+        embed_textures=True,
+        use_default_take=True
+    )
+
+    metadata = camera_metadata(
+        document, camera_obj, camera_bone_name, socket_name
+    )
+    metadata["source_glb"] = os.path.abspath(glb_path)
+    metadata["fbx"] = os.path.abspath(fbx_path)
+    metadata["animation"] = "OpenDoor" if action is not None else None
+    metadata["fps"] = FPS
+    metadata["frame_range"] = list(frame_range) if frame_range is not None else None
+    metadata_path = os.path.join(output_dir, door_id + ".camera_socket.json")
+    with open(metadata_path, "w") as handle:
+        json.dump(metadata, handle, indent=2, sort_keys=True)
+
+    log("%s exported: %s" % (door_id, fbx_path))
+    log("Bones: %d; skinned mesh objects: %d; camera socket bone: %s" %
+        (len(arm_obj.data.bones), len(output_meshes), socket_name))
+    return fbx_path
+
+
+def main():
+    args = sys.argv[sys.argv.index("--") + 1:] if "--" in sys.argv else []
+    if len(args) != 2:
+        raise RuntimeError(
+            "Usage: blender.exe --background --python %s -- <GLB file or folder> <output folder>"
+            % os.path.basename(__file__)
+        )
+    source_path = os.path.abspath(os.path.expandvars(args[0]))
+    output_root = os.path.abspath(os.path.expandvars(args[1]))
+    if not os.path.exists(source_path):
+        raise RuntimeError("Input GLB path does not exist: " + source_path)
+    if not os.path.isdir(output_root):
+        os.makedirs(output_root)
+
+    if os.path.isfile(source_path):
+        if not source_path.lower().endswith(".glb"):
+            raise RuntimeError("Input file must be .glb: " + source_path)
+        glb_files = [source_path]
+    else:
+        glb_files = []
+        for root, dirs, files in os.walk(source_path):
+            dirs.sort()
+            for filename in sorted(files):
+                if filename.lower().endswith(".glb"):
+                    glb_files.append(os.path.join(root, filename))
+    if not glb_files:
+        raise RuntimeError("No GLB files found under: " + source_path)
+
+    ensure_gltf_importer()
+    results = []
+    errors = []
+    for glb_path in glb_files:
+        try:
+            results.append(export_one(glb_path, output_root))
+        except Exception as exc:
+            errors.append({"glb": glb_path, "error": str(exc)})
+            log("ERROR %s: %s" % (glb_path, exc))
+    report = {
+        "glbs_requested": len(glb_files),
+        "fbx_exported": len(results),
+        "errors": errors,
+        "fbx_files": results
+    }
+    report_path = os.path.join(output_root, "FBX_BUILD_REPORT.json")
+    with open(report_path, "w") as handle:
+        json.dump(report, handle, indent=2, sort_keys=True)
+    log("Built %d/%d FBX files; report: %s" %
+        (len(results), len(glb_files), report_path))
+    if errors:
+        raise RuntimeError("One or more GLB-to-FBX conversions failed; inspect report.")
+
+
+main()
