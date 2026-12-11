@@ -10,6 +10,7 @@ import argparse
 import hashlib
 import json
 import math
+import re
 import struct
 from pathlib import Path
 from typing import Any
@@ -139,6 +140,8 @@ def validate(document: dict[str, Any], binary: bytes, raw: bytes,
         fail(f"Door GLB contains {total_triangles} triangles; expected {expected_triangle_count}")
 
     nodes = document.get("nodes", [])
+    if not nodes or nodes[0].get("name") != "DoorAssetRoot":
+        fail("Scene root must use the readable name DoorAssetRoot")
     parents: dict[int, int] = {}
     for node_index, node in enumerate(nodes):
         for child in node.get("children", []):
@@ -254,10 +257,12 @@ def validate(document: dict[str, Any], binary: bytes, raw: bytes,
     if camera_parent_index is None:
         fail("GameCamera must be parented to its animated FIX Camera coordinate node")
     camera_parent = nodes[camera_parent_index]
-    if camera_parent.get("name") != f"Coordinate_Node_{camera_coordinate_offset}":
-        fail("GameCamera is not attached to its designated coordinate node")
+    if camera_parent.get("name") != "CameraRig":
+        fail("GameCamera must be attached to the descriptively named CameraRig node")
     if camera_parent.get("extras", {}).get("ps1CoordinateNodeWordOffset") != camera_coordinate_offset:
         fail("GameCamera parent coordinate metadata does not match its HMD node offset")
+    if camera_parent.get("extras", {}).get("semanticRole") != "CameraRig":
+        fail("CameraRig is missing its semantic role metadata")
     camera_track_index = camera_extras.get("animationTrackIndex")
     animated_tracks = camera_parent.get("extras", {}).get("animatedByTracks", [])
     if not isinstance(camera_track_index, int) or camera_track_index not in animated_tracks:
@@ -310,6 +315,23 @@ def validate(document: dict[str, Any], binary: bytes, raw: bytes,
     if up_dot < 0.99999:
         fail(f"GameCamera roll/up axis does not match its FIX camera frame (dot={up_dot:.8f})")
 
+    # Display names are intentionally semantic; source offsets remain in extras.
+    for node_index, node in enumerate(nodes):
+        name = node.get("name")
+        if not isinstance(name, str) or not name.strip():
+            fail(f"Scene node {node_index} has no readable name")
+        if re.match(r"^(Coordinate_Node_|ModelBlock_)", name):
+            fail(f"Scene node {node_index} still has a raw generated name: {name}")
+        if re.search(r"_Node_\\d+$", name):
+            fail(f"Scene node {node_index} exposes a raw coordinate ID in its name: {name}")
+        if "ps1CoordinateNodeWordOffset" in node.get("extras", {}):
+            if node.get("extras", {}).get("semanticRole") != name:
+                fail(f"Scene node {node_index} has no matching semanticRole metadata")
+    for mesh_index, mesh in enumerate(meshes):
+        name = mesh.get("name")
+        if not isinstance(name, str) or not name.strip() or name.startswith("ModelBlock_"):
+            fail(f"Mesh {mesh_index} does not have a readable semantic name")
+
     camera_is_child_of_empty = (
         "mesh" not in camera_parent and "camera" not in camera_parent
         and "skin" not in camera_parent
@@ -330,6 +352,11 @@ def validate(document: dict[str, Any], binary: bytes, raw: bytes,
         "camera_node_name": camera_node.get("name"),
         "camera_parent_coordinate_node": camera_parent.get("name"),
         "camera_parent_coordinate_word_offset": camera_coordinate_offset,
+        "named_coordinate_nodes": sum(
+            1 for node in nodes
+            if "ps1CoordinateNodeWordOffset" in node.get("extras", {})
+        ),
+        "semantic_node_names": [node.get("name") for node in nodes],
         "camera_forward_alignment_dot": forward_dot,
         "camera_up_alignment_dot": up_dot,
         "camera_track_index": camera_track_index,
