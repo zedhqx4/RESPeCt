@@ -76,6 +76,36 @@ class CameraSocketAxisTests(unittest.TestCase):
         self.assertGreaterEqual(min(dots), 0.99999)
         self.assertGreater(position_error, 1e-5)
 
+    def test_static_camera_node_still_follows_animated_ancestors(self):
+        # Node 2 is the camera coordinate. It has no track, but ancestor 1
+        # animates, so the root-space camera socket still needs those samples.
+        parents = {2: 1, 1: 0}
+        channels = {
+            (1, "translation"): {"times": [0.0, 1.0, 2.0]},
+            (1, "rotation"): {"times": [0.0, 1.0, 2.0]},
+        }
+
+        times = sockets.camera_hierarchy_sample_times(
+            2, parents, channels, camera_track_static=True
+        )
+
+        self.assertEqual(times, [0.0, 1.0, 2.0])
+
+    def test_animated_camera_track_and_ancestor_timelines_are_merged(self):
+        parents = {2: 1, 1: 0}
+        channels = {
+            (2, "translation"): {"times": [0.0, 1.0]},
+            (2, "rotation"): {"times": [0.0, 1.0]},
+            (1, "translation"): {"times": [0.0, 2.0]},
+            (1, "rotation"): {"times": [0.0, 2.0]},
+        }
+
+        times = sockets.camera_hierarchy_sample_times(
+            2, parents, channels, camera_track_static=False
+        )
+
+        self.assertEqual(times, [0.0, 1.0, 2.0])
+
 
 if __name__ == "__main__":
     unittest.main()
