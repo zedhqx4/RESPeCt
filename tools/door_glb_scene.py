@@ -126,8 +126,9 @@ def build_one(folder, outpath):
     doc['nodes'][0]['children'].extend(roots)
 
     # The FIX camera is a real glTF camera child of its animated HMD
-    # coordinate. The child transform is computed from the inverse of the
-    # source driver's local view matrix; it is not a fixed Euler correction.
+    # coordinate. For the validated 154-entry DOORANM profile, the source
+    # driver's local view matrix is identity, so this child is identity too.
+    # Its parent coordinate carries the door-specific pose and animation.
     camera_pose = fix_camera_local_pose(camera)
     projection = camera_pose["projection"]
     gltf_camera_index = len(doc["cameras"])
