@@ -185,7 +185,7 @@ def build_one(folder, outpath):
             "verticalFovDegrees": projection["vertical_fov_degrees"],
             "cameraFlagRaw": int(camera.get("camera_flag", 0)),
             "znearIsExporterDefault": projection["znear_is_export_default"],
-            "projectionSource": "HMD projection driver 0x07000100 / GTE SetGeomScreen",
+            "projectionSource": "HMD pointer-section camera parameters / GTE SetGeomScreen",
         },
     })
     game_camera_node = len(doc["nodes"])
@@ -197,6 +197,16 @@ def build_one(folder, outpath):
         "extras": {
             "fixCameraDriverType": camera["fix_camera_driver_type"],
             "projectionDriverType": camera["projection_driver_type"],
+            "fixCameraDriverFoundInUnitChains": bool(
+                camera.get("fix_camera_driver_found_in_unit_chains", False)
+            ),
+            "projectionDriverFoundInUnitChains": bool(
+                camera.get("projection_driver_found_in_unit_chains", False)
+            ),
+            "driverUnitScanIsAdvisory": bool(
+                camera.get("driver_unit_scan_is_advisory", False)
+            ),
+            "observedCategory7DriverTypes": camera.get("driver_unit_types", []),
             "ps1CoordinateNodeWordOffset": camera_node_offset,
             "animationTrackIndex": camera.get("animation_track_index"),
             "sourceViewRaw": camera_pose["source_view_raw"],
