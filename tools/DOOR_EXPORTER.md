@@ -190,15 +190,22 @@ that remains a separate plugin implementation/testing task.
 not include the FIX Camera pointer data. Re-run `export_door_assets.py` from
 the original `B/DOORANM.BIN` before running `build_door_glbs.py`.
 
-## Blender 2.79 scene sample
+## Legacy Blender 2.79 scene fixture
 
-A tested scene sample from `DOOR_00` is included in
-`tools/examples/doors/DOOR_00/`:
+`tools/examples/doors/DOOR_00/` retains an older DOOR_00 GLB for inspecting the
+legacy Blender scene/import path. It is **not** the source of truth for camera
+orientation and is not used by the current generic builder:
 
-- `DOOR_00.glb`: two separate rigid meshes, the coordinate hierarchy, all
-  three animation tracks, and the FIX camera attached to its Empty.
-- `camera_calibration.json`: projection and Unreal-equivalent camera settings.
-- `README.md`: import steps and the GLB's current validation summary.
+- `DOOR_00.glb`: legacy rigid meshes, coordinate hierarchy, animation tracks,
+  and a manually prepared camera child.
+- `camera_calibration.json`: projection math only; it does not define a
+  universal Unreal camera rotation.
+- `README.md`: explains the fixture's legacy status and current rebuild path.
+
+Any older guide that tells you to apply a fixed `Yaw=270°` to the Unreal camera
+component is deprecated. The socket orientation must be derived from the
+per-door FIX camera node's forward/up vectors and the importer's actual
+ glTF-to-UE coordinate conversion.
 
 Run the helper from Blender 2.79's Text Editor:
 
