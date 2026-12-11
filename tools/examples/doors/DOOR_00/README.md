@@ -1,21 +1,15 @@
-# DOOR_00 — animated GLB scene sample
+# DOOR_00 — legacy GLB fixture
 
-This is a scene reconstruction from the PS1 `DOOR_00.HMD` / `DOOR_00.BIN`
-pair. It is a rigid-object hierarchy, not a skeletal animation.
+> **Not the production FIX Camera reference.** This bundled GLB predates the
+> generic FIX Camera reconstruction and contains a manually corrected camera
+> node. Do not copy its camera rotation or child transform into other doors.
+> The current pipeline no longer uses this file when building DOOR GLBs.
 
-## Contents
-
-- Two independent geometry blocks: the main leaf and the smaller
-  handle/lever-like part.
-- Original coordinate hierarchy: pivot → leaf → handle.
-- The three source animation tracks, represented as six `LINEAR` glTF
-  channels (translation and rotation for each animated coordinate node).
-- The FIX camera as a real glTF camera parented to its own animated Empty.
-- One texture image embedded in the GLB.
-
-The GLB contains 321 samples per channel: the initial state plus 320 source
-updates at 30 updates per second. Blender 2.79's Khronos glTF I/O add-on
-imports the node hierarchy, Empty objects, Camera object and transform actions.
+The fixture remains only as an example of the older rigid hierarchy and
+Blender 2.79 import path. To inspect the corrected camera for any door,
+re-extract its HMD so `animation.json` contains the camera metadata, then run
+`tools/build_door_glbs.py`. The generic builder now creates a `GameCamera`
+child from the FIX driver's inverse view matrix for every entry.
 
 ## Open in Blender 2.79
 
