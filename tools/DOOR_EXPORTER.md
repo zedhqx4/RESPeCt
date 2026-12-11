@@ -197,14 +197,17 @@ view matrix is identity for every currently mapped entry:
 - the translated view point is zero;
 - the driver then composes the inverse of the animated super-coordinate.
 
-Consequently, inverting the source view matrix gives exactly the animated
-camera coordinate's world transform. The glTF `GameCamera` child must have
-**zero local translation and identity local rotation**. The per-door position
-and orientation come from that door's own camera coordinate node, its initial
-matrix, and its animation track. The node offset and track index vary; they
-must be read from each HMD, not hardcoded. DOOR_15 and DOOR_16 have a camera
-track with zero key samples, so their camera coordinate is retained as a
-static node rather than discarded.
+Consequently, inverting the source view matrix gives exactly the evaluated
+camera coordinate's world transform. The glTF GameCamera child must have
+**zero local translation and identity local rotation**. For a coordinate
+with an animation track, the game's animation handler rebuilds that node's
+local matrix from the interpolated key rotation and translation; it does not
+multiply the key rotation by the coordinate record's static initial matrix.
+Untracked ancestors still contribute their initial transforms when the camera
+hierarchy is composed. The node offset and track index vary; they must be read
+from each HMD, not hardcoded. DOOR_15 and DOOR_16 have a camera track with zero
+key samples, so their camera coordinate is retained as a static node rather
+than discarded.
 
 The glTF camera's local forward axis is -Z and up is +Y. The genuine
 FIX camera remains GameCamera, an identity-local child of the HMD camera
