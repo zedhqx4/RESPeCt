@@ -228,22 +228,16 @@ Unreal 4.23 visual/import testing remain separate.
 ### Unreal CameraComponent socket
 
 glTF cameras look along local `-Z`; Unreal `UCameraComponent` looks along local
-`+X` and uses `+Z` as up. The GLB therefore stores a genuine glTF camera child
-named `GameCamera` with its FIX-derived local transform. The node's extras also
-store its **forward and up vectors** in glTF coordinates. A UE importer must
-convert both vectors through the *same basis conversion used for the animated
-coordinate/bone*, then derive the socket rotation from those converted axes
-(for example, with `FRotationMatrix::MakeFromXZ(Forward, Up)`). It must not
-copy the glTF quaternion directly into a `UCameraComponent`, and it must not
-apply the old fixed `Yaw=270°` recipe. That old value belonged to a previous
-manual DOOR_00 setup, not the FIX Camera transform.
-
-The socket is placed on the coordinate/bone identified by
-`ps1CoordinateNodeWordOffset`, not on the door pivot or an arbitrary root.
-Its parent must inherit `animationTrackIndex`; the camera's own transform is
-local to that parent. The importer can attach the UE camera component to the
-generated `GameCamera` socket with identity relative transform after the
-socket transform has been derived in UE coordinates.
+`+X` and uses `+Z` as up. The GLB retains the genuine FIX camera as `GameCamera`,
+parented to the HMD coordinate node identified by `ps1CoordinateNodeWordOffset`.
+The node's extras preserve its forward/up vectors, source coordinate offset,
+and animation track index. In the FBX conversion, a `CameraComponentSocket`
+child bone is added below `GameCamera`; its local basis maps UE +X/+Z to the
+GLB camera's actual forward/up. Attach the UE camera component to
+`CameraComponentSocket` with identity relative transform. Do not copy the GLB
+camera quaternion directly to the component and do not add a fixed `Yaw=270°`.
+The FBX contains this socket anchor as a bone; see the FBX section below for
+the distinction between a bone attachment and a serialized `USkeletalMeshSocket`.
 
 The GLB-to-FBX converter also creates a child bone named
 `CameraComponentSocket` below `GameCamera`. Its local basis maps Unreal's
