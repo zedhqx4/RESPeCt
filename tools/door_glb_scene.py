@@ -102,6 +102,16 @@ def build_one(folder, outpath):
     block_nodes = {int(b['block_index']): b.get('coordinate_node_word_offset') for b in blocks if b.get('coordinate_node_word_offset') is not None}
     parsed = []
     for o in objects:
+        if "source_block_index" in o:
+            bi = int(o["source_block_index"])
+            if bi < 0:
+                continue
+            source_node = int(o.get("source_coordinate_node_word_offset", -1))
+            no = (source_node if source_node >= 0 else
+                  int(block_nodes.get(bi, 1 + (bi - 1) * 20)))
+            parsed.append((bi, no, o))
+            continue
+        # Backward compatibility for OBJ files generated before semantic names.
         m = re.search('_Block_(\\d+)(?:_Node_(\\d+))?', o['name'])
         if m:
             bi = int(m.group(1))
