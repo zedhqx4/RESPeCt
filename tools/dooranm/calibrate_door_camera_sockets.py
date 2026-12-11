@@ -208,6 +208,49 @@ def parents_for(doc):
             parents[c]=i
     return parents
 
+def camera_hierarchy_sample_times(camera_parent,parents,channels,camera_track_static):
+    """Return key times from the camera coordinate and all animated ancestors.
+
+    A zero-key camera node may still inherit motion from an animated ancestor.
+    In that case the camera itself is static, but the root-space UE socket must
+    still be animated to follow the evaluated world transform.
+    """
+    chain=[]
+    current=camera_parent
+    seen=set()
+    while current is not None:
+        if current in seen:
+            raise ValueError('cycle in camera coordinate chain')
+        seen.add(current)
+        chain.append(current)
+        current=parents.get(current)
+
+    camera_translation=channels.get((camera_parent,'translation'))
+    camera_rotation=channels.get((camera_parent,'rotation'))
+    if camera_track_static:
+        if camera_translation is not None or camera_rotation is not None:
+            raise ValueError('CSV marks a static camera track but camera-coordinate channels exist')
+    else:
+        if camera_translation is None or camera_rotation is None:
+            raise ValueError('animated camera track lacks translation or rotation channels')
+        if camera_translation['times'] != camera_rotation['times']:
+            raise ValueError('camera-coordinate translation/rotation timelines differ')
+
+    sample_times=set()
+    for node_index in chain:
+        present=[channels.get((node_index,path))
+                 for path in ('translation','rotation','scale')]
+        present=[channel for channel in present if channel is not None]
+        if not present:
+            continue
+        reference=present[0]['times']
+        if any(channel['times'] != reference for channel in present[1:]):
+            raise ValueError('camera ancestor transform channels use different timelines')
+        sample_times.update(float(t) for t in reference)
+
+    return sorted(sample_times) if sample_times else [0.0]
+
+
 def process_glb(raw,door,expected_offset,expected_track,expected_key_count):
     chunks,doc,binary0=unpack_glb(raw); binary=bytearray(binary0)
     nodes=doc['nodes']; parents=parents_for(doc)
@@ -230,19 +273,15 @@ def process_glb(raw,door,expected_offset,expected_track,expected_key_count):
     if len(anims)!=1: raise ValueError(door+': expected one animation')
     anim=anims[0]
     channels=build_animation_channels(doc,binary,anim)
-    # The actual camera trajectory must be sampled from the source camera-coordinate track.
-    cam_trans=channels.get((camera_parent,'translation'))
-    cam_rot=channels.get((camera_parent,'rotation'))
-    static_camera = int(expected_key_count) == 0
-    if static_camera:
-        if cam_trans is not None or cam_rot is not None:
-            raise ValueError(door+': CSV marks a static camera but animation channels exist')
-        times=[0.0]
-    else:
-        if cam_trans is None or cam_rot is None: raise ValueError(door+': missing camera coordinate translation/rotation channels')
-        times=cam_rot['times']
-        if len(times)<2 or len(times)!=len(cam_trans['times']) or any(abs(a-b)>1e-8 for a,b in zip(times,cam_trans['times'])):
-            raise ValueError(door+': camera translation/rotation sample timelines differ')
+    # Sample the complete camera hierarchy. A zero-key camera node may
+    # still inherit motion from an animated ancestor.
+    camera_track_static = int(expected_key_count) == 0
+    times=camera_hierarchy_sample_times(
+        camera_parent,parents,channels,camera_track_static
+    )
+    if not camera_track_static and len(times)<2:
+        raise ValueError(door+': animated camera hierarchy has fewer than two samples')
+    socket_static = len(times) == 1
     root_idx=0
     if nodes[root_idx].get('name') != 'DoorAssetRoot':
         nodes[root_idx]['name']='DoorAssetRoot'
@@ -302,7 +341,7 @@ def process_glb(raw,door,expected_offset,expected_track,expected_key_count):
         'socketAxes':'UE +X = GameCamera glTF -Z forward; UE +Z = GameCamera glTF +Y up; UE +Y = UE +Z cross UE +X',
         'sourceCameraCoordinateWordOffset':expected_offset,
         'sourceCameraAnimationTrackIndex':expected_track,
-        'worldSpaceAnimationBaked':not static_camera,
+        'worldSpaceAnimationBaked':not socket_static,
         'sampleCount':len(times),
         'cameraRelativeRotationRequired':[0.0,0.0,0.0],
         'manualCalibrationApplied':False,
@@ -312,7 +351,7 @@ def process_glb(raw,door,expected_offset,expected_track,expected_key_count):
     }
     # Reuse the exact source camera timeline for animated cameras. Static cameras
     # retain the per-door rest transform and intentionally receive no fake animation.
-    if not static_camera:
+    if not socket_static:
         input_accessor=anim['samplers'][next(ch['sampler'] for ch in anim['channels'] if ch['target']['node']==camera_parent and ch['target']['path']=='rotation')]['input']
         out_t=add_accessor(doc,binary,trans_values,'VEC3')
         out_r=add_accessor(doc,binary,rot_values,'VEC4')
@@ -328,12 +367,12 @@ def process_glb(raw,door,expected_offset,expected_track,expected_key_count):
         'sourceCameraNode':'GameCamera',
         'sourceCameraCoordinateNodeWordOffset':expected_offset,
         'sourceCameraTrackIndex':expected_track,
-        'sampling':'static rest pose' if static_camera else 'all source camera-track sample times',
+        'sampling':'static rest pose' if socket_static else 'all camera-hierarchy source key times',
         'axisConstruction':'X=GameCamera local -Z forward; Z=GameCamera local +Y up; Y=Z cross X',
         'sourceCameraAxesPreserved':True,
         'centroidTargetingUsed':False,
         'independentOfGameCameraBoneParenting':True,
-        'staticCamera':static_camera,
+        'cameraTrackStatic':camera_track_static,'socketStatic':socket_static,
         'unrealCameraRelativeRotation':[0.0,0.0,0.0],
     }
     doc.setdefault('buffers',[{}])[0]['byteLength']=len(binary)
@@ -366,7 +405,7 @@ def process_glb(raw,door,expected_offset,expected_track,expected_key_count):
         'camera_coordinate_node_index':camera_parent,
         'camera_coordinate_word_offset':expected_offset,
         'camera_animation_track_index':expected_track,
-        'static_camera':static_camera,
+        'camera_track_static':camera_track_static,'socket_static':socket_static,
         'socket_node_index':socket_idx,
         'socket_parent':'DoorAssetRoot',
         'sample_count':len(times),
@@ -416,8 +455,9 @@ def main():
     audit['output_bytes']=out.stat().st_size
     audit['output_sha256']=hashlib.sha256(out.read_bytes()).hexdigest()
     audit['sample_count_total']=sum(d['sample_count'] for d in audit['doors'])
-    audit['static_camera_doors']=[d['door'] for d in audit['doors'] if d.get('static_camera')]
-    audit['animated_camera_doors']=[d['door'] for d in audit['doors'] if not d.get('static_camera')]
+    audit['static_socket_doors']=[d['door'] for d in audit['doors'] if d.get('socket_static')]
+    audit['static_camera_track_doors']=[d['door'] for d in audit['doors'] if d.get('camera_track_static')]
+    audit['animated_socket_doors']=[d['door'] for d in audit['doors'] if not d.get('socket_static')]
     audit['validation']={'every_socket_is_root_level':all(d['socket_parent']=='DoorAssetRoot' for d in audit['doors']),
                          'every_socket_axis_matches_source_GameCamera_at_every_sample':all(d['postwrite_errors']==0 and d['minimum_axis_alignment_dot']>=0.99999 and d['maximum_position_error']<=1e-4 for d in audit['doors']),
                          'centroid_targeting_used':False,
