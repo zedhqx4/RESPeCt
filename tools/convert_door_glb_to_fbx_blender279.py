@@ -274,6 +274,11 @@ def find_camera_socket_object(objects, camera_obj):
             "CameraComponentSocket must be a direct child of DoorAssetRoot; "
             "the socket carries its own per-door world-space animation"
         )
+    # Identity relative rotation in Unreal must preserve the real FIX view.
+    # Reject centroid-aimed or otherwise rotated sockets before building FBX.
+    validate_camera_socket_axes(
+        camera_obj.matrix_world, socket.matrix_world, "imported GLB rest pose"
+    )
     validate_socket_basis(socket.matrix_world, "imported GLB rest pose")
     validate_socket_matches_camera_position(
         camera_obj.matrix_world, socket.matrix_world, "imported GLB rest pose"
@@ -496,6 +501,12 @@ def bake_scene_animation(scene, arm_obj, nodes, bone_names, camera_obj,
         # baked from the evaluated camera world matrix, so it does not depend on
         # UE/FBX composing a camera-bone child transform correctly.
         scene.update()
+        # The socket is not merely required to be a valid orthogonal frame:
+        # it must point exactly where the evaluated source GameCamera points.
+        validate_camera_socket_axes(
+            camera_obj.matrix_world, socket_obj.matrix_world,
+            "source animation frame %d" % frame
+        )
         validate_socket_basis(
             socket_obj.matrix_world,
             "source animation frame %d" % frame
