@@ -617,9 +617,119 @@ def parse_door_animation(hmd: bytes, sections: list[list[int]]) -> dict[str, Any
 
 
 
+DOOR_FIX_CAMERA_DRIVER = 0x07020100
+DOOR_PROJECTION_DRIVER = 0x07000100
+
+
+def find_door_hmd_unit_types(hmd: bytes) -> set[int]:
+    """Collect exact unit driver types by following every HMD root chain.
+
+    This mirrors the directory/unit walk used by n_model_Bind() and
+    n_model_FindUnit(); it does not scan arbitrary aligned byte patterns.
+    """
+    if len(hmd) < 0x10 or u32(hmd, 0) != 0x50:
+        raise ValueError("Not a supported door HMD header")
+    block_count = u32(hmd, 0x0C)
+    if not 1 <= block_count <= 64 or 0x10 + block_count * 4 > len(hmd):
+        raise ValueError(f"Invalid HMD model-block count: {block_count}")
+    found: set[int] = set()
+    for block_index in range(block_count):
+        root_word = u32(hmd, 0x10 + block_index * 4)
+        if root_word == 0:
+            continue
+        unit_at = root_word * 4
+        visited: set[int] = set()
+        while True:
+            if unit_at in visited:
+                raise ValueError(
+                    f"HMD block {block_index} has a linked-unit loop at 0x{unit_at:X}"
+                )
+            visited.add(unit_at)
+            if unit_at < 0 or unit_at + 0x10 > len(hmd):
+                raise ValueError(
+                    f"HMD block {block_index} has a truncated unit at 0x{unit_at:X}"
+                )
+            found.add(u32(hmd, unit_at + 0x0C))
+            next_word = u32(hmd, unit_at)
+            if next_word == 0xFFFFFFFF:
+                break
+            unit_at = next_word * 4
+    return found
+
+
+def parse_door_camera(hmd: bytes, sections: list[list[int]],
+                      animation: dict[str, Any]) -> dict[str, Any]:
+    """Extract the FIX Camera parameters and its animated coordinate link."""
+    if len(sections) < 3 or len(sections[2]) < 2:
+        raise ValueError("HMD has no complete FIX Camera pointer section 2")
+    if len(sections[0]) < 4:
+        raise ValueError("HMD is missing the coordinate-list base pointer")
+    unit_types = find_door_hmd_unit_types(hmd)
+    if DOOR_FIX_CAMERA_DRIVER not in unit_types:
+        raise ValueError("HMD is missing category-7 FIX Camera driver 0x07020100")
+    if DOOR_PROJECTION_DRIVER not in unit_types:
+        raise ValueError("HMD is missing category-7 projection driver 0x07000100")
+
+    params_at, camera_record_at = sections[2][:2]
+    if params_at < 0 or params_at + 32 > len(hmd):
+        raise ValueError(
+            f"FIX Camera parameter record 0x{params_at:X}..0x{params_at + 32:X} "
+            "exceeds the HMD"
+        )
+    coordinate_base = sections[0][3]
+    coordinate_delta = camera_record_at - coordinate_base
+    if coordinate_delta < 0 or coordinate_delta % 4:
+        raise ValueError(
+            "FIX Camera coordinate pointer is not aligned to the HMD coordinate list"
+        )
+    camera_node_word_offset = coordinate_delta // 4
+    if camera_record_at + 0x50 > len(hmd):
+        raise ValueError("FIX Camera coordinate record exceeds the HMD")
+
+    values = struct.unpack_from("<8i", hmd, params_at)
+    projection_value, camera_flag = values[:2]
+    view_local = list(values[2:5])
+    lookat_local = list(values[5:8])
+    if projection_value <= 0:
+        raise ValueError(f"Invalid FIX Camera projection distance {projection_value}")
+
+    matching_tracks = [
+        track for track in animation.get("tracks", [])
+        if int(track.get("coordinate_node_word_offset",
+                         track.get("coordinate_node_index", -1))) == camera_node_word_offset
+    ]
+    if len(matching_tracks) != 1:
+        raise ValueError(
+            f"FIX Camera node {camera_node_word_offset} must have exactly one "
+            f"animation track; found {len(matching_tracks)}"
+        )
+    camera_track = matching_tracks[0]
+    return {
+        "present": True,
+        "fix_camera_driver_type": f"0x{DOOR_FIX_CAMERA_DRIVER:08X}",
+        "projection_driver_type": f"0x{DOOR_PROJECTION_DRIVER:08X}",
+        "driver_unit_types": [f"0x{value:08X}" for value in sorted(unit_types)
+                              if (value & 0xFF000000) == 0x07000000],
+        "camera_parameter_offset": params_at,
+        "camera_coordinate_record_offset": camera_record_at,
+        "coordinate_list_base": coordinate_base,
+        "coordinate_node_word_offset": camera_node_word_offset,
+        "projection_value": projection_value,
+        "camera_flag": camera_flag,
+        "view_local_raw": view_local,
+        "lookat_local_raw": lookat_local,
+        "animation_track_index": int(camera_track["track_index"]),
+        "animation_key_count": int(camera_track.get("key_count", 0)),
+        "animation_speed_raw": int(camera_track.get("speed_raw", 0)),
+        "camera_parent_node_word_offset": None,
+        "camera_transform_space": "local to the animated FIX Camera coordinate node",
+    }
+
+
 def parse_door_coordinates(hmd: bytes, sections: list[list[int]],
                            animation: dict[str, Any],
-                           model_blocks: list[dict[str, Any]] | None = None) -> list[dict[str, Any]]:
+                           model_blocks: list[dict[str, Any]] | None = None,
+                           extra_node_word_offsets: list[int] | None = None) -> list[dict[str, Any]]:
     """Read coordinate records touched by animation tracks and their parents.
 
     Animation refs are word offsets into the coordinate-unit table. The
@@ -645,6 +755,7 @@ def parse_door_coordinates(hmd: bytes, sections: list[list[int]],
     coordinate_list_index = next(iter(coordinate_list_indexes))
     coord_base = sections[0][3]
     pending = [t["coordinate_node_index"] for t in animation.get("tracks", [])]
+    pending.extend(int(offset) for offset in (extra_node_word_offsets or []))
     if model_blocks:
         pending.extend(
             block["coordinate_node_word_offset"]
@@ -912,8 +1023,22 @@ def export_door(door_id: str, pair: dict[str, DoorSegment], archive: bytes,
 
     sections = model.sections
     animation = parse_door_animation(hmd_data, sections)
-    coordinates = parse_door_coordinates(hmd_data, sections, animation, model.model_blocks)
+    camera = parse_door_camera(hmd_data, sections, animation)
+    coordinates = parse_door_coordinates(
+        hmd_data, sections, animation, model.model_blocks,
+        extra_node_word_offsets=[camera["coordinate_node_word_offset"]],
+    )
+    camera_node = next(
+        (node for node in coordinates
+         if int(node["node_word_offset"]) == camera["coordinate_node_word_offset"]),
+        None,
+    )
+    if camera_node is None:
+        raise ValueError("FIX Camera coordinate node was not preserved in coordinate_nodes")
+    camera["camera_parent_node_word_offset"] = camera_node.get("parent_node_word_offset")
+    camera["coordinate_initial_transform_raw"] = camera_node["initial_transform_raw"]
     animation["coordinate_nodes"] = coordinates
+    animation["camera"] = camera
     animation["model_blocks"] = [
         {
             "block_index": block["block_index"],
@@ -996,6 +1121,7 @@ def export_door(door_id: str, pair: dict[str, DoorSegment], archive: bytes,
             "present": animation["present"],
             "track_count": animation.get("track_count", 0),
             "coordinate_nodes": coordinates,
+            "camera": camera,
             "tracks": [
                 {"track_index": t["track_index"],
                  "coordinate_list_index": t["coordinate_list_index"],
@@ -1017,6 +1143,7 @@ def export_door(door_id: str, pair: dict[str, DoorSegment], archive: bytes,
             "If any polygon has an unresolved CLUT/TPAGE-to-TIM/UV mapping, the exporter preserves all faces in the geometry-only OBJ and omits the incomplete textured OBJ; unresolved assignments are listed in the manifest.",
             "Untextured F3/F4 and subdividing F4/G4 primitive formats are emitted as actual polygon faces with a neutral material.",
             "The exporter refuses to write a door if a drawable primitive descriptor is not decoded or the output face total differs from the primitive-derived triangle total.",
+            "FIX Camera parameters, projection driver, animated coordinate-node link, and source animation-track index are extracted from HMD pointer section 2.",
         ],
     }
     (door_root / "manifest.json").write_text(json.dumps(manifest, indent=2), encoding="utf-8")
