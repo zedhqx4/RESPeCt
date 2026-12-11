@@ -166,7 +166,16 @@ def build_one(folder, outpath):
             "basisConversion": camera_pose["basis_conversion"],
             "expectedForwardGLTF": camera_pose["expected_forward_gltf"],
             "actualForwardGLTF": camera_pose["actual_forward_gltf"],
+            "actualUpGLTF": camera_pose["actual_up_gltf"],
             "forwardAlignmentDot": camera_pose["forward_alignment_dot"],
+            "ueCameraComponentAdapter": {
+                "componentForwardAxis": "+X",
+                "componentUpAxis": "+Z",
+                "sourceForwardGLTF": camera_pose["actual_forward_gltf"],
+                "sourceUpGLTF": camera_pose["actual_up_gltf"],
+                "rotationRule": "Convert vectors through the same glTF-to-UE basis as the animated node, then build an UE rotation from Forward and Up (FRotationMatrix::MakeFromXZ).",
+                "fixedYawCorrection": False,
+            },
             "sourceCameraTransformSpace": camera.get("camera_transform_space"),
         },
     })
@@ -176,6 +185,9 @@ def build_one(folder, outpath):
         "parentCoordinateNodeWordOffset": camera_node_offset,
         "animationTrackIndex": camera.get("animation_track_index"),
         "localTransformSource": camera_pose["transform_source"],
+        "forwardGLTF": camera_pose["actual_forward_gltf"],
+        "upGLTF": camera_pose["actual_up_gltf"],
+        "ueCameraComponentAdapter": "derive from converted forward/up vectors; do not apply a fixed yaw",
         "forwardAlignmentDot": camera_pose["forward_alignment_dot"],
     }
 
