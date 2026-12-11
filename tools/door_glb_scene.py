@@ -153,6 +153,9 @@ def _append_camera_component_socket(doc, buf, samplers, channels,
                 "socket +X = evaluated GameCamera -Z forward; "
                 "+Z = evaluated GameCamera +Y up; +Y = +Z cross +X"
             ),
+            "sourceCameraAxesPreserved": True,
+            "centroidTargetingUsed": False,
+            "cameraRelativeRotationRequired": [0.0, 0.0, 0.0],
             "fixedCommonQuaternion": False,
         },
     })
@@ -193,6 +196,9 @@ def _append_camera_component_socket(doc, buf, samplers, channels,
         "worldSpaceAnimation": len(frames) > 1,
         "staticWhenCameraHierarchyHasNoAnimation": len(frames) == 1,
         "source": "evaluated HMD camera coordinate hierarchy per frame",
+        "sourceCameraAxesPreserved": True,
+        "centroidTargetingUsed": False,
+        "cameraRelativeRotationRequired": [0.0, 0.0, 0.0],
     }
     return socket_index
 
