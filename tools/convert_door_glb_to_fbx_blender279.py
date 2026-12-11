@@ -580,7 +580,6 @@ def camera_metadata(document, camera_obj, socket_obj, camera_bone_name, socket_n
         "camera_component_socket_centroid_targeting_used": bool(
             socket_extras.get("centroidTargetingUsed", False)
         ),
-        "camera_component_socket_parent_bone": socket_obj.parent.name,
         "camera_component_socket_local_rotation_required": [0.0, 0.0, 0.0],
         "ps1_coordinate_node_word_offset": extras.get("ps1CoordinateNodeWordOffset"),
         "animation_track_index": extras.get("animationTrackIndex"),
