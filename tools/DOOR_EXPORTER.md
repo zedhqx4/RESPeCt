@@ -242,9 +242,11 @@ is rebuilt from the evaluated GameCamera world matrix:
 The resulting socket gets its own per-door translation and rotation animation.
 This is deliberately a world-space track, so Blender/FBX/Unreal do not have to
 compose a fixed socket correction through a differently oriented parent bone.
-DOOR_15 and DOOR_16 have no camera animation keys and keep their individually
-derived static socket transform. Attach the Unreal CameraComponent to the
-CameraComponentSocket bone with identity relative transform.
+DOOR_15 and DOOR_16 have zero keys on the camera coordinate itself. The
+socket sampler still evaluates every animated ancestor in the camera chain;
+the socket is static only when the complete camera hierarchy has no animated
+tracks. Attach the Unreal CameraComponent to the CameraComponentSocket bone
+with identity relative transform.
 
 The socket node is a bone anchor in the FBX, not a serialized
 USkeletalMeshSocket object. A named Unreal socket can be created in the UE
