@@ -18,11 +18,29 @@ def obj_face_counts(path: Path):
     total = 0
     by_block = Counter()
     current_block = None
+    pending_block = None
     for raw in path.read_text(encoding="utf-8", errors="replace").splitlines():
         line = raw.strip()
-        if line.startswith("o "):
-            m = re.search(r"_Block_(\d+)_Node_", line)
-            current_block = int(m.group(1)) if m else None
+        if line.startswith("# RESPeCtPart"):
+            # Current exports keep source IDs in a metadata comment so the
+            # visible Blender object name can stay semantic (DoorPanel, etc.).
+            metadata = {}
+            for token in line.split()[2:]:
+                if "=" in token:
+                    key, value = token.split("=", 1)
+                    metadata[key] = value
+            try:
+                pending_block = int(metadata["block"])
+            except (KeyError, ValueError) as exc:
+                raise ValueError(f"Invalid RESPeCtPart metadata in {path}: {line}") from exc
+        elif line.startswith("o "):
+            if pending_block is not None:
+                current_block = pending_block
+            else:
+                # Compatibility with exports produced before semantic naming.
+                match = re.search(r"_Block_(\d+)_Node_", line)
+                current_block = int(match.group(1)) if match else None
+            pending_block = None
         elif line.startswith("f "):
             total += 1
             if current_block is not None:
