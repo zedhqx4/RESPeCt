@@ -331,9 +331,13 @@ itself**. It does not read OBJ files or regenerate animation from
   at 30 FPS, using the frame range found in the imported GLB rather than a
   hard-coded duration;
 - preserves `CameraRig` and `GameCamera` as bones and adds a child bone
-  `CameraComponentSocket`. That socket bone accounts for the difference
-  between the GLB camera frame (-Z forward, +Y up) and an Unreal
-  `CameraComponent` (+X forward, +Z up).
+  `CameraComponentSocket`. Its world basis is derived from the imported
+  camera's evaluated forward (-Z) and up (+Y) vectors, not from a hard-coded
+  quaternion or Euler correction. The converter verifies that socket local
+  +X follows camera forward, socket local +Z follows camera up, the derived
+  right axis is orthogonal, and the socket origin matches the camera origin.
+  These checks run on the rest pose and on every baked animation frame; a
+  mismatch aborts that door's FBX export.
 
 Output per door:
 
