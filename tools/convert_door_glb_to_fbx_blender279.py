@@ -355,6 +355,11 @@ def export_one(glb_path, output_root):
         scene, arm_obj, nodes, bone_names, camera_obj, socket_name, frame_range
     )
 
+    # Capture camera names/IDs before deleting the imported source objects.
+    metadata = camera_metadata(
+        document, camera_obj, camera_bone_name, socket_name
+    )
+
     # Keep source actions alive until baking is complete, then remove their
     # source objects so the FBX contains only one armature and its skinned mesh.
     for source in nodes:
@@ -401,9 +406,6 @@ def export_one(glb_path, output_root):
         use_default_take=True
     )
 
-    metadata = camera_metadata(
-        document, camera_obj, camera_bone_name, socket_name
-    )
     metadata["source_glb"] = os.path.abspath(glb_path)
     metadata["fbx"] = os.path.abspath(fbx_path)
     metadata["animation"] = "OpenDoor" if action is not None else None
