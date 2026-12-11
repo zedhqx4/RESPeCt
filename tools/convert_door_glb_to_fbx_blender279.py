@@ -193,17 +193,34 @@ def find_camera_object(objects):
             "Expected exactly one imported GLB camera object; found %d" % len(cameras)
         )
     camera = cameras[0]
-    if "GameCamera" not in camera.name:
+    if camera.name != "GameCamera":
         raise RuntimeError("Imported camera is not GameCamera: " + camera.name)
-    if camera.parent is None or "CameraRig" not in camera.parent.name:
+    if camera.parent is None or camera.parent.name != "CameraRig":
         raise RuntimeError(
-            "GameCamera must remain parented to CameraRig; got parent %r" %
+            "GameCamera must be parented to the source camera coordinate bone "
+            "'CameraRig'; got parent %r" %
             (camera.parent.name if camera.parent else None)
         )
     return camera
 
 
-def build_armature(scene, nodes, camera_obj, door_id):
+def find_camera_socket_object(objects, camera_obj):
+    sockets = [obj for obj in objects if obj.name == "CameraComponentSocket"]
+    if len(sockets) != 1:
+        raise RuntimeError(
+            "Expected exactly one GLB CameraComponentSocket node; found %d" %
+            len(sockets)
+        )
+    socket = sockets[0]
+    if socket.parent != camera_obj:
+        raise RuntimeError("CameraComponentSocket must be a direct child of GameCamera")
+    validate_camera_socket_axes(
+        camera_obj.matrix_world, socket.matrix_world, "imported GLB rest pose"
+    )
+    return socket
+
+
+def build_armature(scene, nodes, camera_obj, socket_obj, door_id):
     arm_data = bpy.data.armatures.new(door_id + "_Skeleton")
     arm_obj = bpy.data.objects.new(door_id + "_Armature", arm_data)
     scene.objects.link(arm_obj)
@@ -234,18 +251,15 @@ def build_armature(scene, nodes, camera_obj, door_id):
             edit_bones[source.name].use_connect = False
 
     camera_bone_name = bone_names[camera_obj.name]
-    socket_name = unique_bone_name("CameraComponentSocket", used_names)
-    socket_bone = arm_data.edit_bones.new(socket_name)
-    socket_bone.parent = edit_bones[camera_obj.name]
-    socket_bone.use_connect = False
-    socket_bone.matrix = camera_socket_world_matrix(camera_obj)
-    socket_bone.length = BONE_LENGTH
-    socket_bone.use_deform = False
+    socket_bone_name = bone_names[socket_obj.name]
+    if edit_bones[socket_obj.name].parent != edit_bones[camera_obj.name]:
+        raise RuntimeError("CameraComponentSocket bone is not parented to GameCamera")
+    edit_bones[socket_obj.name].use_deform = False
 
     bpy.ops.object.mode_set(mode="OBJECT")
     arm_obj.select = False
     scene.update()
-    return arm_obj, bone_names, camera_bone_name, socket_name, ordered
+    return arm_obj, bone_names, camera_bone_name, socket_bone_name, ordered
 
 
 def make_skinned_meshes(scene, nodes, arm_obj, bone_names):
@@ -371,7 +385,7 @@ def animation_frame_range(nodes):
 
 
 def bake_scene_animation(scene, arm_obj, nodes, bone_names, camera_obj,
-                         socket_name, frame_range):
+                         socket_obj, socket_name, frame_range):
     if frame_range is None:
         log("GLB has no imported transform keys; exporting a static skeletal asset.")
         return None
@@ -401,13 +415,16 @@ def bake_scene_animation(scene, arm_obj, nodes, bone_names, camera_obj,
             pose_bone = arm_obj.pose.bones[bone_names[source.name]]
             pose_bone.matrix = source.matrix_world.copy()
 
-        # Re-derive the socket frame from this frame's evaluated camera
-        # transform; this preserves per-door and animated camera orientation.
-        socket_pose.matrix = camera_socket_world_matrix(camera_obj)
+        # The GLB socket node is parented to GameCamera and carries the
+        # explicit UE-to-glTF axis basis. Bake that imported node as-is.
         scene.update()
         validate_camera_socket_axes(
+            camera_obj.matrix_world, socket_obj.matrix_world,
+            "source animation frame %d" % frame
+        )
+        validate_camera_socket_axes(
             camera_obj.matrix_world, socket_pose.matrix,
-            "animation frame %d" % frame
+            "skeletal animation frame %d" % frame
         )
 
         for pose_bone in arm_obj.pose.bones:
@@ -430,7 +447,7 @@ def bake_scene_animation(scene, arm_obj, nodes, bone_names, camera_obj,
     return action
 
 
-def camera_metadata(document, camera_obj, camera_bone_name, socket_name):
+def camera_metadata(document, camera_obj, socket_obj, camera_bone_name, socket_name):
     nodes = document.get("nodes", [])
     camera_index = None
     for index, node in enumerate(nodes):
@@ -457,8 +474,7 @@ def camera_metadata(document, camera_obj, camera_bone_name, socket_name):
         "forward_gltf": extras.get("actualForwardGLTF", [0.0, 0.0, -1.0]),
         "up_gltf": extras.get("actualUpGLTF", [0.0, 1.0, 0.0]),
         "socket_basis_in_camera_local_space": matrix3_rows(
-            camera_obj.matrix_world.inverted() *
-            camera_socket_world_matrix(camera_obj)
+            camera_obj.matrix_world.inverted() * socket_obj.matrix_world
         ),
         "socket_basis_source": (
             "derived from evaluated GameCamera world forward (-Z) and up (+Y); "
@@ -503,8 +519,11 @@ def export_one(glb_path, output_root):
     if not imported:
         raise RuntimeError("glTF importer created no scene objects")
     camera_obj = find_camera_object(imported)
+    socket_obj = find_camera_socket_object(imported, camera_obj)
 
     # Only objects belonging to the GLB scene are present after clear_scene().
+    # GameCamera and CameraComponentSocket are imported GLB nodes and become
+    # bones; no synthetic socket bone or post-import quaternion is introduced.
     nodes = imported
     for obj in nodes:
         if obj.type == "MESH" and obj.data is None:
@@ -526,13 +545,14 @@ def export_one(glb_path, output_root):
             "refusing to export a static FBX without animation."
         )
     arm_obj, bone_names, camera_bone_name, socket_name, ordered = build_armature(
-        scene, nodes, camera_obj, door_id
+        scene, nodes, camera_obj, socket_obj, door_id
     )
     source_mesh_count = sum(1 for obj in nodes if obj.type == "MESH")
     output_meshes = make_skinned_meshes(scene, nodes, arm_obj, bone_names)
     output_meshes = join_skinned_meshes(scene, output_meshes, door_id)
     action = bake_scene_animation(
-        scene, arm_obj, nodes, bone_names, camera_obj, socket_name, frame_range
+        scene, arm_obj, nodes, bone_names, camera_obj, socket_obj,
+        socket_name, frame_range
     )
     validate_built_rig(
         arm_obj, output_meshes, nodes, bone_names,
@@ -541,7 +561,7 @@ def export_one(glb_path, output_root):
 
     # Capture camera names/IDs before deleting the imported source objects.
     metadata = camera_metadata(
-        document, camera_obj, camera_bone_name, socket_name
+        document, camera_obj, socket_obj, camera_bone_name, socket_name
     )
     metadata["skeleton_bone_count"] = len(arm_obj.data.bones)
     metadata["skeleton_bones"] = [bone.name for bone in arm_obj.data.bones]
