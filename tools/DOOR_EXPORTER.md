@@ -156,9 +156,35 @@ data.
 The GLB validator requires exactly one `GameCamera`, checks that its parent is
 the HMD camera coordinate node, and compares its rotated local `-Z` forward
 vector against the transformed FIX LookAt direction (dot product at least
-0.99999). The validator also checks the perspective-camera fields. This is a
-mathematical consistency check; Blender 2.79 and Unreal 4.23 visual/import
+0.99999). The validator also checks the camera up/roll vector and verifies that the
+camera's parent coordinate is driven by the recorded animation track. This is
+a mathematical consistency check; Blender 2.79 and Unreal 4.23 visual/import
 testing remain separate.
+
+### Unreal CameraComponent socket
+
+glTF cameras look along local `-Z`; Unreal `UCameraComponent` looks along local
+`+X` and uses `+Z` as up. The GLB therefore stores a genuine glTF camera child
+named `GameCamera` with its FIX-derived local transform. The node's extras also
+store its **forward and up vectors** in glTF coordinates. A UE importer must
+convert both vectors through the *same basis conversion used for the animated
+coordinate/bone*, then derive the socket rotation from those converted axes
+(for example, with `FRotationMatrix::MakeFromXZ(Forward, Up)`). It must not
+copy the glTF quaternion directly into a `UCameraComponent`, and it must not
+apply the old fixed `Yaw=270°` recipe. That old value belonged to a previous
+manual DOOR_00 setup, not the FIX Camera transform.
+
+The socket is placed on the coordinate/bone identified by
+`ps1CoordinateNodeWordOffset`, not on the door pivot or an arbitrary root.
+Its parent must inherit `animationTrackIndex`; the camera's own transform is
+local to that parent. The importer can attach the UE camera component to the
+generated `GameCamera` socket with identity relative transform after the
+socket transform has been derived in UE coordinates.
+
+This repository change generates and validates the source-correct glTF camera
+node and all data needed to create that UE socket. It does **not** yet include
+the Unreal Editor importer or create a native `USkeletalMeshSocket` asset;
+that remains a separate plugin implementation/testing task.
 
 **Rebuild existing exports:** previously generated `animation.json` files do
 not include the FIX Camera pointer data. Re-run `export_door_assets.py` from
