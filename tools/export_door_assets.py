@@ -665,11 +665,15 @@ def parse_door_camera(hmd: bytes, sections: list[list[int]],
         raise ValueError("HMD has no complete FIX Camera pointer section 2")
     if len(sections[0]) < 4:
         raise ValueError("HMD is missing the coordinate-list base pointer")
+    # The category-7 unit scan is useful corroborating metadata, but it is
+    # not a reliable gate for the camera record: some valid DOORANM HMDs expose
+    # the FIX camera through pointer section 2 without those driver words being
+    # visible in the model-block root chains. Validate the actual camera
+    # parameter pointer, coordinate pointer, and unique animation-track link
+    # below; record unit-scan results instead of rejecting the whole door.
     unit_types = find_door_hmd_unit_types(hmd)
-    if DOOR_FIX_CAMERA_DRIVER not in unit_types:
-        raise ValueError("HMD is missing category-7 FIX Camera driver 0x07020100")
-    if DOOR_PROJECTION_DRIVER not in unit_types:
-        raise ValueError("HMD is missing category-7 projection driver 0x07000100")
+    fix_camera_driver_found = DOOR_FIX_CAMERA_DRIVER in unit_types
+    projection_driver_found = DOOR_PROJECTION_DRIVER in unit_types
 
     params_at, camera_record_at = sections[2][:2]
     if params_at < 0 or params_at + 32 > len(hmd):
@@ -711,6 +715,9 @@ def parse_door_camera(hmd: bytes, sections: list[list[int]],
         "projection_driver_type": f"0x{DOOR_PROJECTION_DRIVER:08X}",
         "driver_unit_types": [f"0x{value:08X}" for value in sorted(unit_types)
                               if (value & 0xFF000000) == 0x07000000],
+        "fix_camera_driver_found_in_unit_chains": fix_camera_driver_found,
+        "projection_driver_found_in_unit_chains": projection_driver_found,
+        "driver_unit_scan_is_advisory": True,
         "camera_parameter_offset": params_at,
         "camera_coordinate_record_offset": camera_record_at,
         "coordinate_list_base": coordinate_base,
