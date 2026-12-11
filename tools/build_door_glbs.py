@@ -24,7 +24,7 @@ def main():
            if a.door else sorted(x.name[5:] for x in root.glob("DOOR_*") if x.is_dir()))
     report = {
         "doors_requested": len(ids), "doors_built": 0, "errors": [], "doors": [],
-        "qa_policy": "Every GLB must contain surface triangles matching the manifest, exactly one OpenDoor clip, exactly one FIX GameCamera child on the correct animated coordinate node, a forward-vector alignment of at least 0.99999, no non-triangle primitives, and no vertex-cloud fallback.",
+        "qa_policy": "Every GLB must contain surface triangles matching the manifest, one OpenDoor clip, one GameCamera under CameraRig, semantic names for all rig/geometry nodes, source HMD IDs retained in extras, no non-triangle primitives, and no vertex-cloud fallback.",
         "animation_policy": "One independent GLB entity per DOOR_XX HMD entry. All its component tracks are synchronized in one OpenDoor clip; separate HMD entries are never merged.",
         "uv_policy": "Convert OBJ V to glTF T once using T=1-V.",
     }
@@ -65,6 +65,10 @@ def main():
                 "camera_parent_coordinate_node": validation["camera_parent_coordinate_node"],
                 "camera_parent_coordinate_word_offset": validation["camera_parent_coordinate_word_offset"],
                 "camera_forward_alignment_dot": validation["camera_forward_alignment_dot"],
+                "camera_up_alignment_dot": validation["camera_up_alignment_dot"],
+                "camera_track_index": validation["camera_track_index"],
+                "named_coordinate_nodes": validation["named_coordinate_nodes"],
+                "semantic_node_names": validation["semantic_node_names"],
                 "point_cloud_fallback": False,
                 "sha256": validation["sha256"],
             }
