@@ -109,7 +109,7 @@ def validate_camera_socket_axes(camera_matrix, socket_matrix, label):
 
 
 def validate_socket_basis(socket_matrix, label):
-    """Validate a calibrated UE camera frame without forcing it to match GameCamera."""
+    """Check socket orthonormality; source direction is checked separately."""
     basis = socket_matrix.to_3x3()
     axes = [
         basis * Vector((1.0, 0.0, 0.0)),
@@ -572,16 +572,13 @@ def camera_metadata(document, camera_obj, socket_obj, camera_bone_name, socket_n
         "camera_parent_bone": parent_name,
         "camera_component_socket_bone": socket_name,
         "camera_component_socket_parent_bone": socket_obj.parent.name,
-        "camera_component_socket_space": "DoorAssetRoot; independent per-door calibrated transform",
+        "camera_component_socket_space": "DoorAssetRoot; source GameCamera world axes mapped into UE component axes",
         "camera_component_socket_metadata": dict(socket_extras),
-        "camera_component_socket_calibration_applied": bool(
-            socket_extras.get("manualCalibrationApplied", False)
+        "camera_component_socket_source_axes_preserved": bool(
+            socket_extras.get("sourceCameraAxesPreserved", False)
         ),
-        "camera_component_socket_calibration_degrees": socket_extras.get(
-            "calibrationAngleDegrees"
-        ),
-        "camera_component_socket_target_world": socket_extras.get(
-            "calibrationTargetWorld"
+        "camera_component_socket_centroid_targeting_used": bool(
+            socket_extras.get("centroidTargetingUsed", False)
         ),
         "camera_component_socket_parent_bone": socket_obj.parent.name,
         "camera_component_socket_local_rotation_required": [0.0, 0.0, 0.0],
@@ -593,14 +590,14 @@ def camera_metadata(document, camera_obj, socket_obj, camera_bone_name, socket_n
             camera_obj.matrix_world.inverted() * socket_obj.matrix_world
         ),
         "socket_basis_source": (
-            "per-door calibrated CameraComponentSocket GLB node; use the "
-            "imported bone transform as-is and attach CameraComponent with "
-            "identity relative rotation"
+            "source GameCamera world axes mapped to UE X-forward/Z-up; no "
+            "aim-at or per-door rotation correction; attach CameraComponent "
+            "with identity relative rotation"
         ),
         "socket_axis_mapping": {
             "unreal_camera_forward_plus_x": "GLB camera forward",
             "unreal_camera_up_plus_z": "GLB camera up",
-            "unreal_camera_right_plus_y": "negative GLB camera right"
+            "unreal_camera_right_plus_y": "UE +Z up cross UE +X forward"
         },
         "attach_camera_component_with_identity_relative_transform": True,
         "fixed_yaw_correction": False
