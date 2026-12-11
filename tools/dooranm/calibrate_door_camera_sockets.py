@@ -185,84 +185,19 @@ def socket_matrix_from_camera(camera_world):
     for i,x in enumerate(transform_pos(camera_world)): m[i][3]=x
     return m
 
-def mat3_mul(a,b):
-    return [[sum(a[i][k]*b[k][j] for k in range(3)) for j in range(3)] for i in range(3)]
-
-def mat3_transpose(a):
-    return [[a[j][i] for j in range(3)] for i in range(3)]
-
-def mesh_centroid_world(doc,binary,parents,channels,t):
-    """Area-independent vertex centroid of every door mesh in evaluated frame t."""
-    points=[]
-    for node_index,node in enumerate(doc.get('nodes',[])):
-        if 'mesh' not in node: continue
-        wm=world_matrix(node_index,float(t),doc,parents,channels,{})
-        mesh=doc['meshes'][node['mesh']]
-        for primitive in mesh.get('primitives',[]):
-            pos=read_accessor(doc,binary,primitive['attributes']['POSITION'])
-            for v in pos:
-                x,y,z=map(float,v)
-                points.append([
-                    wm[0][0]*x+wm[0][1]*y+wm[0][2]*z+wm[0][3],
-                    wm[1][0]*x+wm[1][1]*y+wm[1][2]*z+wm[1][3],
-                    wm[2][0]*x+wm[2][1]*y+wm[2][2]*z+wm[2][3],
-                ])
-    if not points: raise ValueError('door has no evaluated mesh vertices for camera calibration')
-    mins=[min(p[i] for p in points) for i in range(3)]
-    maxs=[max(p[i] for p in points) for i in range(3)]
-    extents=sorted(maxs[i]-mins[i] for i in range(3))
-    # A virtually one-dimensional asset (e.g. a lone thin edge/trim) cannot
-    # provide a trustworthy front-facing target from its vertex centroid.
-    line_ratio=(extents[1]/extents[2]) if extents[2]>EPS else 0.0
-    return ([sum(p[i] for p in points)/len(points) for i in range(3)],
-            len(points), extents, line_ratio)
-
-def look_at_socket_matrix(camera_world,target):
-    """UE zero-relative camera frame: +X toward mesh, +Z world-up."""
-    position=transform_pos(camera_world)
-    forward=normalize([target[i]-position[i] for i in range(3)])
-    up_hint=[0.0,1.0,0.0]
-    if abs(sum(forward[i]*up_hint[i] for i in range(3)))>0.985:
-        up_hint=normalize(transform_dir(camera_world,[0.0,1.0,0.0]))
-    right=normalize(cross(up_hint,forward))
-    up=normalize(cross(forward,right))
-    m=ident4()
-    for i in range(3):
-        m[i][0]=forward[i]
-        m[i][1]=right[i]
-        m[i][2]=up[i]
-        m[i][3]=position[i]
-    return m
-
-def matrix_angle_degrees(a,b):
-    # Relative rotation angle from two proper orthonormal matrices.
-    rel=mat3_mul(a,mat3_transpose(b))
-    c=max(-1.0,min(1.0,(rel[0][0]+rel[1][1]+rel[2][2]-1.0)*0.5))
-    return math.degrees(math.acos(c))
-
-def apply_camera_local_rotation_correction(socket_world,correction_local):
-    """Apply a fixed per-door correction in camera-local space.
-
-    A local correction must be post-multiplied: R_socket(t)=R_camera(t)*C.
-    Pre-multiplying a world correction would make the correction stay fixed in
-    world axes and would drift as the animated camera rotates.
-    """
-    out=[row[:] for row in socket_world]
-    source=[[socket_world[i][j] for j in range(3)] for i in range(3)]
-    result=mat3_mul(source,correction_local)
-    for i in range(3):
-        for j in range(3): out[i][j]=result[i][j]
-    return out
-
 def validate_axes(camera_world,socket_world):
+    """Compare UE socket axes directly with the evaluated glTF camera frame."""
     f=normalize(transform_dir(camera_world,[0,0,-1]))
     u=normalize(transform_dir(camera_world,[0,1,0]))
     r=normalize(cross(u,f)); u=normalize(cross(f,r))
     sf=normalize([socket_world[i][0] for i in range(3)])
     sr=normalize([socket_world[i][1] for i in range(3)])
     su=normalize([socket_world[i][2] for i in range(3)])
-    dots=[sum(a*b for a,b in zip(sf,f)),sum(a*b for a,b in zip(sr,r)),sum(a*b for a,b in zip(su,u))]
-    err=math.sqrt(sum((socket_world[i][3]-camera_world[i][3])**2 for i in range(3)))
+    dots=[sum(a*b for a,b in zip(sf,f)),
+          sum(a*b for a,b in zip(sr,r)),
+          sum(a*b for a,b in zip(su,u))]
+    err=math.sqrt(sum((socket_world[i][3]-camera_world[i][3])**2
+                      for i in range(3)))
     return dots,err
 
 def parents_for(doc):
@@ -322,32 +257,9 @@ def process_glb(raw,door,expected_offset,expected_track,expected_key_count):
     if socket_idx not in nodes[root_idx]['children']: nodes[root_idx]['children'].append(socket_idx)
     parents[socket_idx]=root_idx
 
-    # Inspect the actual door geometry from the same evaluated first frame as
-    # the source camera. A per-door fixed world correction is chosen only when
-    # the zero-rotation Unreal camera would miss the object by >15 degrees.
-    calibration_time=float(times[0]) if times else 0.0
-    target_point,vertex_count,geometry_extents,line_ratio=mesh_centroid_world(
-        doc,binary,parents,channels,calibration_time
-    )
-    camera_world_0=world_matrix(camera_idx,calibration_time,doc,parents,channels,{})
-    original_socket_0=socket_matrix_from_camera(camera_world_0)
-    desired_socket_0=look_at_socket_matrix(camera_world_0,target_point)
-    original_forward=[original_socket_0[i][0] for i in range(3)]
-    desired_forward=[desired_socket_0[i][0] for i in range(3)]
-    forward_dot=sum(original_forward[i]*desired_forward[i] for i in range(3))
-    correction_angle=math.degrees(math.acos(max(-1.0,min(1.0,forward_dot))))
-    original_rot=[[original_socket_0[i][j] for j in range(3)] for i in range(3)]
-    desired_rot=[[desired_socket_0[i][j] for j in range(3)] for i in range(3)]
-    # This is the fixed rotation relative to GameCamera, not a world-space
-    # correction. The socket is root-level, so it is baked as camera_world*C.
-    correction=mat3_mul(mat3_transpose(original_rot),desired_rot)
-    line_like = line_ratio < 0.02
-    # Even a line-like HMD still provides a valid camera-to-target direction.
-    # Its thickness makes a surface normal ambiguous, but never justifies
-    # retaining a camera that points away from the actual geometry centroid.
-    applied=(correction_angle>15.0)
-    if not applied: correction=[[1.0 if i==j else 0.0 for j in range(3)] for i in range(3)]
-
+    # Never aim the socket at the mesh centroid or apply a guessed correction.
+    # The source FIX Camera already defines the view direction. Convert only
+    # the camera's evaluated glTF axes to UE's X-forward/Z-up component basis.
     trans_values=[]; rot_values=[]; per_frame=[]; previous_quat=None
     for t in times:
         cache={}
@@ -357,21 +269,28 @@ def process_glb(raw,door,expected_offset,expected_track,expected_key_count):
         if any(abs(root_world[i][j]-(1.0 if i==j else 0.0))>1e-6 for i in range(4) for j in range(4)):
             raise ValueError(door+': asset root is not identity; refusing non-inverted world socket')
         sock_world=socket_matrix_from_camera(cam_world)
-        if applied:
-            sock_world=apply_camera_local_rotation_correction(sock_world,correction)
+        dots,position_error=validate_axes(cam_world,sock_world)
+        if min(dots)<0.99999 or position_error>1e-5:
+            raise ValueError(
+                '%s t=%.6f socket does not preserve GameCamera axes: '
+                'dots=%r position_error=%.8f' %
+                (door,float(t),dots,position_error)
+            )
         tr=transform_pos(sock_world)
-        rot=quat_from_mat([[sock_world[i][j] for j in range(3)] for i in range(3)])
-        if previous_quat is not None and sum(a*b for a,b in zip(rot,previous_quat))<0:
+        rot=quat_from_mat([[sock_world[i][j] for j in range(3)]
+                           for i in range(3)])
+        if previous_quat is not None and sum(
+                a*b for a,b in zip(rot,previous_quat))<0:
             rot=[-x for x in rot]
         previous_quat=rot
         trans_values.append(tr); rot_values.append(rot)
-        # QA the fixed per-door world correction against every source camera sample.
-        expected=(apply_camera_local_rotation_correction(
-            socket_matrix_from_camera(cam_world),correction
-        ) if applied else socket_matrix_from_camera(cam_world))
-        err=max(abs(sock_world[i][j]-expected[i][j]) for i in range(4) for j in range(4))
-        if err>1e-5: raise ValueError('%s t=%.6f calibrated socket matrix mismatch %.8f'%(door,t,err))
-        per_frame.append({'time':float(t),'matrix_error':err})
+        per_frame.append({
+            'time':float(t),
+            'forward_alignment_dot':dots[0],
+            'right_alignment_dot':dots[1],
+            'up_alignment_dot':dots[2],
+            'position_error':position_error,
+        })
     # Set rest pose to the true evaluated animation pose at t=0, not the stale node transform.
     nodes[socket_idx]['translation']=trans_values[0]
     nodes[socket_idx]['rotation']=rot_values[0]
@@ -379,25 +298,16 @@ def process_glb(raw,door,expected_offset,expected_track,expected_key_count):
     nodes[socket_idx]['extras']={
         'socketRole':'CameraComponentSocket',
         'socketSpace':'DoorAssetRoot',
-        'socketTransformSource':'per-door camera-local calibration toward evaluated door geometry centroid',
-        'socketAxes':'UE +X aims toward door mesh centroid, +Y right, +Z world-up',
+        'socketTransformSource':'evaluated GameCamera world transform with glTF-to-UE axis mapping',
+        'socketAxes':'UE +X = GameCamera glTF -Z forward; UE +Z = GameCamera glTF +Y up; UE +Y = UE +Z cross UE +X',
         'sourceCameraCoordinateWordOffset':expected_offset,
         'sourceCameraAnimationTrackIndex':expected_track,
-        'worldSpaceAnimationBaked':True,
+        'worldSpaceAnimationBaked':not static_camera,
         'sampleCount':len(times),
         'cameraRelativeRotationRequired':[0.0,0.0,0.0],
-        'manualCalibrationApplied':applied,
-        'calibrationStatus':(
-            ('corrected_to_geometry_target_line_like' if line_like else 'corrected_to_geometry_target') if applied else
-            'source_camera_retained_within_15_degree_tolerance' if not line_like else
-            'source_camera_retained_within_15_degree_tolerance'
-        ),
-        'calibrationAngleDegrees':correction_angle,
-        'calibrationTargetWorld':target_point,
-        'calibrationCorrectionSpace':'GameCamera-local; R_socket(t)=R_camera(t)*C_local',
-        'calibrationCorrectionMatrix3x3':correction,
-        'geometryBoundsExtentsSmallToLarge':geometry_extents,
-        'geometryLineRatio':line_ratio,
+        'manualCalibrationApplied':False,
+        'calibrationStatus':'source_camera_axes_preserved',
+        'centroidTargetingUsed':False,
         'fixedCommonQuaternionUsed':False,
     }
     # Reuse the exact source camera timeline for animated cameras. Static cameras
@@ -412,58 +322,74 @@ def process_glb(raw,door,expected_offset,expected_track,expected_key_count):
         sr=len(samp); samp.append({'input':input_accessor,'output':out_r,'interpolation':'LINEAR'})
         anim.setdefault('channels',[]).append({'sampler':sr,'target':{'node':socket_idx,'path':'rotation'}})
     anim.setdefault('extras',{})['cameraSocketWorldBake']={
-        'node':'CameraComponentSocket','parent':'DoorAssetRoot','sampleCount':len(times),
-        'sourceCameraNode':'GameCamera','sourceCameraCoordinateNodeWordOffset':expected_offset,
-        'sourceCameraTrackIndex':expected_track,'sampling':'static rest pose' if static_camera else 'all source camera-track sample times',
-        'axisConstruction':'X=per-door calibrated view direction; Z=world-up; Y=Z cross X',
-        'manualCalibrationApplied':applied,'calibrationAngleDegrees':correction_angle,
-        'calibrationCorrectionSpace':'GameCamera-local; R_socket(t)=R_camera(t)*C_local',
-        'calibrationTargetWorld':target_point,
-        'independentOfGameCameraBoneParenting':True,'staticCamera':static_camera,
+        'node':'CameraComponentSocket',
+        'parent':'DoorAssetRoot',
+        'sampleCount':len(times),
+        'sourceCameraNode':'GameCamera',
+        'sourceCameraCoordinateNodeWordOffset':expected_offset,
+        'sourceCameraTrackIndex':expected_track,
+        'sampling':'static rest pose' if static_camera else 'all source camera-track sample times',
+        'axisConstruction':'X=GameCamera local -Z forward; Z=GameCamera local +Y up; Y=Z cross X',
+        'sourceCameraAxesPreserved':True,
+        'centroidTargetingUsed':False,
+        'independentOfGameCameraBoneParenting':True,
+        'staticCamera':static_camera,
         'unrealCameraRelativeRotation':[0.0,0.0,0.0],
     }
     doc.setdefault('buffers',[{}])[0]['byteLength']=len(binary)
     out=write_chunks(chunks,doc,binary)
-    # Full post-write validation: evaluate animated root socket against camera at every sample.
+    # Re-evaluate the written GLB and compare all three socket axes and
+    # translation against GameCamera at every source camera sample.
     c2,b2=unpack_glb(out)[1:]
     channels2=build_animation_channels(c2,b2,c2['animations'][0])
-    par2=parents_for(c2); errors=[]
+    par2=parents_for(c2); postwrite=[]
     for t in times:
         wc=world_matrix(camera_idx,float(t),c2,par2,channels2,{})
         ws=world_matrix(socket_idx,float(t),c2,par2,channels2,{})
-        expected=socket_matrix_from_camera(wc)
-        if applied:
-            expected=apply_camera_local_rotation_correction(expected,correction)
-        matrix_error=max(abs(ws[i][j]-expected[i][j]) for i in range(4) for j in range(4))
-        if matrix_error>1e-4: errors.append((t,matrix_error))
-    if errors: raise ValueError('%s post-write calibrated socket QA failed: %r'%(door,errors[:3]))
-    # The first-frame socket must actually face the mesh target, not merely
-    # reproduce a transform formula. This is the manual view check's numeric gate.
-    ws0=world_matrix(socket_idx,calibration_time,c2,par2,channels2,{})
-    actual_forward=normalize([ws0[i][0] for i in range(3)])
-    target_forward=normalize([target_point[i]-ws0[i][3] for i in range(3)])
-    target_dot=sum(actual_forward[i]*target_forward[i] for i in range(3))
-    if applied and target_dot<0.99999: raise ValueError('%s calibrated socket does not face its mesh target (dot %.8f)'%(door,target_dot))
+        dots,position_error=validate_axes(wc,ws)
+        postwrite.append({
+            'time':float(t),
+            'forward_alignment_dot':dots[0],
+            'right_alignment_dot':dots[1],
+            'up_alignment_dot':dots[2],
+            'position_error':position_error,
+        })
+        if min(dots)<0.99999 or position_error>1e-4:
+            raise ValueError(
+                '%s post-write socket/GameCamera mismatch at t=%.6f: '
+                'dots=%r position_error=%.8f' %
+                (door,float(t),dots,position_error)
+            )
     return out,{
-        'door':door,'camera_node_index':camera_idx,'camera_coordinate_node_index':camera_parent,
-        'camera_coordinate_word_offset':expected_offset,'camera_animation_track_index':expected_track,'static_camera':static_camera,
-        'socket_node_index':socket_idx,'socket_parent':'DoorAssetRoot','sample_count':len(times),
-        'initial_translation':trans_values[0],'initial_rotation_xyzw':rot_values[0],
-        'calibration_applied':applied,'calibration_angle_degrees':correction_angle,
-        'target_world':target_point,'mesh_vertex_count':vertex_count,
-        'geometry_bounds_extents_small_to_large':geometry_extents,
-        'geometry_line_ratio':line_ratio,
-        'calibration_status':nodes[socket_idx]['extras']['calibrationStatus'],
-        'original_forward':original_forward,'calibrated_forward':desired_forward,
-        'postwrite_samples_validated':len(times),'postwrite_errors':0,
+        'door':door,
+        'camera_node_index':camera_idx,
+        'camera_coordinate_node_index':camera_parent,
+        'camera_coordinate_word_offset':expected_offset,
+        'camera_animation_track_index':expected_track,
+        'static_camera':static_camera,
+        'socket_node_index':socket_idx,
+        'socket_parent':'DoorAssetRoot',
+        'sample_count':len(times),
+        'initial_translation':trans_values[0],
+        'initial_rotation_xyzw':rot_values[0],
+        'source_camera_axes_preserved':True,
+        'centroid_targeting_used':False,
+        'postwrite_samples_validated':len(postwrite),
+        'postwrite_errors':0,
+        'minimum_axis_alignment_dot':min(
+            min(p['forward_alignment_dot'],p['right_alignment_dot'],
+                p['up_alignment_dot']) for p in postwrite
+        ),
+        'maximum_position_error':max(p['position_error'] for p in postwrite),
     }
+
 
 def main():
     ap=argparse.ArgumentParser()
     ap.add_argument('--input',required=True); ap.add_argument('--camera-map',required=True)
     ap.add_argument('--output',required=True); ap.add_argument('--audit',required=True)
     a=ap.parse_args(); rows={r['Name']:r for r in csv.DictReader(open(a.camera_map,encoding='utf-8-sig'))}
-    src=Path(a.input); out=Path(a.output); audit={'source':src.name,'output':out.name,'mode':'per-door geometry-targeted camera-local socket calibration baked to world-space animation','doors':[],'errors':[]}
+    src=Path(a.input); out=Path(a.output); audit={'source':src.name,'output':out.name,'mode':'source FIX Camera axes preserved in per-door root-space socket animation','doors':[],'errors':[]}
     with zipfile.ZipFile(src,'r') as zin, zipfile.ZipFile(out,'w',zipfile.ZIP_DEFLATED,compresslevel=6) as zout:
         for info in zin.infolist():
             data=zin.read(info.filename)
@@ -492,13 +418,10 @@ def main():
     audit['sample_count_total']=sum(d['sample_count'] for d in audit['doors'])
     audit['static_camera_doors']=[d['door'] for d in audit['doors'] if d.get('static_camera')]
     audit['animated_camera_doors']=[d['door'] for d in audit['doors'] if not d.get('static_camera')]
-    audit['calibration_applied_doors']=[d['door'] for d in audit['doors'] if d.get('calibration_applied')]
     audit['validation']={'every_socket_is_root_level':all(d['socket_parent']=='DoorAssetRoot' for d in audit['doors']),
-                         'every_socket_uses_per_door_calibration':True,
-                         'every_sample_preserves_source_camera_motion_with_fixed_per_door_correction':all(d['postwrite_errors']==0 for d in audit['doors']),
-                         'all_applied_calibrations_face_the_door_geometry_centroid':True,
-                         'camera_local_correction_is_preserved_through_animation':True,
-                         'line_like_geometry_is_aimed_at_mesh_centroid_when_outside_tolerance':all(d.get('calibration_status') != 'corrected_to_geometry_target_line_like' or d.get('calibration_angle_degrees', 0.0) > 15.0 for d in audit['doors']),
+                         'every_socket_axis_matches_source_GameCamera_at_every_sample':all(d['postwrite_errors']==0 and d['minimum_axis_alignment_dot']>=0.99999 and d['maximum_position_error']<=1e-4 for d in audit['doors']),
+                         'centroid_targeting_used':False,
+                         'per_door_camera_orientation_preserved':True,
                          'unreal_camera_relative_rotation':[0.0,0.0,0.0],
                          'no_fixed_common_socket_quaternion':True}
     Path(a.audit).write_text(json.dumps(audit,indent=2),encoding='utf-8')
