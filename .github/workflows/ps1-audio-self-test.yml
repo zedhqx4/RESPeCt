@@ -1,0 +1,25 @@
+name: PS1 audio extractor self-test
+
+on:
+  push:
+    branches:
+      - fix/blender-door-rig-v1.1.1
+    paths:
+      - tools/extract_ps1_audio.py
+      - .github/workflows/ps1-audio-self-test.yml
+  workflow_dispatch:
+
+jobs:
+  self-test:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+      - name: Compile extractor
+        run: python -m py_compile tools/extract_ps1_audio.py
+      - name: Run synthetic PS1 bank extraction
+        run: python tools/extract_ps1_audio.py --self-test
