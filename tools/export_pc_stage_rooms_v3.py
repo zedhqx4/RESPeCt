@@ -527,14 +527,31 @@ def export_pc_room(
 
     # Usage is metadata, not a filter for preservation: even unrecognized or
     # currently unused room files remain available for later format analysis.
+    selected_pool_resource_ids = set(pool_session.selected_resources)
+    selected_pool_paths = {
+        resource_id.rsplit("|", 1)[0]
+        for resource_id in selected_pool_resource_ids
+    }
+    try:
+        input_prefix_in_pool = input_root.resolve().relative_to(
+            texture_pool.resource_root
+        ).as_posix()
+    except ValueError:
+        input_prefix_in_pool = ""
+
     for record in room_resource_inventory:
         relative = record["file"]
         path = input_root / Path(relative)
         owner_prefix = source_key(path, input_root)
+        pool_relative = (
+            (Path(input_prefix_in_pool) / relative).as_posix()
+            if input_prefix_in_pool else relative
+        )
         record["used_by_room"] = (
             owner_prefix in used_owners or
             any(owner.startswith(owner_prefix + "__") for owner in used_owners) or
-            ("PCVRAM__" + owner_prefix) in used_owners
+            ("PCVRAM__" + owner_prefix) in used_owners or
+            pool_relative in selected_pool_paths
         )
         archived = next(
             (item for item in archived_source_files if item["file"] == relative),
@@ -544,7 +561,7 @@ def export_pc_room(
             record["copied_to"] = archived["copied_to"]
 
     manifest.update({
-        "exporter_version": "2",
+        "exporter_version": "3",
         "texture_resolution_audit": {
             "file": "texture_resolution_audit.json",
             "policy": global_texture_audit["policy"],
@@ -603,13 +620,14 @@ def export_pc_room(
         ],
         "game_pool_sources_used": [
             {
-                "source": source.filename,
-                "kind": source.kind,
-                "images_in_source": len(source.images),
+                "resource_id": resource.resource_id,
+                "source": resource.relative_path,
+                "kind": resource.kind,
+                "image_records": len(resource.images),
+                "size_bytes": resource.size_bytes,
             }
-            for source in all_texture_sources
-            if source.filename in used_owners and
-               source.filename.startswith("GAMEPOOL_")
+            for resource in texture_pool.resources
+            if resource.resource_id in selected_pool_resource_ids
         ],
         "textures": {
             **manifest["textures"],
@@ -700,7 +718,7 @@ def main(argv: Optional[list[str]] = None) -> int:
     )
     parser.add_argument(
         "--resource-root", type=Path, default=None,
-        help="Whole-game resource root for the lazy texture pool (default: stage_root parent, usually PSX_DATA)",
+        help="Whole-game resource root for the lazy texture pool (default: PCDELETE when stage_root is PSX_DATA/stage)",
     )
     parser.add_argument("--rotation-x", type=int, default=180)
     parser.add_argument(
@@ -714,7 +732,11 @@ def main(argv: Optional[list[str]] = None) -> int:
         resource_root = (
             args.resource_root.resolve()
             if args.resource_root is not None
-            else root.parent
+            else (
+                root.parent.parent
+                if root.parent.name.upper() == "PSX_DATA"
+                else root.parent
+            )
         )
         args.output.mkdir(parents=True, exist_ok=True)
 
