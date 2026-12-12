@@ -452,12 +452,15 @@ def parse_tim_container(data: bytes, scan_fallback: bool = True) -> list[ImageEn
     if len(data) < 8:
         return []
 
-    # Fast path for a standalone TIM. If the header is a false positive, keep
-    # searching instead of returning early: wrappers can begin with unrelated data.
+    # Fast path for a standalone TIM. If bytes follow the first valid block,
+    # keep scanning: wrappers may concatenate multiple TIMs without an index.
     if u32(data, 0) == 0x10:
         try:
-            entry, _end = parse_tim_image(data, 0, 0)
-            return [entry]
+            entry, standalone_end = parse_tim_image(data, 0, 0)
+            if standalone_end == len(data):
+                return [entry]
+            if not scan_fallback:
+                return [entry]
         except (ValueError, struct.error):
             pass
 
