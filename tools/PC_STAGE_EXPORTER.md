@@ -48,4 +48,4 @@ Output defaults to stage_export_pc, deliberately separate from the PS1 stage_exp
 py tools\tests\pc_stage_exporter_test.py
 ```
 
-The tests cover all-extension recursive room discovery, TIM blocks embedded in BIN and unknown extensions, and stage/room filtering. They use synthetic assets; a full validation still needs to be run against the actual PC PSX_DATA\stage directory.
+The tests cover all-extension recursive room discovery, TIM blocks embedded in BIN and unknown extensions, stage/room filtering, and preservation of every readable room file (including unused BIN/DAT and nested resources). They use synthetic assets; a full validation still needs to be run against the actual PC PSX_DATA\stage directory.
