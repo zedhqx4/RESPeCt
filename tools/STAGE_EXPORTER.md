@@ -1,6 +1,6 @@
 # PS1 stage-room exporter
 
-tools/export_stage_rooms.py exports static room meshes and embedded HMD images from PS1 B/STGBG*.BIN stage archives. It reads segment offsets and CRC32 values from port/src/mods/tables/modfs_pc.h; no PC-version data is needed.
+tools/export_stage_rooms.py exports static room meshes and texture images from PS1 B/STGBG*.BIN stage archives. It reads segment offsets and CRC32 values from port/src/mods/tables/modfs_pc.h. The table includes room-scoped resources such as external TIM.BIN banks as well as HMD files; no PC-version data is needed.
 
 ## Requirements
 
@@ -16,6 +16,14 @@ From the repository root, export every room represented in an archive:
 python3 tools/export_stage_rooms.py /path/to/STGBG7.BIN --output ./stage_export
 ```
 
+To let the exporter locate all stage archives under a mounted or extracted PS1 CD root (for example D:\\), run:
+
+```sh
+python3 tools/export_stage_rooms.py --disc-root "D:\\"
+```
+
+The root scan follows the archive names in `modfs_pc.h`, prefers the exact relative path (such as `B/STGBGD.BIN`), and falls back to a basename only when it is unique. Extracted segments are checked against their table CRC32 values. It does not interpret arbitrary BIN files as textures.
+
 To export only one room:
 
 ```sh
@@ -27,8 +35,9 @@ Each exported room contains:
 - geometry/Room_<room>_textured.obj
 - geometry/Room_<room>_geometry.obj
 - geometry/Room_<room>.mtl
-- textures/<HMD-name>/tex_XX.png
-- raw_hmd/ with the unmodified source HMD segments
+- textures/<source-name>/tex_XX.png from both HMD-embedded images and external TIM banks
+- raw_hmd/ with the unmodified A/B source HMD segments
+- raw_resources/ with recognized external texture-bearing room resources
 - manifest.json with CRC, geometry, texture and skipped-group information
 
 The default transform rotates geometry 180 degrees around X: (x,y,z) -> (x,-y,-z). The default face direction is inward; use --face-direction outward only when outward-facing geometry is required.
@@ -38,11 +47,12 @@ The default transform rotates geometry 180 degrees around X: (x,y,z) -> (x,-y,-z
 - FT4, GT4, FT3 and GT3 polygon records are decoded from their HMD primitive blocks.
 - Quads are split over the shared corner-1/corner-2 diagonal. With HMD corner order q0,q1,q2,q3, the outward pair is q0,q1,q2 and q1,q3,q2. For the common HMD vertex list [0,1,3,2], this yields source-vertex triangles [0,1,3] and [1,2,3].
 - The default inward setting reverses the winding of every generated triangle, including native triangles; UV corners follow their original vertices.
-- Texture lookup is room-wide across sibling A/B HMD files, because a polygon in one HMD can reference an image/CLUT embedded in the other.
+- Texture lookup is room-wide across sibling A/B HMD files and additional room resources. Standard TIM files and count/offset TIM.BIN banks are decoded into image entries and participate in the same CLUT/TPAGE/UV lookup.
+- A TIM.BIN bank may contain a count followed by offsets to individual standard PS1 TIM images; offsets, block dimensions, pixel payloads, CLUT dimensions, and archive segment CRCs are validated before use.
 
 ## Known fidelity limits
 
-The exporter preserves static geometry, per-corner UVs, CLUT/TPAGE texture association and transparent zero-colour texels. It does not yet reconstruct Gouraud vertex colours, PS1 semi-transparency/STP blend modes, lighting, fog, animated textures, or camera transforms. Unknown non-mesh HMD group types are listed in the manifest and skipped rather than guessed.
+The exporter preserves static geometry, per-corner UVs, CLUT/TPAGE texture association and transparent zero-colour texels. It does not yet reconstruct Gouraud vertex colours, PS1 semi-transparency/STP blend modes, lighting, fog, animated textures, or camera transforms. Unknown non-mesh HMD group types are listed in the manifest and skipped rather than guessed. Non-TIM proprietary banks that do not expose standard TIM images remain inventory candidates rather than being decoded speculatively.
 
 ## Missing or unresolved textures
 
