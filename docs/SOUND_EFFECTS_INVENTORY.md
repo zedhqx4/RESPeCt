@@ -28,6 +28,8 @@ El archivo es un conjunto de bancos VAB/SPU. Cada bloque contiene la cabecera VA
 
 - Tamaño del `NOISE.BIN` nativo PS1/USA que espera el extractor de footsteps: **16,625,664 bytes**.
 - El perfil del `NOISE.BIN` de PC guardado por RESPeCt tiene **16,355,328 bytes**; no deben confundirse los dos layouts.
+- Waveform-level catalog: [`tools/NOISE_WAVEFORM_INVENTORY.csv`](../tools/NOISE_WAVEFORM_INVENTORY.csv) lists every one of the **1693 waveform slots** by block and 1-based waveform index, and marks whether one of the current PC SFX tables references it.
+- Current SFX mapping tables reference **546 exact block/waveform pairs**; **1147 slots** are not yet named by those tables. A not-named slot may still contain a copy of a sample stored in another bank.
 - La tabla actual registra **376 bloques presentes**, IDs 0–411, con **1693 slots de waveform** sumados entre bancos. Esos slots incluyen muestras repetidas entre bancos.
 - IDs sin entrada en el catálogo actual, dentro de 0–411: 10, 11, 12, 13, 14, 15, 43, 44, 45, 46, 47, 48, 49, 50, 51, 52, 53, 54, 55, 56, 57, 58, 59, 216, 217, 218, 225, 226, 227, 228, 229, 268, 269, 320, 331, 382.
 - Hay seis bloques presentes fuera de las familias que las tablas de ruta clasifican: 16–19 y 266–267. El inventario los deja deliberadamente como pendientes de investigación.
