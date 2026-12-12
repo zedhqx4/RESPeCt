@@ -101,6 +101,113 @@ class StageExporterTests(unittest.TestCase):
             self.assertEqual(saved_manifest["textures"]["unresolved_polygon_count"], 1)
 
 
+    def test_room_group_scanner_does_not_treat_door_unit_ids_as_room_groups(self):
+        import struct
+
+        data = bytearray(0x400)
+        primitive_base, vertex_base, normal_base = 0x100, 0x180, 0x1A0
+
+        # Correct room directory: one FT4 group.
+        struct.pack_into("<I", data, 0x20, 0x80000001)
+        struct.pack_into("<III", data, 0x24, 0x51, 0x80010000, 0)
+        # Decoy directory: type 0x10 is a door-unit primitive ID, not a room
+        # group ID. When the namespaces were mixed, this false table won
+        # because its count (3) was larger than the real room table (1).
+        struct.pack_into("<I", data, 0x40, 0x80000001)
+        struct.pack_into("<III", data, 0x44, 0x10, 0x80030000, 0)
+
+        # Valid FT4 vertex indices at the primitive record start.
+        for offset, index in zip((14, 18, 20, 22), (0, 1, 2, 3)):
+            struct.pack_into("<H", data, primitive_base + offset, index)
+
+        groups, unsupported = exporter.parse_primitive_groups(
+            bytes(data), [[primitive_base, vertex_base, normal_base]]
+        )
+        self.assertEqual([(g.kind, g.count, g.raw_type & 0xFFFF) for g in groups],
+                         [("FT4", 1, 0x51)])
+        self.assertNotIn(0x10, exporter.ROOM_PRIMITIVES)
+        self.assertIn(0x10, exporter.DOOR_PRIMITIVES)
+
+    def test_ambiguous_texture_match_is_not_ranked_by_image_area(self):
+        def image(index, width_words):
+            return exporter.ImageEntry(
+                index=index, x=874, y=80, w_words=width_words, h=64,
+                pixels_offset=0, clut_x=352, clut_y=482,
+                clut_w=16, clut_h=1, clut_offset=0, has_clut=True,
+                bpp_override=4,
+            )
+
+        poly = exporter.Polygon(
+            "GT4", (0, 1, 2, 3),
+            ((168, 80), (206, 80), (168, 142), (206, 142)),
+            0x7896, 0x000D,
+        )
+        with self.assertRaises(exporter.AmbiguousTextureMatch) as caught:
+            exporter.resolve_polygon_texture(
+                poly, [("0D03_A.HMD", image(0, 10)), ("0D03_B.HMD", image(1, 20))]
+            )
+        self.assertIn("refusing to choose by image area", str(caught.exception))
+        self.assertIn("0D03_A.HMD[0]", str(caught.exception))
+        self.assertIn("0D03_B.HMD[1]", str(caught.exception))
+
+    def test_uv_on_image_width_boundary_is_rejected(self):
+        image = exporter.ImageEntry(
+            index=0, x=874, y=80, w_words=10, h=64,
+            pixels_offset=0, clut_x=352, clut_y=482,
+            clut_w=16, clut_h=1, clut_offset=0, has_clut=True,
+            bpp_override=4,
+        )
+        poly = exporter.Polygon(
+            "GT4", (0, 1, 2, 3),
+            ((168, 80), (208, 80), (168, 142), (208, 142)),
+            0x7896, 0x000D,
+        )
+        with self.assertRaisesRegex(ValueError, "fall outside their image rectangles"):
+            exporter.resolve_polygon_texture(poly, [("ROOM_TIM.BIN", image)])
+
+    def test_ambiguous_local_mapping_is_not_hidden_by_fallback_bank(self):
+        raw = bytes(8192)
+        images = [
+            exporter.ImageEntry(
+                index=0, x=874, y=80, w_words=10, h=64,
+                pixels_offset=256, clut_x=352, clut_y=482,
+                clut_w=16, clut_h=1, clut_offset=64,
+                has_clut=True, bpp_override=4,
+            ),
+            exporter.ImageEntry(
+                index=1, x=874, y=80, w_words=20, h=64,
+                pixels_offset=2048, clut_x=352, clut_y=482,
+                clut_w=16, clut_h=1, clut_offset=1900,
+                has_clut=True, bpp_override=4,
+            ),
+        ]
+        model = exporter.HmdModel(
+            "0903_A.HMD", b"", [], [], [],
+            [(0, 0, 0)] * 4, [],
+            [(exporter.PrimitiveGroup("GT4", 0x55, 1, 0, 36, 0), [
+                exporter.Polygon(
+                    "GT4", (0, 1, 2, 3),
+                    ((168, 80), (206, 80), (168, 142), (206, 142)),
+                    0x7896, 0x000D,
+                )
+            ])],
+        )
+        local = exporter.TextureSource("ROOM_TEXTURES", "TIM", raw, images)
+        fallback_image = exporter.ImageEntry(
+            index=0, x=874, y=80, w_words=10, h=64,
+            pixels_offset=256, clut_x=352, clut_y=482,
+            clut_w=16, clut_h=1, clut_offset=64,
+            has_clut=True, bpp_override=4,
+        )
+        fallback = exporter.TextureSource(
+            "GLOBAL_FALLBACK", "TIM", raw, [fallback_image]
+        )
+
+        unresolved = exporter.resolve_room_textures([model], [local], [fallback])
+        self.assertEqual(len(unresolved), 1)
+        self.assertIsNone(model.polygons_by_group[0][1][0].material_index)
+        self.assertIn("Ambiguous texture mapping", unresolved[0]["reason"])
+
     def test_zero_rgb555_texel_is_transparent(self):
         self.assertEqual(exporter.decode_ps1_color(0), (0, 0, 0, 0))
         self.assertEqual(exporter.decode_ps1_color(0x7FFF)[3], 255)
