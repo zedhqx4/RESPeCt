@@ -1,0 +1,104 @@
+#!/usr/bin/env python3
+"""Tests for the separate PC loose-file stage-room exporter."""
+import importlib.util
+import struct
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+
+TOOLS = Path(__file__).resolve().parents[1]
+if str(TOOLS) not in sys.path:
+    sys.path.insert(0, str(TOOLS))
+
+import export_pc_stage_rooms as pc
+
+
+def make_small_tim():
+    """Build a valid 4-bpp TIM with one CLUT and one 1x1 image."""
+    clut_pixels = bytes(16 * 2)
+    clut = struct.pack("<I4H", 12 + len(clut_pixels), 32, 480, 16, 1) + clut_pixels
+    image_pixels = b"\x01\x00"
+    image = struct.pack("<I4H", 12 + len(image_pixels), 64, 0, 1, 1) + image_pixels
+    return struct.pack("<II", 0x10, 0x08) + clut + image
+
+
+class PCStageExporterTests(unittest.TestCase):
+    def test_room_candidates_include_every_extension_and_nested_file(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            room = root / "STAGE0D" / "0D00"
+            (room / "nested").mkdir(parents=True)
+            names = [
+                "0D00_A.HMD",
+                "CAMERA.BIN",
+                "TEXTURES.DAT",
+                "ODD_RESOURCE.PAK",
+                "NO_EXTENSION",
+                "nested/EXTRA.HMD",
+            ]
+            for name in names:
+                path = room / name
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.write_bytes(b"not a recognized resource")
+
+            found = {
+                path.relative_to(room).as_posix()
+                for path in pc.room_candidates(room)
+            }
+            self.assertEqual(found, set(names))
+
+    def test_tim_is_found_inside_bin_and_unknown_extension(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            room = root / "STAGE0D" / "0D00"
+            room.mkdir(parents=True)
+            tim = make_small_tim()
+
+            for filename in ("RESOURCE.BIN", "MYSTERY.PAK"):
+                path = room / filename
+                path.write_bytes(b"prefix" + tim + b"suffix")
+                sources, record = pc.resource_sources_from_bytes(
+                    path, root / "STAGE0D", path.read_bytes(),
+                    allow_hmd_images=True,
+                )
+                self.assertEqual(len(sources), 1)
+                self.assertEqual(sources[0].kind, "TIM")
+                self.assertEqual(len(sources[0].images), 1)
+                self.assertEqual(record["status"], "recognized")
+                self.assertEqual(record["tim_images"], 1)
+
+    def test_room_discovery_keeps_stage_and_room_boundaries(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            for relative in (
+                "STAGE0D/0D00/0D00_A.HMD",
+                "STAGE0D/0D03/0D03_A.HMD",
+                "STAGE0E/0E00/0E00_A.HMD",
+            ):
+                path = root / relative
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.write_bytes(b"dummy")
+
+            all_rooms = pc.discover_pc_rooms(root)
+            self.assertEqual(
+                [(stage.name, room.name) for stage, room in all_rooms],
+                [("STAGE0D", "0D00"), ("STAGE0D", "0D03"), ("STAGE0E", "0E00")],
+            )
+
+            one_room = pc.discover_pc_rooms(root, room_filter="0D03")
+            self.assertEqual(
+                [(stage.name, room.name) for stage, room in one_room],
+                [("STAGE0D", "0D03")],
+            )
+
+    def test_source_keys_do_not_collapse_extension_variants(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            first = root / "STAGE0D" / "0D00" / "EXTRA.HMD"
+            second = root / "STAGE0D" / "0D00" / "EXTRA.BIN"
+            self.assertNotEqual(pc.source_key(first, root), pc.source_key(second, root))
+
+
+if __name__ == "__main__":
+    unittest.main(verbosity=2)
