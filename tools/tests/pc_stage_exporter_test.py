@@ -158,7 +158,7 @@ class PCStageExporterTests(unittest.TestCase):
                 self.assertEqual(destination.read_bytes(), files[relative])
                 source_key = f"0D03/{relative}"
                 self.assertEqual(by_source[source_key]["category"], "room_resource")
-            self.assertEqual(by_source["0D03_A.HMD"]["category"], "hmd")
+            self.assertEqual(by_source["0D03/0D03_A.HMD"]["category"], "hmd")
 
     def test_source_keys_do_not_collapse_extension_variants(self):
         with tempfile.TemporaryDirectory() as temp:
