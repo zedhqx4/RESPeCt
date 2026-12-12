@@ -492,10 +492,10 @@ def reconstruct_hmd_vram_pages(
                         upload_raw[src_start:src_start + row_size]
                     )
                     written[dest_y][dest_x:dest_x + width_words] = (
-                        b"\\x01" * width_words
+                        b"\x01" * width_words
                     )
                     primary_written[dest_y][dest_x:dest_x + width_words] = (
-                        b"\\x01" * width_words
+                        b"\x01" * width_words
                     )
                     continue
 
