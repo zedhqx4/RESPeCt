@@ -4,7 +4,7 @@ V3 is isolated from `export_pc_stage_rooms.py` and `pc_stage_shared.py`. The V1 
 
 ## Export every room
 
-The input directory is the PC stage tree. By default, the texture pool root is its parent (normally the complete `PCDELETE/PSX_DATA` tree).
+The input directory is the PC stage tree. When its parent is `PSX_DATA`, the default texture pool root is the parent of `PSX_DATA` (normally the complete `PCDELETE` game-data tree), not only the `stage` subfolder.
 
 ```bat
 py tools\export_pc_stage_rooms_v3.py "H:\Games\Resident Evil Survivor\PCDELETE\PSX_DATA\stage" --output "H:\Games\Resident Evil Survivor\extract\stage_export_pc_v3"
@@ -30,7 +30,7 @@ The index stores only:
 
 It does not create PNGs, export all images, or expand every source into a full VRAM page during indexing. Each source file is inspected one at a time to parse resource metadata; its original payload is discarded after indexing. The source file is read again only if its metadata can satisfy a polygon's requested TPAGE, UV bounds and CLUT.
 
-Each indexed file/image bank remains an independent candidate resource. The pool is global for lookup, **not one giant VRAM assembled by mixing every file together**. This distinction is important because different assets can reuse the same VRAM coordinates for different pictures.
+The default resource root is `PCDELETE`, so the index also sees game resources outside `PSX_DATA/stage` (for example common/resource folders) when they exist. Each indexed file/image bank remains an independent candidate resource. The pool is global for lookup, **not one giant VRAM assembled by mixing every file together**. This distinction is important because different assets can reuse the same VRAM coordinates for different pictures.
 
 Pixel data and palette data are indexed independently. A polygon may find the complete pixel region in one resource and the exact CLUT in another resource. V3 tests those source pairs as separate candidates, reconstructs the page using the pixel source and the palette using the CLUT source, then compares the sampled pixels plus palette. It records both paths in the audit and material provenance. It does not assume that pixels and CLUT must be embedded in the same HMD or TIM file.
 
