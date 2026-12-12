@@ -312,7 +312,7 @@ def parse_active_model_blocks(data: bytes, sections: list[list[int]]) -> list[di
                         )
                     polygon_count = (count_word >> 16) & 0x7FFF
                     record_start = primitive_base + word_offset * 4
-                    spec = stage.DOOR_PRIMITIVES.get(raw_type & 0xFFFF)
+                    spec = stage.PRIMITIVES.get(raw_type & 0xFFFF)
                     if polygon_count <= 0:
                         unsupported.append({
                             "block_index": block_index,
@@ -397,7 +397,7 @@ def parse_active_model_blocks(data: bytes, sections: list[list[int]]) -> list[di
 
     for block in result:
         for group in block["groups"]:
-            spec = stage.DOOR_PRIMITIVES[group.raw_type & 0xFFFF]
+            spec = stage.PRIMITIVES[group.raw_type & 0xFFFF]
             for polygon_index in range(group.count):
                 record_at = group.start + polygon_index * group.stride
                 for index_offset in spec["index_offsets"]:
@@ -417,7 +417,7 @@ def parse_door_hmd(filename: str, data: bytes):
     groups = [group for block in model_blocks for group in block["groups"]]
     unsupported = [item for block in model_blocks for item in block["unsupported_groups"]]
     images = stage.parse_hmd_images(data)
-    polygons_by_group, vertices = stage.parse_polygons(data, groups, sections, primitive_specs=stage.DOOR_PRIMITIVES)
+    polygons_by_group, vertices = stage.parse_polygons(data, groups, sections, primitive_specs=stage.PRIMITIVES)
     model = stage.HmdModel(filename, data, sections, groups, unsupported, vertices, images, polygons_by_group)
     model.model_blocks = model_blocks
     model.polygons_by_block = {
