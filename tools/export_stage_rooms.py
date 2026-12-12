@@ -19,10 +19,23 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Optional
 
-# Primitive IDs are the low 16 bits of the HMD group type word.
-# Primitive layouts are keyed by the low 16 bits of the HMD unit type.
-# Door-specific libgs drivers were cross-checked against port/decomp/gs_drivers.c.
-PRIMITIVES = {
+# Stage-room HMDs use the room primitive-group directory. Keep this map
+# limited to the four formats verified for that directory.
+ROOM_PRIMITIVES = {
+    0x51: {"kind": "FT4", "stride": 24, "index_offsets": (14, 18, 20, 22),
+           "uv_offsets": (4, 8, 12, 16), "clut_offset": 6, "tpage_offset": 10},
+    0x55: {"kind": "GT4", "stride": 36, "index_offsets": (26, 30, 32, 34),
+           "uv_offsets": (16, 20, 24, 28), "clut_offset": 18, "tpage_offset": 22},
+    0x4D: {"kind": "GT3", "stride": 28, "index_offsets": (22, 24, 26),
+           "uv_offsets": (12, 16, 20), "clut_offset": 14, "tpage_offset": 18},
+    0x49: {"kind": "FT3", "stride": 20, "index_offsets": (14, 16, 18),
+           "uv_offsets": (4, 8, 12), "clut_offset": 6, "tpage_offset": 10},
+}
+
+# Door HMDs use category-0 descriptors inside per-model unit chains. Their
+# primitive IDs share the PS1 libgs family but are NOT room-group descriptors.
+DOOR_PRIMITIVES = {
+    **ROOM_PRIMITIVES,
     0x08: {"kind": "F3L", "stride": 12, "index_offsets": (6, 8, 10),
            "uv_offsets": (), "textured": False},
     0x10: {"kind": "F4L", "stride": 16, "index_offsets": (6, 8, 10, 12),
@@ -35,15 +48,11 @@ PRIMITIVES = {
            "uv_offsets": (), "textured": False},
     0x54: {"kind": "G4_DIV", "stride": 24, "index_offsets": (16, 18, 20, 22),
            "uv_offsets": (), "textured": False},
-    0x51: {"kind": "FT4", "stride": 24, "index_offsets": (14, 18, 20, 22),
-           "uv_offsets": (4, 8, 12, 16), "clut_offset": 6, "tpage_offset": 10},
-    0x55: {"kind": "GT4", "stride": 36, "index_offsets": (26, 30, 32, 34),
-           "uv_offsets": (16, 20, 24, 28), "clut_offset": 18, "tpage_offset": 22},
-    0x4D: {"kind": "GT3", "stride": 28, "index_offsets": (22, 24, 26),
-           "uv_offsets": (12, 16, 20), "clut_offset": 14, "tpage_offset": 18},
-    0x49: {"kind": "FT3", "stride": 20, "index_offsets": (14, 16, 18),
-           "uv_offsets": (4, 8, 12), "clut_offset": 6, "tpage_offset": 10},
 }
+
+# Compatibility name for existing stage-room callers. Door code must request
+# DOOR_PRIMITIVES explicitly.
+PRIMITIVES = ROOM_PRIMITIVES
 
 TABLE_RE = re.compile(
     r'\{\s*"([^"]+\.HMD)"\s*,\s*"([^"]+)"\s*,\s*(\d+)u\s*,\s*(\d+)u\s*,\s*0x([0-9A-Fa-f]+)u\s*\}'
@@ -249,7 +258,7 @@ def parse_primitive_groups(data: bytes, sections: list[list[int]]) -> tuple[list
         for i in range(count):
             at = desc_start + i * 12
             raw_type = u32(data, at)
-            spec = PRIMITIVES.get(raw_type & 0xFFFF)
+            spec = ROOM_PRIMITIVES.get(raw_type & 0xFFFF)
             count_word = u32(data, at + 4)
             word_offset = u32(data, at + 8)
             if not (count_word & 0x80000000):
@@ -282,7 +291,11 @@ def parse_primitive_groups(data: bytes, sections: list[list[int]]) -> tuple[list
                                key=lambda item: (len(item[0]), sum(x.count for x in item[0])))
 
     for group in groups:
-        spec = next(v for v in PRIMITIVES.values() if v["kind"] == group.kind)
+        spec = primitive_specs.get(group.raw_type & 0xFFFF)
+        if spec is None:
+            raise ValueError(
+                f"No primitive layout for {group.kind} type 0x{group.raw_type & 0xFFFF:04X}"
+            )
         for i in range(group.count):
             rec = group.start + i * group.stride
             for off in spec["index_offsets"]:
@@ -471,7 +484,9 @@ def resolve_polygon_texture(poly: Polygon, images: list[tuple[str, ImageEntry]])
     return candidates[0][:4]
 
 
-def parse_polygons(data: bytes, groups: list[PrimitiveGroup], sections: list[list[int]]) -> tuple[list[tuple[PrimitiveGroup, list[Polygon]]], list[tuple[int, int, int]]]:
+def parse_polygons(data: bytes, groups: list[PrimitiveGroup], sections: list[list[int]],
+                   primitive_specs: Optional[dict[int, dict]] = None) -> tuple[list[tuple[PrimitiveGroup, list[Polygon]]], list[tuple[int, int, int]]]:
+    primitive_specs = primitive_specs or ROOM_PRIMITIVES
     vertex_base, normal_base = sections[0][1], sections[0][2]
     vertex_count = (normal_base - vertex_base) // 8
     vertices = [(s16(data, vertex_base + i * 8),
