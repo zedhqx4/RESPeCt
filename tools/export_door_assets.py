@@ -417,7 +417,7 @@ def parse_door_hmd(filename: str, data: bytes):
     groups = [group for block in model_blocks for group in block["groups"]]
     unsupported = [item for block in model_blocks for item in block["unsupported_groups"]]
     images = stage.parse_hmd_images(data)
-    polygons_by_group, vertices = stage.parse_polygons(data, groups, sections, primitive_specs=stage.PRIMITIVES)
+    polygons_by_group, vertices = stage.parse_polygons(data, groups, sections)
     model = stage.HmdModel(filename, data, sections, groups, unsupported, vertices, images, polygons_by_group)
     model.model_blocks = model_blocks
     model.polygons_by_block = {
