@@ -1091,7 +1091,9 @@ def export_room(room: str, stage: str, models: list[HmdModel], output_root: Path
         "stage": stage,
         "room": room,
         "source_models": [{"file": m.filename, "vertices": len(m.vertices),
-                           "groups": [{"kind": g.kind, "count": g.count, "stride": g.stride,
+                           "groups": [{"kind": g.kind, "raw_type": f"0x{g.raw_type:08X}",
+                                       "count": g.count, "stride": g.stride,
+                                       "descriptor_offset": g.descriptor_offset,
                                        "record_offset": g.start} for g in m.groups],
                            "unsupported_groups": m.unsupported_groups,
                            "images": len(m.images)} for m in models],
@@ -1100,7 +1102,8 @@ def export_room(room: str, stage: str, models: list[HmdModel], output_root: Path
                      "output_triangles": total_out_tris, "uv_corners": total_uv},
         "transform": {"rotation_x_degrees": rotation_x, "face_direction": face_direction,
                       "rotation_180_mapping": "(x,y,z) -> (x,-y,-z)" if rotation_x % 360 == 180 else None},
-        "textures": {"images": len({(owner, image.index) for owner, _raw, entries in image_sources
+        "textures": {"match_policy": "unique full CLUT/TPAGE/UV match; ambiguous matches remain unresolved",
+                     "images": len({(owner, image.index) for owner, _raw, entries in image_sources
                                            for image in entries}),
                      "exported_texture_files": len(exported_image_keys),
                      "image_inventory": [
