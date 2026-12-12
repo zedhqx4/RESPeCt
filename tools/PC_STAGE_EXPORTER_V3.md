@@ -30,7 +30,9 @@ The index stores only:
 
 It does not create PNGs, export all images, or expand every source into a full VRAM page during indexing. Each source file is inspected one at a time to parse resource metadata; its original payload is discarded after indexing. The source file is read again only if its metadata can satisfy a polygon's requested TPAGE, UV bounds and CLUT.
 
-Each indexed file/image bank remains an independent candidate VRAM source. The pool is global for lookup, **not one giant VRAM assembled by mixing every file together**. This distinction is important because different assets can reuse the same VRAM coordinates for different pictures.
+Each indexed file/image bank remains an independent candidate resource. The pool is global for lookup, **not one giant VRAM assembled by mixing every file together**. This distinction is important because different assets can reuse the same VRAM coordinates for different pictures.
+
+Pixel data and palette data are indexed independently. A polygon may find the complete pixel region in one resource and the exact CLUT in another resource. V3 tests those source pairs as separate candidates, reconstructs the page using the pixel source and the palette using the CLUT source, then compares the sampled pixels plus palette. It records both paths in the audit and material provenance. It does not assume that pixels and CLUT must be embedded in the same HMD or TIM file.
 
 For each textured polygon:
 1. Preserve its original UV coordinates.
@@ -57,10 +59,12 @@ The audit records both raw UVs and exported normalized UVs for every textured po
 ## Candidate conflicts and safety
 
 - Resource files are independent candidate banks. Identical VRAM coordinates in unrelated files are never merged automatically.
-- Two candidates that contain different pixels or palette values for the same polygon region produce `ambiguous_game_pool_candidates_differ`.
+- Pixel-source and CLUT-source combinations are evaluated separately; both source paths are preserved.
+- Two combinations that contain different pixels or palette values for the same polygon region produce `ambiguous_game_pool_candidates_differ`.
 - Multiple candidates with identical sampled pixels and palette are equivalent for that polygon; one stable source is selected.
 - Partial banks that do not cover the complete UV bounds and CLUT are not accepted as a valid texture.
 - Only selected page/CLUT variants and diagnostic placeholders are written as PNGs.
+- Original source payloads are loaded only for viable candidates and reused through a bounded 64 MiB LRU cache; all other payloads are discarded after metadata indexing.
 - HMD geometry remains in its own room and HMD OBJ object; the game-wide pool supplies texture data only.
 - The existing per-image resolver remains in the audit as a legacy comparison, not as the production assignment policy.
 
@@ -91,4 +95,4 @@ The room audit's `game_wide_lazy_pool` section reports, per polygon:
 py tools\tests\pc_stage_exporter_v3_test.py
 ```
 
-Synthetic tests cover cross-room/global resource lookup, reconstruction from multiple image blocks in one resource, lazy payload loading, equivalent candidates, conflicting candidates, diagnostic UV preservation in OBJ and the legacy resolver audit.
+Synthetic tests cover cross-room/global resource lookup, reconstruction from multiple image blocks in one resource, pixel data and CLUT data coming from different resources, bounded lazy payload reuse, equivalent candidates, conflicting candidates, diagnostic UV preservation in OBJ and the legacy resolver audit.
