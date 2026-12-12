@@ -192,6 +192,79 @@ class PCStageExporterV2Tests(unittest.TestCase):
         self.assertIsNone(polygon.material_index)
         self.assertEqual(sources, [])
 
+
+    def test_linked_room_uploads_fill_missing_words_without_overwriting_target(self):
+        target = make_split_vram_model("PC__STAGE10__1002__target")
+        target.images = target.images[:2]
+        donor_model = make_split_vram_model("PC__STAGE10__1001__donor")
+        donor = pc.TextureUploadSource(
+            donor_model.filename,
+            "HMD images",
+            donor_model.raw,
+            [donor_model.images[2]],
+        )
+
+        sources, audit = pc.reconstruct_hmd_vram_pages([target], [donor])
+        polygon = target.polygons_by_group[0][1][0]
+
+        self.assertEqual(audit["summary"]["resolved_polygons"], 1)
+        self.assertEqual(audit["polygons"][0]["status"], "resolved")
+        self.assertTrue(
+            audit["models"][0]["shared_pixel_words_filled"] > 0
+        )
+        self.assertIn(
+            donor.filename,
+            audit["models"][0]["shared_texture_sources_used"],
+        )
+        # Own-HMD top strip remains the target data.
+        entry = sources[0].images[0]
+        page = sources[0].raw
+        sample_offset = entry.pixels_offset + 14 * 2
+        self.assertEqual(page[sample_offset:sample_offset + 2], b"\x11\x11")
+        self.assertEqual(polygon.texture_resolution_scope, "hmd_vram_page")
+
+    def test_conflicting_linked_room_uploads_do_not_guess(self):
+        target = make_split_vram_model("PC__STAGE10__1002__target")
+        target.images = target.images[:2]
+
+        donor_a_model = make_split_vram_model("PC__STAGE10__1001__donor_a")
+        donor_b_model = make_split_vram_model(
+            "PC__STAGE10__1001__donor_b", (0x1111, 0x2222, 0x7777)
+        )
+        donor_a = pc.TextureUploadSource(
+            donor_a_model.filename, "HMD images", donor_a_model.raw,
+            [donor_a_model.images[2]],
+        )
+        donor_b = pc.TextureUploadSource(
+            donor_b_model.filename, "HMD images", donor_b_model.raw,
+            [donor_b_model.images[2]],
+        )
+
+        sources, audit = pc.reconstruct_hmd_vram_pages(
+            [target], [donor_a, donor_b]
+        )
+        self.assertEqual(audit["summary"]["unresolved_polygons"], 1)
+        self.assertGreater(
+            audit["summary"]["shared_conflicting_words"], 0
+        )
+        self.assertEqual(
+            audit["polygons"][0]["reason"],
+            "pixel_vram_has_conflicting_shared_uploads",
+        )
+        self.assertIsNone(
+            target.polygons_by_group[0][1][0].material_index
+        )
+        self.assertEqual(sources, [])
+
+    def test_only_confirmed_stage10_1002_to_1001_link_is_enabled(self):
+        self.assertEqual(
+            pc.DEFAULT_SHARED_TEXTURE_ROOM_LINKS.get(("10", "1002")),
+            ("1001",),
+        )
+        self.assertIsNone(
+            pc.DEFAULT_SHARED_TEXTURE_ROOM_LINKS.get(("10", "1003"))
+        )
+
     def test_sibling_hmd_match_is_reported_but_never_assigned(self):
         model_a = make_model("0006_A.HMD")
         model_b = make_model("0006_B.HMD", [make_image()])
