@@ -16,7 +16,7 @@ From the repository root, export every room represented in an archive:
 python3 tools/export_stage_rooms.py /path/to/STGBG7.BIN --output ./stage_export
 ```
 
-To let the exporter locate all stage archives under a mounted or extracted PS1 CD root (for example D:\\), run:
+To let the exporter locate all stage archives under a mounted or extracted PS1 CD root (for example D:/), run:
 
 ```sh
 python3 tools/export_stage_rooms.py --disc-root "D:\\"
