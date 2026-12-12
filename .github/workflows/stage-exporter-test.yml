@@ -1,0 +1,28 @@
+name: Stage exporter self-test
+
+on:
+  push:
+    branches:
+      - fix/blender-door-rig-v1.1.1
+    paths:
+      - tools/export_stage_rooms.py
+      - tools/tests/stage_exporter_test.py
+      - .github/workflows/stage-exporter-test.yml
+  workflow_dispatch:
+
+jobs:
+  self-test:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+      - name: Compile exporter and tests
+        run: |
+          python -m py_compile tools/export_stage_rooms.py
+          python -m py_compile tools/tests/stage_exporter_test.py
+      - name: Run stage exporter tests
+        run: python tools/tests/stage_exporter_test.py
