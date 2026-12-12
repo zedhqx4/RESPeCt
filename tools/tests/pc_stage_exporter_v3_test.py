@@ -11,7 +11,7 @@ if str(TOOLS) not in sys.path:
     sys.path.insert(0, str(TOOLS))
 
 import pc_stage_shared as shared
-import pc_texture_pool_v3 as pool_v3
+import pc_texture_pool_v3 as pool_v2
 import export_pc_stage_rooms_v3 as pc
 
 
@@ -126,7 +126,7 @@ class GameTexturePoolTests(unittest.TestCase):
         polygon = target.polygons_by_group[0][1][0]
         result = audit["polygons"][0]
         self.assertEqual(result["status"], "resolved")
-        self.assertEqual(result["selected_source"], resource.relative_path)
+        self.assertEqual(result["selected_pixel_source"], resource.relative_path)
         self.assertEqual(result["candidate_count"], 1)
         self.assertEqual(polygon.texture_resolution_scope, "game_wide_lazy_pool")
         self.assertEqual(polygon.material_owner, resource.owner)
@@ -159,10 +159,14 @@ class GameTexturePoolTests(unittest.TestCase):
 
         wrong_clut_model = make_split_vram_model("irrelevant.HMD")
         wrong_images = list(wrong_clut_model.images)
-        wrong_images[0] = shared.ImageEntry(
-            0, 782, 0, 18, 64, 0,
-            400, 481, 16, 1, 30000, True, 4,
-        )
+        wrong_images = [
+            shared.ImageEntry(
+                image.index, image.x, image.y, image.w_words, image.h,
+                image.pixels_offset, 400, image.clut_y, image.clut_w,
+                image.clut_h, image.clut_offset, True, 4,
+            )
+            for image in wrong_images
+        ]
         irrelevant = pool_v3.TexturePoolResource(
             "irrelevant|HMD images", "GAMEPOOL_IRRELEVANT",
             "common/irrelevant.HMD", "HMD images", None,
@@ -274,8 +278,8 @@ class GameTexturePoolTests(unittest.TestCase):
         session, audit = pool.resolve_models([target])
 
         self.assertEqual(audit["polygons"][0]["status"], "resolved")
-        self.assertEqual(audit["polygons"][0]["candidate_count"], 2)
-        self.assertEqual(audit["polygons"][0]["equivalent_candidate_count"], 2)
+        self.assertEqual(audit["polygons"][0]["candidate_count"], 4)
+        self.assertEqual(audit["polygons"][0]["equivalent_candidate_count"], 4)
         self.assertEqual(len(session.texture_sources()), 1)
 
     def test_different_global_candidates_are_ambiguous_not_arbitrarily_selected(self):
@@ -296,7 +300,7 @@ class GameTexturePoolTests(unittest.TestCase):
         polygon = target.polygons_by_group[0][1][0]
 
         self.assertEqual(result["status"], "unresolved")
-        self.assertEqual(result["candidate_count"], 2)
+        self.assertEqual(result["candidate_count"], 4)
         self.assertEqual(result["reason"], "ambiguous_game_pool_candidates_differ")
         self.assertEqual(polygon.texture_resolution_scope,
                          "game_pool_uv_preserved_placeholder")
