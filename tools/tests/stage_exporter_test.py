@@ -301,6 +301,12 @@ class StageExporterTests(unittest.TestCase):
             self.assertFalse((texture_dir / "tex_01.png").exists())
             self.assertEqual(manifest["textures"]["images"], 1)
             self.assertEqual(manifest["textures"]["exported_texture_files"], 1)
+            candidates = manifest["textures"]["candidate_image_inventory"]
+            self.assertEqual(len(candidates), 2)
+            self.assertEqual([item["image_index"] for item in candidates], [0, 1])
+            self.assertEqual(
+                candidates[0]["image_rect"], [874, 80, 40, 64]
+            )
             self.assertEqual(
                 manifest["textures"]["external_sources"][0]["images_exported"], 1
             )
