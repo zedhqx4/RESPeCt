@@ -182,6 +182,86 @@ class GameTexturePoolTests(unittest.TestCase):
         self.assertEqual(valid.load_count, 1)
         self.assertEqual(irrelevant.load_count, 0)
 
+    def test_pixels_and_clut_can_come_from_different_game_resources(self):
+        pixels_model = make_split_vram_model("pixels_only.HMD")
+        pixel_entries = [
+            shared.ImageEntry(
+                image.index, image.x, image.y, image.w_words, image.h,
+                image.pixels_offset,
+                0, 0, 0, 0, 0, False, 4,
+            )
+            for image in pixels_model.images
+        ]
+        pixel_resource = pool_resource_from_model(
+            pixels_model, "STAGE10/1001/geometry_pixels.HMD"
+        )
+        pixel_resource.images = [
+            pool_v2.PoolImage("HMD images", image.index, image)
+            for image in pixel_entries
+        ]
+
+        palette_raw = bytearray(96)
+        palette_raw[64:96] = struct.pack("<16H", *([0x001F] * 16))
+        palette_entry = shared.ImageEntry(
+            0, 0, 400, 1, 1, 0,
+            320, 481, 16, 1, 64, True, 4,
+        )
+        palette_resource = pool_v2.TexturePoolResource(
+            "COMMON/PALETTE.HMD|HMD images",
+            "GAMEPOOL_COMMON_PALETTE",
+            "COMMON/PALETTE.HMD",
+            "HMD images",
+            None,
+            [pool_v2.PoolImage("HMD images", 0, palette_entry)],
+            len(palette_raw),
+            bytes(palette_raw),
+        )
+
+        target = make_split_vram_model("1002_A.HMD")
+        target.images = []
+        pool = pool_v2.GameTexturePool.from_resources(
+            [pixel_resource, palette_resource]
+        )
+        session, audit = pool.resolve_models([target])
+
+        result = audit["polygons"][0]
+        polygon = target.polygons_by_group[0][1][0]
+        self.assertEqual(result["status"], "resolved")
+        self.assertEqual(
+            result["selected_pixel_source"],
+            "STAGE10/1001/geometry_pixels.HMD",
+        )
+        self.assertEqual(
+            result["selected_palette_source"],
+            "COMMON/PALETTE.HMD",
+        )
+        self.assertEqual(polygon.texture_resolution_scope,
+                         "game_wide_lazy_pool_composite")
+        self.assertEqual(pixel_resource.load_count, 1)
+        self.assertEqual(palette_resource.load_count, 1)
+        self.assertEqual(
+            audit["summary"]["selected_texture_resource_count"], 2
+        )
+        self.assertEqual(len(session.texture_sources()), 1)
+
+    def test_selected_resource_payload_is_reused_by_the_bounded_cache(self):
+        donor = make_split_vram_model("donor.HMD")
+        resource = pool_resource_from_model(
+            donor, "STAGE10/1001/donor.HMD"
+        )
+        target_a = make_split_vram_model("target_a.HMD")
+        target_b = make_split_vram_model("target_b.HMD")
+        target_a.images = []
+        target_b.images = []
+
+        pool = pool_v2.GameTexturePool.from_resources([resource])
+        _session, audit = pool.resolve_models([target_a, target_b])
+
+        self.assertEqual(audit["summary"]["resolved_polygons"], 2)
+        self.assertEqual(resource.load_count, 1)
+        self.assertGreaterEqual(pool.payload_cache.cache_hits, 1)
+        self.assertEqual(pool.payload_cache.cache_misses, 1)
+
     def test_identical_candidates_from_different_game_resources_are_equivalent(self):
         first_model = make_split_vram_model("first.HMD")
         second_model = make_split_vram_model("second.HMD")
