@@ -7,6 +7,11 @@ on:
     paths:
       - tools/export_stage_rooms.py
       - tools/export_pc_stage_rooms.py
+      - tools/export_door_assets.py
+      - tools/audit_door_exports.py
+      - tools/tests/test_door_exporter.py
+      - tools/tests/test_door_primitive_formats.py
+      - tools/tests/test_door_texture_fallback.py
       - tools/tests/stage_exporter_test.py
       - tools/tests/pc_stage_exporter_test.py
       - .github/workflows/stage-exporter-test.yml
@@ -26,9 +31,20 @@ jobs:
         run: |
           python -m py_compile tools/export_stage_rooms.py
           python -m py_compile tools/export_pc_stage_rooms.py
+          python -m py_compile tools/export_door_assets.py
+          python -m py_compile tools/audit_door_exports.py
+          python -m py_compile tools/tests/test_door_exporter.py
+          python -m py_compile tools/tests/test_door_primitive_formats.py
+          python -m py_compile tools/tests/test_door_texture_fallback.py
           python -m py_compile tools/tests/stage_exporter_test.py
           python -m py_compile tools/tests/pc_stage_exporter_test.py
       - name: Run PS1 stage exporter tests
         run: python tools/tests/stage_exporter_test.py
       - name: Run PC loose stage exporter tests
         run: python tools/tests/pc_stage_exporter_test.py
+      - name: Run door primitive parser tests
+        run: python tools/tests/test_door_primitive_formats.py
+      - name: Run door HMD exporter tests
+        run: python tools/tests/test_door_exporter.py
+      - name: Run door texture fallback tests
+        run: python tools/tests/test_door_texture_fallback.py
