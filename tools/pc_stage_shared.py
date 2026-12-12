@@ -1021,7 +1021,9 @@ def export_room(room: str, stage: str, models: list[HmdModel], output_root: Path
                 textured_lines.append("")
                 geometry_lines.append("")
 
-    obj_vertex_base += len(model.vertices)
+        # OBJ indices are global across all objects in one file. Advance the
+        # base after this model so the next HMD cannot point into this mesh.
+        obj_vertex_base += len(model.vertices)
 
     mtl_material_paths = dict(texture_paths)
     write_mtl(geom_dir / mtl_name, material_names, mtl_material_paths)
