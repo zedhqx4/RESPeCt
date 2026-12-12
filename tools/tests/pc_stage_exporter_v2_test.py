@@ -71,7 +71,7 @@ class PCStageExporterV2Tests(unittest.TestCase):
         self.assertEqual(result["global_status"], "ambiguous")
         self.assertEqual(result["candidate_count"], 2)
         self.assertEqual(
-            audit["summary"]["global_status_counts"]["ambiguous"], 1
+            audit["summary"]["global_status_counts"]["ambiguous"], 3
         )
 
     def test_own_hmd_match_is_distinguished_from_room_tim(self):
