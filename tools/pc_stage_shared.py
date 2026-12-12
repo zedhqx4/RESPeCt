@@ -12,7 +12,7 @@ import re
 import struct
 import sys
 import zlib
-from collections import OrderedDict, defaultdict
+from collections import Counter, OrderedDict, defaultdict
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Optional
@@ -137,6 +137,7 @@ class Polygon:
     normalized_uvs: tuple[tuple[float, float], ...] = ()
     textured: bool = True
     texture_resolution_error: Optional[str] = None
+    texture_resolution_scope: Optional[str] = None
 
 
 @dataclass
@@ -659,55 +660,92 @@ def resolve_room_textures(
     texture_sources: Optional[list[TextureSource]] = None,
     fallback_texture_sources: Optional[list[TextureSource]] = None,
 ) -> list[dict]:
-    """Resolve PC room polygons against embedded and discovered room-local images.
+    """Resolve room polygons using the texture source that owns their HMD first.
 
-    A polygon is assigned only when exactly one complete CLUT/TPAGE/UV
-    candidate matches. Multiple matches are reported as ambiguous, never ranked.
+    HMD image primitives belong to the HMD that contains them. Sibling geometry
+    HMDs can reuse the same VRAM/CLUT coordinates with different pixels, so
+    their image catalogs must never be merged for primary resolution.
+
+    Priority:
+      1. Images embedded in this exact geometry HMD.
+      2. TIM images discovered in this room's loose resources.
+      3. HMD-image sidecars in this room (only when no earlier source matches).
+      4. Explicit caller-provided fallback resources.
+
+    Each tier must have exactly one complete CLUT/TPAGE/UV match. Ambiguity
+    within a tier is reported; the resolver does not guess or fall through.
     """
     texture_sources = texture_sources or []
     fallback_texture_sources = fallback_texture_sources or []
-    local_catalog = (
-        [(model.filename, image) for model in models for image in model.images] +
-        [(source.filename, image)
-         for source in texture_sources for image in source.images]
-    )
+
+    room_tim_catalog = [
+        (source.filename, image)
+        for source in texture_sources
+        if source.kind.upper() == "TIM"
+        for image in source.images
+    ]
+    room_hmd_catalog = [
+        (source.filename, image)
+        for source in texture_sources
+        if source.kind.upper() != "TIM"
+        for image in source.images
+    ]
     fallback_catalog = [
         (source.filename, image)
-        for source in fallback_texture_sources for image in source.images
+        for source in fallback_texture_sources
+        for image in source.images
     ]
+
     unresolved: list[dict] = []
 
     for model in models:
+        model_catalog = [(model.filename, image) for image in model.images]
+        # Keep the catalog tiers separate. A later tier is considered only if
+        # the current tier has no candidate at all, never to break a tie.
+        catalogs = (
+            ("model_hmd", model_catalog),
+            ("room_tim", room_tim_catalog),
+            ("room_hmd_sidecar", room_hmd_catalog),
+            ("fallback", fallback_catalog),
+        )
         for group, polygons in model.polygons_by_group:
             for polygon_index, poly in enumerate(polygons):
-                # Clear any previous assignment before resolving again. A failed
-                # second pass must never leave a stale material from an earlier pass.
                 poly.material_owner = None
                 poly.material_index = None
                 poly.palette_row = 0
                 poly.normalized_uvs = ()
                 poly.texture_resolution_error = None
+                poly.texture_resolution_scope = None
 
                 if not getattr(poly, "textured", True):
                     continue
 
-                resolution_error = None
-                try:
-                    match = resolve_polygon_texture(poly, local_catalog)
-                except AmbiguousTextureMatch as exc:
-                    resolution_error = exc
-                except ValueError as local_error:
-                    if fallback_catalog:
-                        try:
-                            match = resolve_polygon_texture(poly, fallback_catalog)
-                        except ValueError as fallback_error:
-                            resolution_error = fallback_error
-                        else:
-                            resolution_error = None
-                    else:
-                        resolution_error = local_error
+                match = None
+                resolution_scope = None
+                resolution_error: Optional[ValueError] = None
 
-                if resolution_error is not None:
+                for scope, catalog in catalogs:
+                    if not catalog:
+                        continue
+                    try:
+                        match = resolve_polygon_texture(poly, catalog)
+                    except AmbiguousTextureMatch as exc:
+                        # A tie inside the owning tier is meaningful. Do not
+                        # escape it by borrowing another package's coincidental
+                        # VRAM rectangle.
+                        resolution_error = exc
+                        break
+                    except ValueError as exc:
+                        resolution_error = exc
+                        continue
+                    else:
+                        resolution_scope = scope
+                        resolution_error = None
+                        break
+
+                if match is None:
+                    if resolution_error is None:
+                        resolution_error = ValueError("No texture source catalog was available")
                     poly.texture_resolution_error = str(resolution_error)
                     clut_x, clut_y = decode_clut_xy(poly.clut)
                     page_x, page_y, depth = decode_tpage(poly.tpage)
@@ -730,6 +768,7 @@ def resolve_room_textures(
 
                 owner, index, palette_row, uv = match
                 poly.texture_resolution_error = None
+                poly.texture_resolution_scope = resolution_scope
                 poly.material_owner = owner
                 poly.material_index = index
                 poly.palette_row = palette_row
@@ -1121,6 +1160,11 @@ def export_room(room: str, stage: str, models: list[HmdModel], output_root: Path
                      "materials_referenced": len({(p.material_owner, p.material_index)
                                                    for m in models for _g, ps in m.polygons_by_group
                                                    for p in ps if p.material_index is not None}),
+                     "resolution_scope_counts": dict(Counter(
+                         p.texture_resolution_scope or "unresolved"
+                         for m in models for _g, ps in m.polygons_by_group
+                         for p in ps if getattr(p, "textured", True)
+                     )),
                      "diagnostic_materials": list(diagnostic_materials.values()),
                      "unresolved_polygon_count": sum(
                          1 for m in models for _g, ps in m.polygons_by_group
