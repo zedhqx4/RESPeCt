@@ -634,7 +634,7 @@ def build_test_bank() -> bytes:
     size = 4096
     block = bytearray(size)
     # [part count, VAB header, pQES sequence, waveform body]
-    struct.pack_into("<IIII", block, 0, 3, 16, 512, 3200)
+    struct.pack_into("<IIII", block, 0, 3, 16, 3200, 3600)
     block[16:20] = b"pBAV"
     struct.pack_into("<H", block, 16 + 18, 1)  # one occupied program
     struct.pack_into("<H", block, 16 + 22, 1)  # one waveform
@@ -645,8 +645,8 @@ def build_test_bank() -> bytes:
     struct.pack_into("<H", block, tone_base + 22, 1)
     size_table = 16 + 32 + 2048 + 512
     struct.pack_into("<H", block, size_table + 2, 2)  # 2 * 8 = 16 bytes
-    block[512:516] = b"pQES"
-    block[3200 + 1] = 1  # final ADPCM block
+    block[3200:3204] = b"pQES"
+    block[3600 + 1] = 1  # final ADPCM block
     return bytes(block)
 
 
@@ -667,7 +667,7 @@ def self_test() -> None:
     assert [b.waveform_count for b in parsed] == [1, 1]
     assert len(parsed[0].program_tones) == 1
     assert parsed[0].program_tones[0]["note60_rate_hz"] == 44100
-    pcm, shape = decode_vag(bank[3200:3216])
+    pcm, shape = decode_vag(bank[3600:3616])
     assert len(pcm) == 28 and shape["data_blocks"] == 1
 
     with tempfile.TemporaryDirectory(prefix="respect_ps1_audio_test_") as tmp:
