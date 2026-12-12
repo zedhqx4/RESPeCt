@@ -161,7 +161,7 @@ def parse_modfs_table(table_path: Path) -> list[Segment]:
     for path, disc, offset, size, crc in TABLE_RE.findall(text):
         result.append(Segment(path, disc, int(offset), int(size), int(crc, 16)))
     if not result:
-        raise ValueError(f"No HMD entries found in RESPeCt table: {table_path}")
+        raise ValueError(f"No resource entries found in RESPeCt table: {table_path}")
     return result
 
 
@@ -1136,6 +1136,7 @@ def run_export_disc(disc_root: Path, table_path: Path, output_root: Path,
 
     archive_paths = {path.resolve() for _member, path in found}
     additional_texture_sources = []
+    unrecognized_tim_files = []
     for candidate in all_paths:
         if candidate.resolve() in archive_paths:
             continue
@@ -1156,6 +1157,12 @@ def run_export_disc(disc_root: Path, table_path: Path, output_root: Path,
         if source is not None:
             additional_texture_sources.append(source)
             print(f"[DISC] Found {source.filename}: {len(source.images)} TIM/HMD image(s)")
+        elif tim_named:
+            unrecognized_tim_files.append(relative_name)
+
+    for name in unrecognized_tim_files:
+        print(f"[DISC-WARN] TIM-named resource has an unrecognized container layout: {name}",
+              file=sys.stderr)
 
     manifests = []
     failures = []
@@ -1172,7 +1179,8 @@ def run_export_disc(disc_root: Path, table_path: Path, output_root: Path,
             if room_filter:
                 raise
     print(f"[DISC] Located {len(found)}/{len(wanted_archives)} indexed archives under {root}; "
-          f"{len(additional_texture_sources)} additional TIM-named source(s) recognized")
+          f"{len(additional_texture_sources)} additional TIM source(s) recognized, "
+          f"{len(unrecognized_tim_files)} TIM-named file(s) need format inspection")
     if failures:
         print(f"[WARNING] {len(failures)} archive(s) could not be exported.", file=sys.stderr)
     if not manifests:
