@@ -6,6 +6,7 @@ on:
       - feature/pc-stage-exporter-v3
     paths:
       - tools/export_pc_stage_rooms_v3.py
+      - tools/pc_texture_pool_v3.py
       - tools/tests/pc_stage_exporter_v3_test.py
       - tools/pc_stage_shared.py
       - .github/workflows/pc-stage-exporter-v3-test.yml
