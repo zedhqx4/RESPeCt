@@ -115,6 +115,31 @@ class RoomEventExporterTests(unittest.TestCase):
         self.assertEqual(catalog["summary"]["rooms_extracted"], 1)
         self.assertEqual(catalog["summary"]["empty_room_slots"], 29)
 
+    def test_sector_table_stops_before_following_pointer_data(self):
+        test_bin = bytearray(0x57D30)
+        sector_count = 155
+        boundaries = [min(i, sector_count) for i in range(514)]
+        for index, value in enumerate(boundaries):
+            struct.pack_into(
+                "<I", test_bin,
+                extractor.ROOM_SECTOR_TABLE_OFFSET + index * 4,
+                value,
+            )
+        # The next DWORD belongs to a different table/structure in TEST.BIN.
+        struct.pack_into(
+            "<I", test_bin,
+            extractor.ROOM_SECTOR_TABLE_OFFSET + 514 * 4,
+            0x800FC7B4,
+        )
+        values, warnings = extractor.read_room_sector_table(
+            bytes(test_bin), 18, sector_count
+        )
+        self.assertEqual(len(values), 514)
+        self.assertEqual(len(values) - 1, 513)
+        self.assertEqual((len(values) - 1 + 29) // 30, 18)
+        self.assertEqual((len(values) - 1) - 17 * 30, 3)
+        self.assertTrue(any("boundary entry 514" in warning for warning in warnings))
+
     def test_bad_non_monotonic_sector_table_is_rejected(self):
         with self.assertRaises(extractor.ExtractionError):
             extractor.validate_sector_table(
