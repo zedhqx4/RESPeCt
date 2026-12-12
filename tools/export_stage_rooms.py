@@ -725,6 +725,18 @@ def export_room(room: str, stage: str, models: list[HmdModel], output_root: Path
         "transform": {"rotation_x_degrees": rotation_x, "face_direction": face_direction,
                       "rotation_180_mapping": "(x,y,z) -> (x,-y,-z)" if rotation_x % 360 == 180 else None},
         "textures": {"images": sum(len(m.images) for m in models),
+                     "image_inventory": [
+                         {
+                             "model": m.filename,
+                             "image_index": image.index,
+                             "image_rect": [image.x, image.y, image.width, image.h],
+                             "clut_rect": (
+                                 [image.clut_x, image.clut_y, image.clut_w, image.clut_h]
+                                 if image.has_clut else None
+                             ),
+                         }
+                         for m in models for image in m.images
+                     ],
                      "materials_defined": len(material_names),
                      "materials_referenced": len({(p.material_owner, p.material_index)
                                                    for m in models for _g, ps in m.polygons_by_group
