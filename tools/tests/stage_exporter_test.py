@@ -89,5 +89,55 @@ class StageExporterTests(unittest.TestCase):
         self.assertEqual(exporter.decode_ps1_color(0x7FFF)[3], 255)
 
 
+    def test_tim_container_with_offset_table(self):
+        import struct
+        # A 4-bpp TIM whose VRAM/CLUT coordinates match a real 0D03 polygon.
+        clut_pixels = bytes(16 * 2)
+        clut_block = struct.pack("<I4H", 12 + len(clut_pixels), 352, 482, 16, 1) + clut_pixels
+        image_pixels = bytes(10 * 64 * 2)
+        image_block = struct.pack("<I4H", 12 + len(image_pixels), 874, 80, 10, 64) + image_pixels
+        tim = struct.pack("<II", 0x10, 0x08) + clut_block + image_block
+        container = struct.pack("<II", 1, 8) + tim
+
+        entries = exporter.parse_tim_container(container)
+        self.assertEqual(len(entries), 1)
+        image = entries[0]
+        self.assertEqual((image.x, image.y, image.width, image.h, image.bpp), (874, 80, 40, 64, 4))
+        self.assertEqual((image.clut_x, image.clut_y, image.clut_w, image.clut_h), (352, 482, 16, 1))
+
+        poly = exporter.Polygon(
+            "GT4", (0, 1, 2, 3),
+            ((168, 80), (206, 80), (168, 142), (206, 142)),
+            0x7896, 0x000D
+        )
+        owner, index, palette_row, _uvs = exporter.resolve_polygon_texture(
+            poly, [("TIM.BIN", image)]
+        )
+        self.assertEqual((owner, index, palette_row), ("TIM.BIN", 0, 0))
+
+    def test_table_parser_keeps_external_tim_bin_segments(self):
+        import tempfile
+        from pathlib import Path
+
+        table = (
+            'static const struct { const char *pc, *disc; uint32_t offset, size, crc; } modfs_pc[] = {\n'
+            '    {"STAGE/STAGE0D/0D03/0D03_A.HMD", "B/STGBGD.BIN", 301084u, 11468u, 0x1B504C3Bu},\n'
+            '    {"STAGE/STAGE0D/0D03/TIM.BIN", "B/STGBGD.BIN", 328600u, 129988u, 0xB5480398u},\n'
+            '};\n'
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            table_path = Path(tmp) / "modfs_pc.h"
+            table_path.write_text(table, encoding="utf-8")
+            segments = exporter.parse_modfs_table(table_path)
+        self.assertEqual(len(segments), 2)
+        self.assertEqual(segments[1].path, "STAGE/STAGE0D/0D03/TIM.BIN")
+        self.assertEqual(exporter.room_code_from_path(segments[1].path), ("STAGE0D", "0D03"))
+
+    def test_tim_container_rejects_bad_offsets(self):
+        import struct
+        bad = struct.pack("<II", 1, 0x1000) + bytes(32)
+        self.assertEqual(exporter.parse_tim_container(bad), [])
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)
