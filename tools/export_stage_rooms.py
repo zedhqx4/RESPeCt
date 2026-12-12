@@ -46,7 +46,7 @@ PRIMITIVES = {
 }
 
 TABLE_RE = re.compile(
-    r'\{\s*"([^"]+\.HMD)"\s*,\s*"([^"]+)"\s*,\s*(\d+)u\s*,\s*(\d+)u\s*,\s*0x([0-9A-Fa-f]+)u\s*\}'
+    r'\{\s*"([^"]+)"\s*,\s*"([^"]+)"\s*,\s*(\d+)u\s*,\s*(\d+)u\s*,\s*0x([0-9A-Fa-f]+)u\s*\}'
 )
 
 
@@ -101,9 +101,12 @@ class ImageEntry:
     clut_h: int
     clut_offset: int
     has_clut: bool
+    bpp_override: Optional[int] = None
 
     @property
     def bpp(self) -> int:
+        if self.bpp_override is not None:
+            return self.bpp_override
         if not self.has_clut:
             return 16
         return 4 if self.clut_w == 16 else 8
@@ -144,6 +147,14 @@ class HmdModel:
     polygons_by_group: list[tuple[PrimitiveGroup, list[Polygon]]]
 
 
+@dataclass
+class TextureSource:
+    filename: str
+    kind: str
+    raw: bytes
+    images: list[ImageEntry]
+
+
 def parse_modfs_table(table_path: Path) -> list[Segment]:
     text = table_path.read_text(encoding="utf-8")
     result = []
@@ -154,13 +165,20 @@ def parse_modfs_table(table_path: Path) -> list[Segment]:
     return result
 
 
-def extract_segments(archive: bytes, archive_path: Path, table: list[Segment]) -> list[tuple[Segment, bytes]]:
+def extract_segments(archive: bytes, archive_path: Path, table: list[Segment],
+                    disc_file: Optional[str] = None) -> list[tuple[Segment, bytes]]:
     basename = archive_path.name.lower()
-    matched = [s for s in table if s.disc_file.lower().split("/")[-1] == basename]
+    if disc_file:
+        wanted = disc_file.replace("\\", "/").strip("/").lower()
+        matched = [s for s in table
+                   if s.disc_file.replace("\\", "/").strip("/").lower() == wanted]
+    else:
+        matched = [s for s in table if s.disc_file.lower().split("/")[-1] == basename]
     if not matched:
+        label = disc_file or archive_path.name
         raise ValueError(
-            f"No HMD segments in modfs_pc.h refer to {archive_path.name}. "
-            "Use the corresponding B/STGBG*.BIN archive from the PS1 ISO."
+            f"No indexed resource segments in modfs_pc.h refer to {label}. "
+            "Use the matching PS1 disc archive."
         )
     out = []
     for seg in matched:
@@ -176,16 +194,18 @@ def extract_segments(archive: bytes, archive_path: Path, table: list[Segment]) -
 
 
 def room_code_from_path(path: str) -> tuple[str, str]:
-    parts = path.replace("\\", "/").split("/")
-    if len(parts) < 3:
-        raise ValueError(f"Unexpected room HMD path in modfs_pc.h: {path}")
+    parts = [part for part in path.replace("\\", "/").split("/") if part]
+    if (len(parts) < 4 or parts[0].upper() != "STAGE" or
+            not parts[1].upper().startswith("STAGE")):
+        raise ValueError(f"Not a room-scoped stage resource path: {path}")
     return parts[-3], parts[-2]
 
 
 def is_room_mesh_segment(seg: Segment) -> bool:
     stem = Path(seg.path).stem.upper()
     room = Path(seg.path).parent.name.upper()
-    return stem.startswith(room + "_") and len(stem) > len(room) + 1
+    return (Path(seg.path).suffix.upper() == ".HMD" and
+            stem.startswith(room + "_") and len(stem) > len(room) + 1)
 
 
 def parse_pointer_sections(data: bytes) -> list[list[int]]:
@@ -367,6 +387,120 @@ def parse_hmd_images(data: bytes) -> list[ImageEntry]:
     return entries
 
 
+
+def parse_tim_image(data: bytes, offset: int, index: int) -> tuple[ImageEntry, int]:
+    """Parse one standard PlayStation TIM image at an absolute byte offset."""
+    checked_slice(data, offset, 8, f"TIM {index} header")
+    if u32(data, offset) != 0x10:
+        raise ValueError(f"TIM {index}: missing 0x10 TIM magic at 0x{offset:X}")
+    flags = u32(data, offset + 4)
+    depth_code = flags & 0x07
+    bpp = {0: 4, 1: 8, 2: 16}.get(depth_code)
+    if bpp is None:
+        raise ValueError(f"TIM {index}: unsupported pixel depth code {depth_code}")
+    has_clut = bool(flags & 0x08)
+    cursor = offset + 8
+
+    if has_clut:
+        checked_slice(data, cursor, 12, f"TIM {index} CLUT block header")
+        clut_size = u32(data, cursor)
+        if clut_size < 12 or cursor + clut_size > len(data):
+            raise ValueError(f"TIM {index}: invalid CLUT block size {clut_size}")
+        clut_x, clut_y, clut_w, clut_h = struct.unpack_from("<4H", data, cursor + 4)
+        clut_offset = cursor + 12
+        required_clut_bytes = clut_w * clut_h * 2
+        if (not clut_w or not clut_h or clut_size < 12 + required_clut_bytes or
+                clut_x + clut_w > 1024 or clut_y + clut_h > 512):
+            raise ValueError(f"TIM {index}: invalid CLUT rectangle or payload")
+        checked_slice(data, clut_offset, required_clut_bytes, f"TIM {index} CLUT pixels")
+        cursor += clut_size
+    else:
+        clut_x = clut_y = clut_w = clut_h = clut_offset = 0
+
+    checked_slice(data, cursor, 12, f"TIM {index} image block header")
+    image_size = u32(data, cursor)
+    image_x, image_y, image_w_words, image_h = struct.unpack_from("<4H", data, cursor + 4)
+    pixel_offset = cursor + 12
+    required_image_bytes = image_w_words * image_h * 2
+    if (image_size < 12 + required_image_bytes or cursor + image_size > len(data) or
+            not image_w_words or not image_h or
+            image_x + image_w_words > 1024 or image_y + image_h > 512):
+        raise ValueError(f"TIM {index}: invalid image rectangle, size, or pixel payload")
+    checked_slice(data, pixel_offset, required_image_bytes, f"TIM {index} image pixels")
+
+    if has_clut and ((bpp == 4 and clut_w != 16) or (bpp == 8 and clut_w != 256)):
+        raise ValueError(f"TIM {index}: CLUT width does not match {bpp}-bpp mode")
+    if bpp == 16 and has_clut:
+        raise ValueError(f"TIM {index}: 16-bpp TIM unexpectedly declares a CLUT")
+    entry = ImageEntry(
+        index, image_x, image_y, image_w_words, image_h, pixel_offset,
+        clut_x, clut_y, clut_w, clut_h, clut_offset, has_clut, bpp
+    )
+    return entry, cursor + image_size
+
+
+def parse_tim_container(data: bytes) -> list[ImageEntry]:
+    """Read a TIM, a count/offset TIM.BIN bank, or aligned TIMs in a wrapper."""
+    if len(data) < 8:
+        return []
+    if u32(data, 0) == 0x10:
+        try:
+            entry, _end = parse_tim_image(data, 0, 0)
+            return [entry]
+        except ValueError:
+            return []
+
+    count = u32(data, 0)
+    table_end = 4 + count * 4
+    if 1 <= count <= 4096 and table_end <= len(data):
+        offsets = [u32(data, 4 + i * 4) for i in range(count)]
+        if (offsets == sorted(offsets) and len(set(offsets)) == len(offsets) and
+                offsets[0] >= table_end and all(0 <= off <= len(data) - 8 for off in offsets)):
+            entries = []
+            valid = True
+            for i, off in enumerate(offsets):
+                try:
+                    entry, end = parse_tim_image(data, off, i)
+                except (ValueError, struct.error):
+                    valid = False
+                    break
+                next_limit = offsets[i + 1] if i + 1 < len(offsets) else len(data)
+                if end > next_limit:
+                    valid = False
+                    break
+                entries.append(entry)
+            if valid and len(entries) == count:
+                return entries
+
+    # Some game banks wrap or concatenate TIMs without a top-level offset table.
+    entries = []
+    cursor = 0
+    while cursor + 8 <= len(data):
+        if u32(data, cursor) == 0x10:
+            try:
+                entry, end = parse_tim_image(data, cursor, len(entries))
+            except (ValueError, struct.error):
+                cursor += 4
+                continue
+            entries.append(entry)
+            cursor = end
+        else:
+            cursor += 4
+    return entries
+
+
+def discover_texture_source(filename: str, raw: bytes) -> Optional[TextureSource]:
+    """Recognize texture data in a room resource without guessing its filename."""
+    tim_images = parse_tim_container(raw)
+    if tim_images:
+        return TextureSource(filename, "TIM", raw, tim_images)
+    # Some HMD side-resources (camera/actors/props) also carry image primitives.
+    hmd_images = parse_hmd_images(raw)
+    if hmd_images:
+        return TextureSource(filename, "HMD images", raw, hmd_images)
+    return None
+
+
 def decode_ps1_color(word: int) -> tuple[int, int, int, int]:
     r5, g5, b5 = word & 31, (word >> 5) & 31, (word >> 10) & 31
     alpha = 0 if word == 0 else 255
@@ -505,14 +639,13 @@ def parse_hmd(filename: str, data: bytes) -> HmdModel:
                     vertices, images, polygons_by_group)
 
 
-def resolve_room_textures(models: list[HmdModel]) -> list[dict]:
-    """Resolve room textures without making a missing image fatal to geometry export.
-
-    Every unresolved polygon keeps its source CLUT, TPAGE and UV values. The
-    caller can export its geometry with a neutral material and inspect the
-    detailed reason in the room manifest.
-    """
-    catalog = [(model.filename, image) for model in models for image in model.images]
+def resolve_room_textures(models: list[HmdModel],
+                          texture_sources: Optional[list[TextureSource]] = None) -> list[dict]:
+    """Resolve polygons against A/B HMD images and discovered room resources."""
+    texture_sources = texture_sources or []
+    catalog = ([(model.filename, image) for model in models for image in model.images] +
+               [(source.filename, image)
+                for source in texture_sources for image in source.images])
     unresolved: list[dict] = []
     for model in models:
         for group, polygons in model.polygons_by_group:
@@ -582,7 +715,8 @@ def write_mtl(path: Path, material_names: set[tuple[str, int]],
 
 
 def export_room(room: str, stage: str, models: list[HmdModel], output_root: Path,
-                rotation_x: int = 180, face_direction: str = "inward") -> dict:
+                rotation_x: int = 180, face_direction: str = "inward",
+                texture_sources: Optional[list[TextureSource]] = None) -> dict:
     if face_direction not in ("inward", "outward"):
         raise ValueError("face_direction must be 'inward' or 'outward'")
     inward = face_direction == "inward"
@@ -590,18 +724,22 @@ def export_room(room: str, stage: str, models: list[HmdModel], output_root: Path
     geom_dir = room_root / "geometry"
     texture_paths: dict[tuple[str, int, int], str] = {}
     material_names: set[tuple[str, int]] = set()
+    texture_sources = texture_sources or []
 
-    for model in models:
-        for image_entry in model.images:
-            material_names.add((model.filename, image_entry.index))
-        tex_dir = room_root / "textures" / Path(model.filename).stem
-        for image_entry in model.images:
+    image_sources = [(model.filename, model.raw, model.images) for model in models]
+    image_sources.extend((source.filename, source.raw, source.images)
+                         for source in texture_sources)
+    for owner, source_data, image_entries in image_sources:
+        for image_entry in image_entries:
+            material_names.add((owner, image_entry.index))
+        tex_dir = room_root / "textures" / Path(owner).stem
+        for image_entry in image_entries:
             for row in range(image_entry.clut_h if image_entry.has_clut else 1):
                 suffix = f"_pal_{row:02d}" if row else ""
                 filename = f"tex_{image_entry.index:02d}{suffix}.png"
-                export_image(model.raw, image_entry, row, tex_dir / filename)
-                rel = Path("textures") / Path(model.filename).stem / filename
-                texture_paths[(model.filename, image_entry.index, row)] = rel.as_posix()
+                export_image(source_data, image_entry, row, tex_dir / filename)
+                rel = Path("textures") / Path(owner).stem / filename
+                texture_paths[(owner, image_entry.index, row)] = rel.as_posix()
 
     textured_name = f"Room_{room}_textured.obj"
     geometry_name = f"Room_{room}_geometry.obj"
@@ -724,10 +862,11 @@ def export_room(room: str, stage: str, models: list[HmdModel], output_root: Path
                      "output_triangles": total_out_tris, "uv_corners": total_uv},
         "transform": {"rotation_x_degrees": rotation_x, "face_direction": face_direction,
                       "rotation_180_mapping": "(x,y,z) -> (x,-y,-z)" if rotation_x % 360 == 180 else None},
-        "textures": {"images": sum(len(m.images) for m in models),
+        "textures": {"images": (sum(len(m.images) for m in models) +
+                                  sum(len(source.images) for source in texture_sources)),
                      "image_inventory": [
                          {
-                             "model": m.filename,
+                             "source": owner,
                              "image_index": image.index,
                              "image_rect": [image.x, image.y, image.width, image.h],
                              "clut_rect": (
@@ -735,7 +874,13 @@ def export_room(room: str, stage: str, models: list[HmdModel], output_root: Path
                                  if image.has_clut else None
                              ),
                          }
-                         for m in models for image in m.images
+                         for owner, _raw, image_entries in image_sources
+                         for image in image_entries
+                     ],
+                     "external_sources": [
+                         {"file": source.filename, "kind": source.kind,
+                          "size_bytes": len(source.raw), "images": len(source.images)}
+                         for source in texture_sources
                      ],
                      "materials_defined": len(material_names),
                      "materials_referenced": len({(p.material_owner, p.material_index)
@@ -769,40 +914,76 @@ def export_room(room: str, stage: str, models: list[HmdModel], output_root: Path
 
 
 def run_export(archive_path: Path, table_path: Path, output_root: Path,
-               room_filter: Optional[str], rotation_x: int, face_direction: str) -> list[dict]:
+               room_filter: Optional[str], rotation_x: int, face_direction: str,
+               disc_file: Optional[str] = None) -> list[dict]:
     archive = archive_path.read_bytes()
     table = parse_modfs_table(table_path)
-    extracted = extract_segments(archive, archive_path, table)
+    extracted = extract_segments(archive, archive_path, table, disc_file=disc_file)
     buckets: dict[tuple[str, str], list[tuple[Segment, bytes]]] = defaultdict(list)
     for seg, raw in extracted:
-        if not is_room_mesh_segment(seg):
+        try:
+            stage_dir, room = room_code_from_path(seg.path)
+        except ValueError:
             continue
-        stage_dir, room = room_code_from_path(seg.path)
         if room_filter and room.upper() != room_filter.upper():
             continue
         buckets[(stage_dir.replace("STAGE", ""), room)].append((seg, raw))
     if not buckets:
-        raise ValueError("No room mesh HMD segments matched this archive/filter")
+        raise ValueError("No room-scoped resources matched this archive/filter")
 
     manifests = []
     failures = []
     for (stage, room), items in sorted(buckets.items()):
+        model_items = [(seg, raw) for seg, raw in items if is_room_mesh_segment(seg)]
+        if not model_items:
+            continue
         try:
             models = []
-            for seg, raw in sorted(items, key=lambda x: x[0].path):
+            for seg, raw in sorted(model_items, key=lambda x: x[0].path):
                 filename = Path(seg.path).name
                 model = parse_hmd(filename, raw)
                 models.append(model)
                 raw_dir = output_root / f"STAGE{stage}" / room / "raw_hmd"
                 raw_dir.mkdir(parents=True, exist_ok=True)
                 (raw_dir / filename).write_bytes(raw)
-            unresolved_textures = resolve_room_textures(models)
-            manifest = export_room(room, stage, models, output_root, rotation_x, face_direction)
+
+            model_paths = {seg.path for seg, _raw in model_items}
+            texture_sources = []
+            resource_records = []
+            for seg, raw in sorted(items, key=lambda x: x[0].path):
+                if seg.path in model_paths:
+                    continue
+                filename = Path(seg.path).name
+                suffix = Path(filename).suffix.upper()
+                if suffix not in (".BIN", ".TIM", ".HMD") and "TIM" not in filename.upper():
+                    continue
+                source = discover_texture_source(filename, raw)
+                if source is None:
+                    resource_records.append({
+                        "file": seg.path, "size": len(raw),
+                        "texture_images": 0, "recognized_as": None,
+                    })
+                    continue
+                texture_sources.append(source)
+                resource_records.append({
+                    "file": seg.path, "size": len(raw),
+                    "texture_images": len(source.images), "recognized_as": source.kind,
+                })
+                raw_dir = output_root / f"STAGE{stage}" / room / "raw_resources"
+                raw_dir.mkdir(parents=True, exist_ok=True)
+                (raw_dir / filename).write_bytes(raw)
+
+            unresolved_textures = resolve_room_textures(models, texture_sources)
+            manifest = export_room(room, stage, models, output_root,
+                                   rotation_x, face_direction, texture_sources)
             manifest["archive"] = archive_path.name
+            manifest["archive_member"] = disc_file
             manifest["archive_size"] = len(archive)
+            manifest["resource_segments"] = resource_records
             manifest["validated_segments"] = [
                 {"file": seg.path, "offset": seg.offset, "size": seg.size,
-                 "expected_crc32": f"{seg.crc32:08X}", "actual_crc32": f"{zlib.crc32(raw) & 0xFFFFFFFF:08X}"}
+                 "expected_crc32": f"{seg.crc32:08X}",
+                 "actual_crc32": f"{zlib.crc32(raw) & 0xFFFFFFFF:08X}"}
                 for seg, raw in items
             ]
             room_root = output_root / f"STAGE{stage}" / room
@@ -810,12 +991,12 @@ def run_export(archive_path: Path, table_path: Path, output_root: Path,
             manifests.append(manifest)
             print(f"[OK] STAGE{stage}/{room}: {manifest['geometry']['vertices']} vertices, "
                   f"{manifest['geometry']['output_triangles']} triangles, "
-                  f"{manifest['textures']['images']} embedded images")
+                  f"{manifest['textures']['images']} texture images")
             if unresolved_textures:
                 print(
                     f"[WARN] STAGE{stage}/{room}: {len(unresolved_textures)} polygon texture(s) "
-                    "unresolved; geometry was exported with neutral materials. "
-                    "See manifest.json -> textures.unresolved_polygons."
+                    "unresolved; see manifest.json -> textures.unresolved_polygons.",
+                    file=sys.stderr,
                 )
         except (ValueError, struct.error) as exc:
             failures.append((stage, room, str(exc)))
@@ -829,24 +1010,114 @@ def run_export(archive_path: Path, table_path: Path, output_root: Path,
     return manifests
 
 
+def run_export_disc(disc_root: Path, table_path: Path, output_root: Path,
+                    room_filter: Optional[str], rotation_x: int,
+                    face_direction: str) -> list[dict]:
+    """Find the PS1 archive files referenced by modfs_pc.h below a mounted CD root."""
+    root = disc_root.resolve()
+    if not root.is_dir():
+        raise ValueError(f"Disc root is not a directory: {root}")
+    table = parse_modfs_table(table_path)
+    wanted_archives = set()
+    for seg in table:
+        try:
+            _stage_dir, room = room_code_from_path(seg.path)
+        except ValueError:
+            continue
+        if room_filter and room.upper() != room_filter.upper():
+            continue
+        wanted_archives.add(seg.disc_file.replace("\\", "/").strip("/"))
+    if not wanted_archives:
+        raise ValueError("The resource table contains no matching stage-room archive entries")
+
+    relative_index: dict[str, Path] = {}
+    basename_index: dict[str, list[Path]] = defaultdict(list)
+    for path in root.rglob("*"):
+        if not path.is_file():
+            continue
+        rel = path.relative_to(root).as_posix().lower()
+        relative_index[rel] = path
+        basename_index[path.name.lower()].append(path)
+
+    found = []
+    missing = []
+    for member in sorted(wanted_archives):
+        key = member.lower()
+        path = relative_index.get(key)
+        if path is None:
+            matches = basename_index.get(Path(member).name.lower(), [])
+            suffix_matches = [
+                candidate for candidate in matches
+                if candidate.as_posix().replace("\\", "/").lower().endswith("/" + key)
+            ]
+            if len(suffix_matches) == 1:
+                path = suffix_matches[0]
+            elif len(matches) == 1:
+                path = matches[0]
+            elif len(matches) > 1:
+                raise ValueError(
+                    f"Ambiguous disc archive {member}: " +
+                    ", ".join(str(candidate) for candidate in matches)
+                )
+        if path is None:
+            missing.append(member)
+        else:
+            found.append((member, path))
+
+    if missing:
+        print("[WARN] Disc archives not found: " + ", ".join(missing), file=sys.stderr)
+    if not found:
+        raise ValueError(f"No indexed PS1 stage archives were found under {root}")
+
+    manifests = []
+    failures = []
+    for member, archive_path in found:
+        try:
+            manifests.extend(run_export(
+                archive_path, table_path, output_root, room_filter,
+                rotation_x, face_direction, disc_file=member
+            ))
+        except (OSError, ValueError, struct.error) as exc:
+            failures.append((member, str(exc)))
+            print(f"[SKIP] {member}: {exc}", file=sys.stderr)
+            if room_filter:
+                raise
+    print(f"[DISC] Located {len(found)}/{len(wanted_archives)} indexed archives under {root}")
+    if failures:
+        print(f"[WARNING] {len(failures)} archive(s) could not be exported.", file=sys.stderr)
+    if not manifests:
+        raise ValueError("No rooms could be exported from the mounted disc")
+    return manifests
+
+
 def main(argv: Optional[list[str]] = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("archive", type=Path, help="PS1 B/STGBG*.BIN archive")
+    parser.add_argument("archive", type=Path, nargs="?",
+                        help="Optional PS1 B/STGBG*.BIN archive")
+    parser.add_argument("--disc-root", type=Path, default=None,
+                        help="Mounted/extracted PS1 CD root, e.g. D:\\\\")
     parser.add_argument("--table", type=Path, default=None,
                         help="Path to RESPeCt port/src/mods/tables/modfs_pc.h (default: repo-relative)")
     parser.add_argument("--output", type=Path, default=Path("stage_export"),
                         help="Output root directory (default: ./stage_export)")
-    parser.add_argument("--room", help="Export only this room code, e.g. 0700")
+    parser.add_argument("--room", help="Export only this room code, e.g. 0D03")
     parser.add_argument("--rotation-x", type=int, default=180,
                         help="Corrective X rotation in degrees (default: 180)")
     parser.add_argument("--face-direction", choices=("inward", "outward"), default="inward",
                         help="Global face direction; inward is the requested default")
     args = parser.parse_args(argv)
+    if bool(args.archive) == bool(args.disc_root):
+        parser.error("provide either an archive file or --disc-root")
+
     repo_root = Path(__file__).resolve().parents[1]
     table_path = args.table or (repo_root / "port/src/mods/tables/modfs_pc.h")
     try:
-        manifests = run_export(args.archive, table_path, args.output, args.room,
-                               args.rotation_x, args.face_direction)
+        if args.disc_root:
+            manifests = run_export_disc(args.disc_root, table_path, args.output, args.room,
+                                        args.rotation_x, args.face_direction)
+        else:
+            manifests = run_export(args.archive, table_path, args.output, args.room,
+                                   args.rotation_x, args.face_direction)
         print(f"Exported {len(manifests)} room(s) to {args.output.resolve()}")
         return 0
     except (OSError, ValueError, struct.error) as exc:
