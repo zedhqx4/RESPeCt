@@ -39,7 +39,128 @@ def make_model(name, images=None):
     )
 
 
+
+def make_split_vram_model(name="0006_A.HMD", pixel_values=(0x1111, 0x2222, 0x3333)):
+    """A 4bpp polygon whose UV rectangle spans three separate VRAM uploads."""
+    raw = bytearray(40000)
+
+    def fill_words(offset, count, value):
+        import struct
+        raw[offset:offset + count * 2] = struct.pack("<H", value) * count
+
+    # Image #13: upper strip, VRAM words X=782..799, rows 0..63.
+    fill_words(0, 18 * 64, pixel_values[0])
+    # Image #14: lower-left strip, VRAM words X=768..785, rows 64..191.
+    fill_words(3000, 18 * 128, pixel_values[1])
+    # Image #5: lower-right strip, VRAM words X=786..799, rows 64..111.
+    fill_words(9000, 14 * 48, pixel_values[2])
+
+    # The polygon's selected CLUT is at (320,481), independent of the
+    # pixel uploads. The other two image records carry CLUTs at Y=480.
+    fill_words(30000, 16, 0x001F)
+    fill_words(30032, 16, 0x03E0)
+    fill_words(30064, 16, 0x7C00)
+
+    images = [
+        pc.shared.ImageEntry(
+            0, 782, 0, 18, 64, 0,
+            320, 481, 16, 1, 30000, True, 4,
+        ),
+        pc.shared.ImageEntry(
+            1, 768, 64, 18, 128, 3000,
+            320, 480, 16, 1, 30032, True, 4,
+        ),
+        pc.shared.ImageEntry(
+            2, 786, 64, 14, 48, 9000,
+            368, 480, 16, 1, 30064, True, 4,
+        ),
+    ]
+    polygon = pc.shared.Polygon(
+        "GT4",
+        (0, 1, 2, 3),
+        ((56, 0), (126, 0), (56, 66), (126, 66)),
+        (481 << 6) | 20,
+        0x000C,
+    )
+    group = pc.shared.PrimitiveGroup("GT4", 0x2C, 1, 0, 36, 0)
+    return pc.shared.HmdModel(
+        name, bytes(raw), [], [group], [],
+        [(0, 0, 0), (1, 0, 0), (0, 1, 0), (1, 1, 0)],
+        images, [(group, [polygon])],
+    )
+
+
 class PCStageExporterV2Tests(unittest.TestCase):
+
+    def test_vram_reconstruction_resolves_uvs_spanning_three_image_blocks(self):
+        model = make_split_vram_model()
+        sources, audit = pc.reconstruct_hmd_vram_pages([model])
+
+        polygon = model.polygons_by_group[0][1][0]
+        self.assertEqual(audit["summary"]["resolved_polygons"], 1)
+        self.assertEqual(audit["polygons"][0]["missing_pixel_words_in_uv_bounds"], 0)
+        self.assertEqual(audit["polygons"][0]["missing_palette_words"], 0)
+        self.assertEqual(polygon.texture_resolution_scope, "hmd_vram_page")
+        self.assertEqual(polygon.material_owner, sources[0].filename)
+        self.assertEqual(len(sources), 1)
+        self.assertEqual(len(sources[0].images), 1)
+
+        entry = sources[0].images[0]
+        page_data = sources[0].raw
+        # U=56 maps to word X=782; U=126 maps to word X=799.
+        self.assertEqual(
+            page_data[entry.pixels_offset + 0 * 128 + 14 * 2:
+                      entry.pixels_offset + 0 * 128 + 14 * 2 + 2],
+            b"\\x11\\x11",
+        )
+        # At V=66 the same polygon crosses into the two lower uploads.
+        self.assertEqual(
+            page_data[entry.pixels_offset + 66 * 128 + 14 * 2:
+                      entry.pixels_offset + 66 * 128 + 14 * 2 + 2],
+            b"\\x22\\x22",
+        )
+        self.assertEqual(
+            page_data[entry.pixels_offset + 66 * 128 + 31 * 2:
+                      entry.pixels_offset + 66 * 128 + 31 * 2 + 2],
+            b"\\x33\\x33",
+        )
+        self.assertEqual(
+            polygon.normalized_uvs,
+            (
+                (56 / 256, 1.0),
+                (126 / 256, 1.0),
+                (56 / 256, 1.0 - 66 / 256),
+                (126 / 256, 1.0 - 66 / 256),
+            ),
+        )
+
+    def test_vram_reconstruction_keeps_hmd_banks_separate(self):
+        model_a = make_split_vram_model("0006_A.HMD", (0x1111, 0x2222, 0x3333))
+        model_b = make_split_vram_model("0006_B.HMD", (0x4444, 0x5555, 0x6666))
+        sources, audit = pc.reconstruct_hmd_vram_pages([model_a, model_b])
+
+        self.assertEqual(len(sources), 2)
+        self.assertNotEqual(sources[0].filename, sources[1].filename)
+        self.assertNotEqual(sources[0].raw, sources[1].raw)
+        poly_a = model_a.polygons_by_group[0][1][0]
+        poly_b = model_b.polygons_by_group[0][1][0]
+        self.assertNotEqual(poly_a.material_owner, poly_b.material_owner)
+        self.assertEqual(audit["summary"]["resolved_polygons"], 2)
+
+    def test_vram_reconstruction_does_not_fill_unwritten_uv_regions(self):
+        model = make_split_vram_model()
+        model.images = model.images[:2]
+        sources, audit = pc.reconstruct_hmd_vram_pages([model])
+
+        self.assertEqual(audit["summary"]["unresolved_polygons"], 1)
+        self.assertEqual(
+            audit["polygons"][0]["reason"],
+            "pixel_vram_has_unwritten_words_in_uv_bounds",
+        )
+        polygon = model.polygons_by_group[0][1][0]
+        self.assertIsNone(polygon.material_index)
+        self.assertEqual(sources, [])
+
     def test_sibling_hmd_match_is_reported_but_never_assigned(self):
         model_a = make_model("0006_A.HMD")
         model_b = make_model("0006_B.HMD", [make_image()])
