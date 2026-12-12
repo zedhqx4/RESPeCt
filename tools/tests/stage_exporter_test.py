@@ -137,6 +137,13 @@ class StageExporterTests(unittest.TestCase):
         import struct
         bad = struct.pack("<II", 1, 0x1000) + bytes(32)
         self.assertEqual(exporter.parse_tim_container(bad), [])
+        self.assertEqual(exporter.parse_tim_container(bad, scan_fallback=False), [])
+
+    def test_stage_code_from_path_handles_shared_stage_banks(self):
+        path = "STAGE/STAGE05/MORITIM.BIN"
+        self.assertEqual(exporter.stage_code_from_path(path), "STAGE05")
+        with self.assertRaises(ValueError):
+            exporter.room_code_from_path(path)
 
 
 if __name__ == "__main__":
