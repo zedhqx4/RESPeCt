@@ -625,16 +625,33 @@ def resolve_polygon_texture(poly: Polygon, images: list[tuple[str, ImageEntry]])
                 break
             coords.append((local_x / entry.width, 1.0 - local_y / entry.h))
         if valid:
-            candidates.append((owner, entry.index, palette_row, tuple(coords), entry.width * entry.h))
+            candidates.append((owner, entry.index, palette_row, tuple(coords), entry))
+
     if len(candidates) == 1:
-        return candidates[0][:4]
+        owner, index, palette_row, normalized_uvs, _entry = candidates[0]
+        return owner, index, palette_row, normalized_uvs
+
     if not candidates:
         raise ValueError(
             f"No HMD image matches CLUT ({clut_x},{clut_y}), TPAGE=0x{poly.tpage:04X}, "
             f"UV={poly.uvs}"
         )
-    candidates.sort(key=lambda c: c[4])
-    return candidates[0][:4]
+
+    # Never guess between multiple images that satisfy the complete lookup.
+    # Picking the smallest image can silently bind a polygon to an unrelated
+    # room texture when two resources overlap in VRAM.
+    candidate_details = []
+    for owner, index, _palette_row, _coords, entry in candidates:
+        candidate_details.append(
+            f"{owner}[{index}] image=({entry.x},{entry.y},"
+            f"{entry.width},{entry.h}) CLUT=({entry.clut_x},{entry.clut_y},"
+            f"{entry.clut_w},{entry.clut_h})"
+        )
+    raise AmbiguousTextureMatch(
+        f"Ambiguous texture match for CLUT ({clut_x},{clut_y}), "
+        f"TPAGE=0x{poly.tpage:04X}, UV={poly.uvs}: " +
+        "; ".join(candidate_details)
+    )
 
 
 def resolve_room_textures(
@@ -644,8 +661,8 @@ def resolve_room_textures(
 ) -> list[dict]:
     """Resolve PC room polygons against embedded and discovered room-local images.
 
-    Uses the historical candidate-ranking behavior: compatible images are
-    ranked by image area when more than one fits.
+    A polygon is assigned only when exactly one complete CLUT/TPAGE/UV
+    candidate matches. Multiple matches are reported as ambiguous, never ranked.
     """
     texture_sources = texture_sources or []
     fallback_texture_sources = fallback_texture_sources or []
