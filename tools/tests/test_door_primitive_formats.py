@@ -28,7 +28,7 @@ class DoorPrimitiveFormatTests(unittest.TestCase):
     def test_primitive_layouts_are_explicit_and_have_expected_record_sizes(self):
         for raw_type, (kind, stride, indices, textured) in self.EXPECTED.items():
             with self.subTest(raw_type=hex(raw_type)):
-                spec = stage.PRIMITIVES[raw_type]
+                spec = stage.DOOR_PRIMITIVES[raw_type]
                 self.assertEqual(spec["kind"], kind)
                 self.assertEqual(spec["stride"], stride)
                 self.assertEqual(spec["index_offsets"], indices)
@@ -44,7 +44,7 @@ class DoorPrimitiveFormatTests(unittest.TestCase):
         expected = {}
         for i, (raw_type, (kind, stride, index_offsets, textured)) in enumerate(self.EXPECTED.items()):
             start = 0x200 + i * 0x40
-            spec = stage.PRIMITIVES[raw_type]
+            spec = stage.DOOR_PRIMITIVES[raw_type]
             for corner, offset in enumerate(index_offsets):
                 struct.pack_into("<H", data, start + offset, corner)
             for uv_offset in spec["uv_offsets"]:
@@ -57,7 +57,7 @@ class DoorPrimitiveFormatTests(unittest.TestCase):
             groups.append(group)
             expected[kind] = textured
 
-        parsed, vertices = stage.parse_polygons(bytes(data), groups, [[0, vertex_base, normal_base, 0]])
+        parsed, vertices = stage.parse_polygons(bytes(data), groups, [[0, vertex_base, normal_base, 0]], primitive_specs=stage.DOOR_PRIMITIVES)
         self.assertEqual(len(vertices), 4)
         self.assertEqual(len(parsed), len(self.EXPECTED))
         for group, polygons in parsed:
