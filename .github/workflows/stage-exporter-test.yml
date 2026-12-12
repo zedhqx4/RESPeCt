@@ -7,6 +7,7 @@ on:
     paths:
       - tools/export_stage_rooms.py
       - tools/export_pc_stage_rooms.py
+      - tools/pc_stage_shared.py
       - tools/export_door_assets.py
       - tools/audit_door_exports.py
       - tools/tests/test_door_exporter.py
@@ -31,6 +32,7 @@ jobs:
         run: |
           python -m py_compile tools/export_stage_rooms.py
           python -m py_compile tools/export_pc_stage_rooms.py
+          python -m py_compile tools/pc_stage_shared.py
           python -m py_compile tools/export_door_assets.py
           python -m py_compile tools/audit_door_exports.py
           python -m py_compile tools/tests/test_door_exporter.py
