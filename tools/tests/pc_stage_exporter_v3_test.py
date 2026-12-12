@@ -96,14 +96,14 @@ def pool_resource_from_model(model, relative_path):
     digest = hashlib.sha1(identity.encode("utf-8")).hexdigest()[:12]
     safe = re.sub(r"[^A-Za-z0-9_-]+", "__", relative_path)
     owner = f"GAMEPOOL_{digest}_{safe}_HMD_IMAGES"
-    return pool_v3.TexturePoolResource(
+    return pool_v2.TexturePoolResource(
         identity,
         owner,
         relative_path,
         "HMD images",
         None,
         [
-            pool_v3.PoolImage("HMD images", image.index, image)
+            pool_v2.PoolImage("HMD images", image.index, image)
             for image in model.images
         ],
         len(model.raw),
@@ -120,7 +120,7 @@ class GameTexturePoolTests(unittest.TestCase):
         resource = pool_resource_from_model(
             donor, "stage/STAGE10/1001/1001_A.HMD"
         )
-        pool = pool_v3.GameTexturePool.from_resources([resource])
+        pool = pool_v2.GameTexturePool.from_resources([resource])
         session, audit = pool.resolve_models([target])
 
         polygon = target.polygons_by_group[0][1][0]
@@ -161,17 +161,18 @@ class GameTexturePoolTests(unittest.TestCase):
         wrong_images = list(wrong_clut_model.images)
         wrong_images = [
             shared.ImageEntry(
-                image.index, image.x, image.y, image.w_words, image.h,
-                image.pixels_offset, 400, image.clut_y, image.clut_w,
+                image.index, 0, 400 + image.index * 20,
+                image.w_words, image.h, image.pixels_offset,
+                400, image.clut_y, image.clut_w,
                 image.clut_h, image.clut_offset, True, 4,
             )
             for image in wrong_images
         ]
-        irrelevant = pool_v3.TexturePoolResource(
+        irrelevant = pool_v2.TexturePoolResource(
             "irrelevant|HMD images", "GAMEPOOL_IRRELEVANT",
             "common/irrelevant.HMD", "HMD images", None,
             [
-                pool_v3.PoolImage("HMD images", image.index, image)
+                pool_v2.PoolImage("HMD images", image.index, image)
                 for image in wrong_images
             ],
             len(wrong_clut_model.raw), wrong_clut_model.raw,
@@ -179,7 +180,7 @@ class GameTexturePoolTests(unittest.TestCase):
 
         target = make_split_vram_model("target.HMD")
         target.images = []
-        pool = pool_v3.GameTexturePool.from_resources([valid, irrelevant])
+        pool = pool_v2.GameTexturePool.from_resources([valid, irrelevant])
         _session, audit = pool.resolve_models([target])
 
         self.assertEqual(audit["polygons"][0]["status"], "resolved")
@@ -274,7 +275,7 @@ class GameTexturePoolTests(unittest.TestCase):
         target = make_split_vram_model("target.HMD")
         target.images = []
 
-        pool = pool_v3.GameTexturePool.from_resources([first, second])
+        pool = pool_v2.GameTexturePool.from_resources([first, second])
         session, audit = pool.resolve_models([target])
 
         self.assertEqual(audit["polygons"][0]["status"], "resolved")
@@ -294,7 +295,7 @@ class GameTexturePoolTests(unittest.TestCase):
         target = make_split_vram_model("target.HMD")
         target.images = []
 
-        pool = pool_v3.GameTexturePool.from_resources([first, second])
+        pool = pool_v2.GameTexturePool.from_resources([first, second])
         session, audit = pool.resolve_models([target])
         result = audit["polygons"][0]
         polygon = target.polygons_by_group[0][1][0]
@@ -311,7 +312,7 @@ class GameTexturePoolTests(unittest.TestCase):
     def test_missing_texture_still_exports_original_uvs_and_obj_vt(self):
         target = make_split_vram_model("target.HMD")
         target.images = []
-        pool = pool_v3.GameTexturePool.from_resources([])
+        pool = pool_v2.GameTexturePool.from_resources([])
         session, audit = pool.resolve_models([target])
         polygon = target.polygons_by_group[0][1][0]
 
@@ -352,7 +353,7 @@ class GameTexturePoolTests(unittest.TestCase):
     def test_pool_summary_is_metadata_only_until_a_polygon_matches(self):
         donor = make_split_vram_model("donor.HMD")
         resource = pool_resource_from_model(donor, "STAGE00/0006/0006_A.HMD")
-        pool = pool_v3.GameTexturePool.from_resources([resource])
+        pool = pool_v2.GameTexturePool.from_resources([resource])
 
         summary = pool.summary()
         self.assertEqual(summary["resource_bank_count"], 1)
