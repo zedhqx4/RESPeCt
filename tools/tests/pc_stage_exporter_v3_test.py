@@ -1,0 +1,319 @@
+#!/usr/bin/env python3
+"""Tests for the game-wide lazy texture pool and PC stage exporter V3."""
+import struct
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+
+TOOLS = Path(__file__).resolve().parents[1]
+if str(TOOLS) not in sys.path:
+    sys.path.insert(0, str(TOOLS))
+
+import pc_stage_shared as shared
+import pc_texture_pool_v3 as pool_v3
+import export_pc_stage_rooms_v3 as pc
+
+
+def make_image(index=0):
+    return shared.ImageEntry(
+        index, 0, 0, 8, 16, 0,
+        32, 480, 16, 1, 64, True, 4,
+    )
+
+
+def make_model(name, images=None):
+    group = shared.PrimitiveGroup("FT3", 0x49, 1, 0, 20, 0)
+    polygon = shared.Polygon(
+        "FT3",
+        (0, 1, 2),
+        ((0, 0), (8, 0), (0, 8)),
+        (480 << 6) | 2,
+        0,
+    )
+    return shared.HmdModel(
+        name,
+        bytes(256),
+        [],
+        [group],
+        [],
+        [(0, 0, 0), (1, 0, 0), (0, 1, 0)],
+        list(images or []),
+        [(group, [polygon])],
+    )
+
+
+def make_split_vram_model(
+    name="0006_A.HMD",
+    pixel_values=(0x1111, 0x2222, 0x3333),
+):
+    """A 4bpp polygon whose UV rectangle spans three separate VRAM uploads."""
+    raw = bytearray(40000)
+
+    def fill_words(offset, count, value):
+        raw[offset:offset + count * 2] = struct.pack("<H", value) * count
+
+    fill_words(0, 18 * 64, pixel_values[0])
+    fill_words(3000, 18 * 128, pixel_values[1])
+    fill_words(9000, 14 * 48, pixel_values[2])
+    fill_words(30000, 16, 0x001F)
+    fill_words(30032, 16, 0x03E0)
+    fill_words(30064, 16, 0x7C00)
+
+    images = [
+        shared.ImageEntry(
+            0, 782, 0, 18, 64, 0,
+            320, 481, 16, 1, 30000, True, 4,
+        ),
+        shared.ImageEntry(
+            1, 768, 64, 18, 128, 3000,
+            320, 480, 16, 1, 30032, True, 4,
+        ),
+        shared.ImageEntry(
+            2, 786, 64, 14, 48, 9000,
+            368, 480, 16, 1, 30064, True, 4,
+        ),
+    ]
+    polygon = shared.Polygon(
+        "GT4",
+        (0, 1, 2, 3),
+        ((56, 0), (126, 0), (56, 66), (126, 66)),
+        (481 << 6) | 20,
+        0x000C,
+    )
+    group = shared.PrimitiveGroup("GT4", 0x2C, 1, 0, 36, 0)
+    return shared.HmdModel(
+        name, bytes(raw), [], [group], [],
+        [(0, 0, 0), (1, 0, 0), (0, 1, 0), (1, 1, 0)],
+        images, [(group, [polygon])],
+    )
+
+
+def pool_resource_from_model(model, relative_path):
+    identity = relative_path + "|HMD images"
+    import hashlib
+    import re
+    digest = hashlib.sha1(identity.encode("utf-8")).hexdigest()[:12]
+    safe = re.sub(r"[^A-Za-z0-9_-]+", "__", relative_path)
+    owner = f"GAMEPOOL_{digest}_{safe}_HMD_IMAGES"
+    return pool_v3.TexturePoolResource(
+        identity,
+        owner,
+        relative_path,
+        "HMD images",
+        None,
+        [
+            pool_v3.PoolImage("HMD images", image.index, image)
+            for image in model.images
+        ],
+        len(model.raw),
+        model.raw,
+    )
+
+
+class GameTexturePoolTests(unittest.TestCase):
+    def test_global_pool_finds_texture_in_another_room_and_stitches_image_blocks(self):
+        donor = make_split_vram_model("1001_HMD.HMD")
+        target = make_split_vram_model("1002_HMD.HMD")
+        target.images = []
+
+        resource = pool_resource_from_model(
+            donor, "stage/STAGE10/1001/1001_A.HMD"
+        )
+        pool = pool_v3.GameTexturePool.from_resources([resource])
+        session, audit = pool.resolve_models([target])
+
+        polygon = target.polygons_by_group[0][1][0]
+        result = audit["polygons"][0]
+        self.assertEqual(result["status"], "resolved")
+        self.assertEqual(result["selected_source"], resource.relative_path)
+        self.assertEqual(result["candidate_count"], 1)
+        self.assertEqual(polygon.texture_resolution_scope, "game_wide_lazy_pool")
+        self.assertEqual(polygon.material_owner, resource.owner)
+        self.assertEqual(audit["summary"]["uv_preserved_polygons"], 1)
+
+        source = session.texture_sources()[0]
+        entry = source.images[0]
+        data = source.raw
+        # The page is 256 texels wide = 64 words at 4bpp.
+        self.assertEqual(entry.width, 256)
+        self.assertEqual(
+            data[entry.pixels_offset + 14 * 2:
+                 entry.pixels_offset + 14 * 2 + 2],
+            b"\x11\x11",
+        )
+        self.assertEqual(
+            data[entry.pixels_offset + 66 * 128 + 14 * 2:
+                 entry.pixels_offset + 66 * 128 + 14 * 2 + 2],
+            b"\x22\x22",
+        )
+        self.assertEqual(
+            data[entry.pixels_offset + 66 * 128 + 31 * 2:
+                 entry.pixels_offset + 66 * 128 + 31 * 2 + 2],
+            b"\x33\x33",
+        )
+
+    def test_texture_payloads_are_loaded_only_for_metadata_candidates(self):
+        donor = make_split_vram_model("donor.HMD")
+        valid = pool_resource_from_model(donor, "STAGE10/1001/donor.HMD")
+
+        wrong_clut_model = make_split_vram_model("irrelevant.HMD")
+        wrong_images = list(wrong_clut_model.images)
+        wrong_images[0] = shared.ImageEntry(
+            0, 782, 0, 18, 64, 0,
+            400, 481, 16, 1, 30000, True, 4,
+        )
+        irrelevant = pool_v3.TexturePoolResource(
+            "irrelevant|HMD images", "GAMEPOOL_IRRELEVANT",
+            "common/irrelevant.HMD", "HMD images", None,
+            [
+                pool_v3.PoolImage("HMD images", image.index, image)
+                for image in wrong_images
+            ],
+            len(wrong_clut_model.raw), wrong_clut_model.raw,
+        )
+
+        target = make_split_vram_model("target.HMD")
+        target.images = []
+        pool = pool_v3.GameTexturePool.from_resources([valid, irrelevant])
+        _session, audit = pool.resolve_models([target])
+
+        self.assertEqual(audit["polygons"][0]["status"], "resolved")
+        self.assertEqual(valid.load_count, 1)
+        self.assertEqual(irrelevant.load_count, 0)
+
+    def test_identical_candidates_from_different_game_resources_are_equivalent(self):
+        first_model = make_split_vram_model("first.HMD")
+        second_model = make_split_vram_model("second.HMD")
+        first = pool_resource_from_model(first_model, "STAGE10/1001/first.HMD")
+        second = pool_resource_from_model(second_model, "STAGE02/0200/second.HMD")
+        target = make_split_vram_model("target.HMD")
+        target.images = []
+
+        pool = pool_v3.GameTexturePool.from_resources([first, second])
+        session, audit = pool.resolve_models([target])
+
+        self.assertEqual(audit["polygons"][0]["status"], "resolved")
+        self.assertEqual(audit["polygons"][0]["candidate_count"], 2)
+        self.assertEqual(audit["polygons"][0]["equivalent_candidate_count"], 2)
+        self.assertEqual(len(session.texture_sources()), 1)
+
+    def test_different_global_candidates_are_ambiguous_not_arbitrarily_selected(self):
+        first_model = make_split_vram_model(
+            "first.HMD", (0x1111, 0x2222, 0x3333)
+        )
+        second_model = make_split_vram_model(
+            "second.HMD", (0x1111, 0x2222, 0x7777)
+        )
+        first = pool_resource_from_model(first_model, "STAGE10/1001/first.HMD")
+        second = pool_resource_from_model(second_model, "STAGE02/0200/second.HMD")
+        target = make_split_vram_model("target.HMD")
+        target.images = []
+
+        pool = pool_v3.GameTexturePool.from_resources([first, second])
+        session, audit = pool.resolve_models([target])
+        result = audit["polygons"][0]
+        polygon = target.polygons_by_group[0][1][0]
+
+        self.assertEqual(result["status"], "unresolved")
+        self.assertEqual(result["candidate_count"], 2)
+        self.assertEqual(result["reason"], "ambiguous_game_pool_candidates_differ")
+        self.assertEqual(polygon.texture_resolution_scope,
+                         "game_pool_uv_preserved_placeholder")
+        self.assertEqual(polygon.texture_resolution_error,
+                         "ambiguous_game_pool_candidates_differ")
+        self.assertEqual(session.placeholder_count, 1)
+
+    def test_missing_texture_still_exports_original_uvs_and_obj_vt(self):
+        target = make_split_vram_model("target.HMD")
+        target.images = []
+        pool = pool_v3.GameTexturePool.from_resources([])
+        session, audit = pool.resolve_models([target])
+        polygon = target.polygons_by_group[0][1][0]
+
+        self.assertEqual(audit["polygons"][0]["status"], "unresolved")
+        self.assertTrue(audit["polygons"][0]["uv_preserved"])
+        self.assertEqual(
+            polygon.normalized_uvs,
+            (
+                (56 / 256, 1.0),
+                (126 / 256, 1.0),
+                (56 / 256, 1.0 - 66 / 256),
+                (126 / 256, 1.0 - 66 / 256),
+            ),
+        )
+        self.assertIsNotNone(polygon.material_index)
+        self.assertEqual(session.placeholder_count, 1)
+
+        with tempfile.TemporaryDirectory() as temp_dir:
+            shared.export_room(
+                "1002", "10", [target], Path(temp_dir),
+                texture_sources=session.texture_sources(),
+            )
+            obj_path = (
+                Path(temp_dir) / "STAGE10" / "1002" /
+                "geometry" / "Room_1002_textured.obj"
+            )
+            obj_text = obj_path.read_text(encoding="utf-8")
+            self.assertEqual(
+                sum(line.startswith("vt ") for line in obj_text.splitlines()),
+                4,
+            )
+            faces = [line for line in obj_text.splitlines()
+                     if line.startswith("f ")]
+            self.assertTrue(faces)
+            self.assertTrue(all("/" in token for line in faces
+                                for token in line.split()[1:]))
+
+    def test_pool_summary_is_metadata_only_until_a_polygon_matches(self):
+        donor = make_split_vram_model("donor.HMD")
+        resource = pool_resource_from_model(donor, "STAGE00/0006/0006_A.HMD")
+        pool = pool_v3.GameTexturePool.from_resources([resource])
+
+        summary = pool.summary()
+        self.assertEqual(summary["resource_bank_count"], 1)
+        self.assertEqual(summary["image_record_count"], 3)
+        self.assertIn("metadata indexed", summary["payload_policy"])
+        self.assertEqual(resource.load_count, 0)
+
+
+class ExistingDiagnosticTests(unittest.TestCase):
+    def test_sibling_hmd_match_is_reported_but_never_assigned_by_old_audit(self):
+        model_a = make_model("0006_A.HMD")
+        model_b = make_model("0006_B.HMD", [make_image()])
+
+        audit = pc.build_global_texture_audit([model_a, model_b], [])
+        result = audit["polygons"][0]
+
+        self.assertEqual(result["model"], "0006_A.HMD")
+        self.assertEqual(result["global_status"], "unique_sibling_geometry_hmd")
+        self.assertEqual(result["candidate_count"], 1)
+        self.assertIsNone(model_a.polygons_by_group[0][1][0].material_owner)
+
+    def test_duplicate_global_candidates_are_marked_ambiguous(self):
+        model_a = make_model("0006_A.HMD")
+        model_b = make_model("0006_B.HMD", [make_image(0)])
+        model_c = make_model("0006_C.HMD", [make_image(1)])
+
+        audit = pc.build_global_texture_audit(
+            [model_a, model_b, model_c], []
+        )
+        result = audit["polygons"][0]
+        self.assertEqual(result["global_status"], "ambiguous")
+        self.assertEqual(result["candidate_count"], 2)
+
+    def test_old_scoped_resolver_remains_a_diagnostic_baseline(self):
+        model_a = make_model("0006_A.HMD", [make_image()])
+        audit = pc.build_global_texture_audit([model_a], [])
+        shared.resolve_room_textures([model_a], [])
+        pc.attach_scoped_resolution_to_audit(audit, [model_a])
+
+        self.assertEqual(
+            audit["polygons"][0]["existing_scoped_resolution"]["scope"],
+            "model_hmd",
+        )
+        self.assertEqual(audit["summary"]["existing_scoped_resolved"], 1)
+
+
+if __name__ == "__main__":
+    unittest.main(verbosity=2)
