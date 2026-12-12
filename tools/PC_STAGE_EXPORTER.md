@@ -34,7 +34,7 @@ For each STAGExx/ROOM directory, the exporter recursively inspects every file in
 - HMDs that do not parse as room meshes are checked for embedded HMD image primitives.
 - Every file's bytes are searched for valid standard TIM blocks and HMD image primitives. This includes TIM data embedded inside arbitrary BIN or other wrapper files.
 - Resources from sibling room directories or the parent stage directory are not mixed into a room. The room folder is the complete candidate set for that export.
-- The PC helper uses the earlier CLUT/TPAGE/UV resolver behavior: when multiple compatible images fit, it selects the smallest matching image, as in the geometry baseline. Unused images and palette rows are not written into the room's texture folder.
+- The PC helper resolves every polygon against complete CLUT/TPAGE/UV constraints. It assigns a texture only when exactly one candidate matches; when multiple image entries fit, it records an explicit ambiguity with each candidate source and image rectangle instead of silently choosing one. Unused images and palette rows are not written into the room's texture folder.
 - Unresolved polygons keep their diagnostic information in manifest.json. The PC inventory lists every scanned file and all recognized TIM/HMD image sources.
 - Every readable source file is preserved, even when it is not currently recognized or referenced by a polygon. HMD files are copied to `raw_hmd/`; all other files (including BIN, DAT, TIM, PAK, extensionless, and nested resources) are copied to `raw_resources/room/`, preserving their relative paths. `used_by_room` remains a separate manifest flag and does not control whether a file is archived.
 
