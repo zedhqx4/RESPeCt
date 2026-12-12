@@ -96,6 +96,38 @@ def room_candidates(room_dir: Path) -> list[Path]:
     )
 
 
+def archive_room_files(
+    input_root: Path,
+    room_dir: Path,
+    room_output: Path,
+    room_files: list[Path],
+    file_data: dict[Path, bytes],
+) -> list[dict]:
+    """Preserve every readable source file, not only files that supplied textures.
+
+    HMDs go to raw_hmd; every other file (BIN, DAT, TIM, PAK, extensionless,
+    and nested resources) goes to raw_resources/room with its relative path.
+    """
+    archived = []
+    for path in room_files:
+        if path not in file_data:
+            continue
+        relative = path.relative_to(room_dir)
+        if path.suffix.upper() == ".HMD":
+            destination = room_output / "raw_hmd" / relative
+        else:
+            destination = room_output / "raw_resources" / "room" / relative
+        destination.parent.mkdir(parents=True, exist_ok=True)
+        destination.write_bytes(file_data[path])
+        archived.append({
+            "file": path.relative_to(input_root).as_posix(),
+            "copied_to": destination.relative_to(room_output).as_posix(),
+            "size_bytes": len(file_data[path]),
+            "category": "hmd" if path.suffix.upper() == ".HMD" else "room_resource",
+        })
+    return archived
+
+
 def export_pc_room(
     input_root: Path,
     stage_dir: Path,
@@ -258,34 +290,26 @@ def export_pc_room(
     )
 
     room_output = output_root / f"STAGE{stage}" / room
-    raw_hmd_dir = room_output / "raw_hmd"
-    for path in hmd_files:
-        if path not in file_data:
-            continue
-        relative = path.relative_to(room_dir)
-        destination = raw_hmd_dir / relative
-        destination.parent.mkdir(parents=True, exist_ok=True)
-        destination.write_bytes(file_data[path])
+    archived_source_files = archive_room_files(
+        input_root, room_dir, room_output, room_files, file_data
+    )
 
-    # Preserve original room resources only when a texture from the file was
-    # actually referenced by one or more room polygons.
-    raw_resources_dir = room_output / "raw_resources" / "room"
-    used_resource_records = []
+    # Usage is metadata, not a filter for preservation: even unrecognized or
+    # currently unused room files remain available for later format analysis.
     for record in room_resource_inventory:
         relative = record["file"]
         path = input_root / Path(relative)
         owner_prefix = source_key(path, input_root)
-        used = (
+        record["used_by_room"] = (
             owner_prefix in used_owners or
             any(owner.startswith(owner_prefix + "__") for owner in used_owners)
         )
-        record["used_by_room"] = used
-        if used:
-            used_resource_records.append(record)
-            if path in file_data:
-                destination = raw_resources_dir / path.relative_to(room_dir)
-                destination.parent.mkdir(parents=True, exist_ok=True)
-                destination.write_bytes(file_data[path])
+        archived = next(
+            (item for item in archived_source_files if item["file"] == relative),
+            None,
+        )
+        if archived:
+            record["copied_to"] = archived["copied_to"]
 
     manifest.update({
         "source_version": "PC loose files",
@@ -293,6 +317,8 @@ def export_pc_room(
         "source_stage_directory": stage_dir.relative_to(input_root).as_posix(),
         "source_room_directory": room_dir.relative_to(input_root).as_posix(),
         "source_file_count": len(room_files),
+        "source_files_archived": archived_source_files,
+        "source_files_archived_count": len(archived_source_files),
         "source_files_scanned": [
             {
                 "file": record["file"],
@@ -302,6 +328,7 @@ def export_pc_room(
                 "hmd_images": record.get("hmd_images", 0),
                 "recognized_as": record.get("recognized_as", []),
                 "used_by_room": record.get("used_by_room", False),
+                "copied_to": record.get("copied_to"),
                 **({"error": record["error"]} if "error" in record else {}),
             }
             for record in room_resource_inventory
