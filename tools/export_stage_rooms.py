@@ -193,12 +193,20 @@ def extract_segments(archive: bytes, archive_path: Path, table: list[Segment],
     return out
 
 
+def stage_code_from_path(path: str) -> str:
+    parts = [part for part in path.replace("\\", "/").split("/") if part]
+    if (len(parts) < 3 or parts[0].upper() != "STAGE" or
+            not parts[1].upper().startswith("STAGE")):
+        raise ValueError(f"Not a stage-scoped resource path: {path}")
+    return parts[1]
+
+
 def room_code_from_path(path: str) -> tuple[str, str]:
     parts = [part for part in path.replace("\\", "/").split("/") if part]
-    if (len(parts) < 4 or parts[0].upper() != "STAGE" or
-            not parts[1].upper().startswith("STAGE")):
+    stage = stage_code_from_path(path)
+    if len(parts) < 4:
         raise ValueError(f"Not a room-scoped stage resource path: {path}")
-    return parts[-3], parts[-2]
+    return stage, parts[-2]
 
 
 def is_room_mesh_segment(seg: Segment) -> bool:
@@ -640,12 +648,16 @@ def parse_hmd(filename: str, data: bytes) -> HmdModel:
 
 
 def resolve_room_textures(models: list[HmdModel],
-                          texture_sources: Optional[list[TextureSource]] = None) -> list[dict]:
-    """Resolve polygons against A/B HMD images and discovered room resources."""
+                          texture_sources: Optional[list[TextureSource]] = None,
+                          fallback_texture_sources: Optional[list[TextureSource]] = None) -> list[dict]:
+    """Resolve local room/stage textures first, then optional disc-wide TIM sources."""
     texture_sources = texture_sources or []
-    catalog = ([(model.filename, image) for model in models for image in model.images] +
-               [(source.filename, image)
-                for source in texture_sources for image in source.images])
+    fallback_texture_sources = fallback_texture_sources or []
+    local_catalog = ([(model.filename, image) for model in models for image in model.images] +
+                     [(source.filename, image)
+                      for source in texture_sources for image in source.images])
+    fallback_catalog = [(source.filename, image)
+                        for source in fallback_texture_sources for image in source.images]
     unresolved: list[dict] = []
     for model in models:
         for group, polygons in model.polygons_by_group:
@@ -653,9 +665,23 @@ def resolve_room_textures(models: list[HmdModel],
                 if not getattr(poly, "textured", True):
                     continue
                 try:
-                    owner, index, palette_row, uv = resolve_polygon_texture(poly, catalog)
-                except ValueError as exc:
-                    poly.texture_resolution_error = str(exc)
+                    owner, index, palette_row, uv = resolve_polygon_texture(poly, local_catalog)
+                except ValueError as local_error:
+                    if fallback_catalog:
+                        try:
+                            owner, index, palette_row, uv = resolve_polygon_texture(poly, fallback_catalog)
+                        except ValueError as fallback_error:
+                            poly.texture_resolution_error = str(fallback_error)
+                        else:
+                            poly.texture_resolution_error = None
+                            poly.material_owner = owner
+                            poly.material_index = index
+                            poly.palette_row = palette_row
+                            poly.normalized_uvs = uv
+                            continue
+                    else:
+                        poly.texture_resolution_error = str(local_error)
+
                     clut_x, clut_y = decode_clut_xy(poly.clut)
                     page_x, page_y, depth = decode_tpage(poly.tpage)
                     unresolved.append({
@@ -671,7 +697,7 @@ def resolve_room_textures(models: list[HmdModel],
                             "depth": depth,
                         },
                         "uvs": [list(uv_pair) for uv_pair in poly.uvs],
-                        "reason": str(exc),
+                        "reason": poly.texture_resolution_error,
                     })
                     continue
                 poly.material_owner = owner
@@ -915,28 +941,41 @@ def export_room(room: str, stage: str, models: list[HmdModel], output_root: Path
 
 def run_export(archive_path: Path, table_path: Path, output_root: Path,
                room_filter: Optional[str], rotation_x: int, face_direction: str,
-               disc_file: Optional[str] = None) -> list[dict]:
+               disc_file: Optional[str] = None,
+               additional_texture_sources: Optional[list[TextureSource]] = None) -> list[dict]:
     archive = archive_path.read_bytes()
     table = parse_modfs_table(table_path)
     extracted = extract_segments(archive, archive_path, table, disc_file=disc_file)
+
     buckets: dict[tuple[str, str], list[tuple[Segment, bytes]]] = defaultdict(list)
+    shared_by_stage: dict[str, list[tuple[Segment, bytes]]] = defaultdict(list)
     for seg, raw in extracted:
         try:
-            stage_dir, room = room_code_from_path(seg.path)
+            stage_dir = stage_code_from_path(seg.path)
         except ValueError:
+            continue
+        try:
+            _room_stage, room = room_code_from_path(seg.path)
+        except ValueError:
+            shared_by_stage[stage_dir.replace("STAGE", "")].append((seg, raw))
             continue
         if room_filter and room.upper() != room_filter.upper():
             continue
         buckets[(stage_dir.replace("STAGE", ""), room)].append((seg, raw))
+
     if not buckets:
-        raise ValueError("No room-scoped resources matched this archive/filter")
+        raise ValueError("No room-scoped HMD/resource entries matched this archive/filter")
 
     manifests = []
     failures = []
-    for (stage, room), items in sorted(buckets.items()):
-        model_items = [(seg, raw) for seg, raw in items if is_room_mesh_segment(seg)]
+    additional_texture_sources = additional_texture_sources or []
+    for (stage, room), room_items in sorted(buckets.items()):
+        model_items = [(seg, raw) for seg, raw in room_items if is_room_mesh_segment(seg)]
         if not model_items:
             continue
+        # Stage-level banks (for example MORITIM.BIN/GAKETIM.BIN) can serve
+        # several rooms and are searched after each room's own resources.
+        all_items = room_items + shared_by_stage.get(stage, [])
         try:
             models = []
             for seg, raw in sorted(model_items, key=lambda x: x[0].path):
@@ -950,14 +989,15 @@ def run_export(archive_path: Path, table_path: Path, output_root: Path,
             model_paths = {seg.path for seg, _raw in model_items}
             texture_sources = []
             resource_records = []
-            for seg, raw in sorted(items, key=lambda x: x[0].path):
+            for seg, raw in sorted(all_items, key=lambda x: x[0].path):
                 if seg.path in model_paths:
                     continue
                 filename = Path(seg.path).name
                 suffix = Path(filename).suffix.upper()
                 if suffix not in (".BIN", ".TIM", ".HMD") and "TIM" not in filename.upper():
                     continue
-                source = discover_texture_source(filename, raw)
+                owner_name = filename
+                source = discover_texture_source(owner_name, raw)
                 if source is None:
                     resource_records.append({
                         "file": seg.path, "size": len(raw),
@@ -973,18 +1013,26 @@ def run_export(archive_path: Path, table_path: Path, output_root: Path,
                 raw_dir.mkdir(parents=True, exist_ok=True)
                 (raw_dir / filename).write_bytes(raw)
 
-            unresolved_textures = resolve_room_textures(models, texture_sources)
+            unresolved_textures = resolve_room_textures(
+                models, texture_sources, additional_texture_sources
+            )
+            all_texture_sources = texture_sources + additional_texture_sources
             manifest = export_room(room, stage, models, output_root,
-                                   rotation_x, face_direction, texture_sources)
+                                   rotation_x, face_direction, all_texture_sources)
             manifest["archive"] = archive_path.name
             manifest["archive_member"] = disc_file
             manifest["archive_size"] = len(archive)
             manifest["resource_segments"] = resource_records
+            manifest["disc_scan_sources"] = [
+                {"file": source.filename, "kind": source.kind,
+                 "size_bytes": len(source.raw), "images": len(source.images)}
+                for source in additional_texture_sources
+            ]
             manifest["validated_segments"] = [
                 {"file": seg.path, "offset": seg.offset, "size": seg.size,
                  "expected_crc32": f"{seg.crc32:08X}",
                  "actual_crc32": f"{zlib.crc32(raw) & 0xFFFFFFFF:08X}"}
-                for seg, raw in items
+                for seg, raw in all_items
             ]
             room_root = output_root / f"STAGE{stage}" / room
             (room_root / "manifest.json").write_text(json.dumps(manifest, indent=2), encoding="utf-8")
@@ -1013,28 +1061,37 @@ def run_export(archive_path: Path, table_path: Path, output_root: Path,
 def run_export_disc(disc_root: Path, table_path: Path, output_root: Path,
                     room_filter: Optional[str], rotation_x: int,
                     face_direction: str) -> list[dict]:
-    """Find the PS1 archive files referenced by modfs_pc.h below a mounted CD root."""
+    """Search a mounted CD root for indexed archives and extra TIM-named files."""
     root = disc_root.resolve()
     if not root.is_dir():
         raise ValueError(f"Disc root is not a directory: {root}")
     table = parse_modfs_table(table_path)
+
     wanted_archives = set()
     for seg in table:
         try:
-            _stage_dir, room = room_code_from_path(seg.path)
+            stage_code_from_path(seg.path)
         except ValueError:
             continue
-        if room_filter and room.upper() != room_filter.upper():
-            continue
+        if room_filter:
+            try:
+                _stage, room = room_code_from_path(seg.path)
+            except ValueError:
+                # Keep stage-shared resources for the requested room's archive.
+                room = None
+            if room is not None and room.upper() != room_filter.upper():
+                continue
         wanted_archives.add(seg.disc_file.replace("\\", "/").strip("/"))
     if not wanted_archives:
-        raise ValueError("The resource table contains no matching stage-room archive entries")
+        raise ValueError("The resource table contains no matching stage archive entries")
 
     relative_index: dict[str, Path] = {}
     basename_index: dict[str, list[Path]] = defaultdict(list)
+    all_paths = []
     for path in root.rglob("*"):
         if not path.is_file():
             continue
+        all_paths.append(path)
         rel = path.relative_to(root).as_posix().lower()
         relative_index[rel] = path
         basename_index[path.name.lower()].append(path)
@@ -1069,20 +1126,40 @@ def run_export_disc(disc_root: Path, table_path: Path, output_root: Path,
     if not found:
         raise ValueError(f"No indexed PS1 stage archives were found under {root}")
 
+    archive_paths = {path.resolve() for _member, path in found}
+    additional_texture_sources = []
+    for candidate in all_paths:
+        if candidate.resolve() in archive_paths:
+            continue
+        if "TIM" not in candidate.name.upper():
+            continue
+        try:
+            raw = candidate.read_bytes()
+            relative_name = candidate.relative_to(root).as_posix()
+            owner_name = "DISC__" + relative_name.replace("/", "__").replace("\\", "__")
+            source = discover_texture_source(owner_name, raw)
+        except (OSError, ValueError, struct.error):
+            continue
+        if source is not None:
+            additional_texture_sources.append(source)
+            print(f"[DISC] Found {source.filename}: {len(source.images)} TIM/HMD image(s)")
+
     manifests = []
     failures = []
     for member, archive_path in found:
         try:
             manifests.extend(run_export(
                 archive_path, table_path, output_root, room_filter,
-                rotation_x, face_direction, disc_file=member
+                rotation_x, face_direction, disc_file=member,
+                additional_texture_sources=additional_texture_sources
             ))
         except (OSError, ValueError, struct.error) as exc:
             failures.append((member, str(exc)))
             print(f"[SKIP] {member}: {exc}", file=sys.stderr)
             if room_filter:
                 raise
-    print(f"[DISC] Located {len(found)}/{len(wanted_archives)} indexed archives under {root}")
+    print(f"[DISC] Located {len(found)}/{len(wanted_archives)} indexed archives under {root}; "
+          f"{len(additional_texture_sources)} additional TIM-named source(s) recognized")
     if failures:
         print(f"[WARNING] {len(failures)} archive(s) could not be exported.", file=sys.stderr)
     if not manifests:
