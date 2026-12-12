@@ -58,10 +58,13 @@ py tools\extract_room_events.py TEST.BIN ROOMENV.DAT `
   --stage 1 --stage 2 --output .\room_events_export
 ```
 
-The default is 18 table slots (0 through 17), with 30 rooms per slot. This
-covers the `stage * 30 + room` indexing used by the original loader; active
-story stages are indexed 1 through 17 in the decompiled room logic. Use
-`--stage-count` only when intentionally inspecting a different table range.
+The default scan cap is 18 stage slots (0 through 17), with up to 30 room
+slots each. The extractor reads the actual sector-boundary table until the next
+DWORD is not a valid sector index for ROOMENV.DAT, so a partially populated
+final stage is handled without walking into the following TEST.BIN data. The
+detected room-slot count and per-stage counts are written to catalog.json.
+`--stage-count` changes the maximum number of stage slots scanned; it does not
+force every stage to contain 30 rooms.
 
 ## Output
 
