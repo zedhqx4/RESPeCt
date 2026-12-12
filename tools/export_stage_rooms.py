@@ -767,20 +767,51 @@ def export_room(room: str, stage: str, models: list[HmdModel], output_root: Path
     material_names: set[tuple[str, int]] = set()
     texture_sources = texture_sources or []
 
-    image_sources = [(model.filename, model.raw, model.images) for model in models]
-    image_sources.extend((source.filename, source.raw, source.images)
-                         for source in texture_sources)
-    for owner, source_data, image_entries in image_sources:
-        for image_entry in image_entries:
-            material_names.add((owner, image_entry.index))
+    # Export only image entries (and CLUT rows) actually referenced by this room.
+    used_image_rows: dict[tuple[str, int], set[int]] = defaultdict(set)
+    for model in models:
+        for _group, polygons in model.polygons_by_group:
+            for poly in polygons:
+                if poly.material_index is None:
+                    continue
+                owner = poly.material_owner or model.filename
+                used_image_rows[(owner, poly.material_index)].add(poly.palette_row)
+
+    available_image_sources = [(model.filename, model.raw, model.images) for model in models]
+    available_image_sources.extend((source.filename, source.raw, source.images)
+                                   for source in texture_sources)
+    image_sources = []
+    exported_image_keys = set()
+    used_external_owners = set()
+    for owner, source_data, entries in available_image_sources:
+        selected_entries = [
+            entry for entry in entries
+            if used_image_rows.get((owner, entry.index))
+        ]
+        if not selected_entries:
+            continue
+        image_sources.append((owner, source_data, selected_entries))
+        if owner not in {model.filename for model in models}:
+            used_external_owners.add(owner)
         tex_dir = room_root / "textures" / Path(owner).stem
-        for image_entry in image_entries:
-            for row in range(image_entry.clut_h if image_entry.has_clut else 1):
+        for image_entry in selected_entries:
+            material_names.add((owner, image_entry.index))
+            rows = sorted(used_image_rows[(owner, image_entry.index)])
+            for row in rows:
+                if image_entry.has_clut and not 0 <= row < image_entry.clut_h:
+                    raise ValueError(
+                        f"Resolved CLUT row {row} is outside {owner} image {image_entry.index}"
+                    )
+                if not image_entry.has_clut and row != 0:
+                    raise ValueError(
+                        f"Non-paletted image {owner}:{image_entry.index} has unexpected palette row {row}"
+                    )
                 suffix = f"_pal_{row:02d}" if row else ""
                 filename = f"tex_{image_entry.index:02d}{suffix}.png"
                 export_image(source_data, image_entry, row, tex_dir / filename)
                 rel = Path("textures") / Path(owner).stem / filename
                 texture_paths[(owner, image_entry.index, row)] = rel.as_posix()
+                exported_image_keys.add((owner, image_entry.index, row))
 
     textured_name = f"Room_{room}_textured.obj"
     geometry_name = f"Room_{room}_geometry.obj"
@@ -956,8 +987,9 @@ def export_room(room: str, stage: str, models: list[HmdModel], output_root: Path
                      "output_triangles": total_out_tris, "uv_corners": total_uv},
         "transform": {"rotation_x_degrees": rotation_x, "face_direction": face_direction,
                       "rotation_180_mapping": "(x,y,z) -> (x,-y,-z)" if rotation_x % 360 == 180 else None},
-        "textures": {"images": (sum(len(m.images) for m in models) +
-                                  sum(len(source.images) for source in texture_sources)),
+        "textures": {"images": len({(owner, image.index) for owner, _raw, entries in image_sources
+                                           for image in entries}),
+                     "exported_texture_files": len(exported_image_keys),
                      "image_inventory": [
                          {
                              "source": owner,
@@ -974,7 +1006,7 @@ def export_room(room: str, stage: str, models: list[HmdModel], output_root: Path
                      "external_sources": [
                          {"file": source.filename, "kind": source.kind,
                           "size_bytes": len(source.raw), "images": len(source.images)}
-                         for source in texture_sources
+                         for source in texture_sources if source.filename in used_external_owners
                      ],
                      "materials_defined": len(material_names),
                      "materials_referenced": len({(p.material_owner, p.material_index)
@@ -1011,7 +1043,9 @@ def export_room(room: str, stage: str, models: list[HmdModel], output_root: Path
 def run_export(archive_path: Path, table_path: Path, output_root: Path,
                room_filter: Optional[str], rotation_x: int, face_direction: str,
                disc_file: Optional[str] = None,
-               additional_texture_sources: Optional[list[TextureSource]] = None) -> list[dict]:
+               additional_texture_sources_by_room: Optional[
+                   dict[tuple[str, str], list[TextureSource]]
+               ] = None) -> list[dict]:
     archive = archive_path.read_bytes()
     table = parse_modfs_table(table_path)
     extracted = extract_segments(archive, archive_path, table, disc_file=disc_file)
@@ -1037,7 +1071,7 @@ def run_export(archive_path: Path, table_path: Path, output_root: Path,
 
     manifests = []
     failures = []
-    additional_texture_sources = additional_texture_sources or []
+    additional_texture_sources_by_room = additional_texture_sources_by_room or {}
     for (stage, room), room_items in sorted(buckets.items()):
         model_items = [(seg, raw) for seg, raw in room_items if is_room_mesh_segment(seg)]
         if not model_items:
@@ -1058,6 +1092,7 @@ def run_export(archive_path: Path, table_path: Path, output_root: Path,
             model_paths = {seg.path for seg, _raw in model_items}
             texture_sources = []
             resource_records = []
+            raw_resource_candidates = []
             for seg, raw in sorted(all_items, key=lambda x: x[0].path):
                 if seg.path in model_paths:
                     continue
@@ -1071,21 +1106,47 @@ def run_export(archive_path: Path, table_path: Path, output_root: Path,
                     resource_records.append({
                         "file": seg.path, "size": len(raw),
                         "texture_images": 0, "recognized_as": None,
+                        "used_by_room": False,
                     })
                     continue
                 texture_sources.append(source)
                 resource_records.append({
                     "file": seg.path, "size": len(raw),
                     "texture_images": len(source.images), "recognized_as": source.kind,
+                    "used_by_room": False,
                 })
-                raw_dir = output_root / f"STAGE{stage}" / room / "raw_resources"
-                raw_dir.mkdir(parents=True, exist_ok=True)
-                (raw_dir / filename).write_bytes(raw)
+                raw_resource_candidates.append((seg.path, filename, raw, source))
 
-            unresolved_textures = resolve_room_textures(
-                models, texture_sources, additional_texture_sources
+            disc_room_sources = additional_texture_sources_by_room.get(
+                (stage.upper(), room.upper()), []
             )
-            all_texture_sources = texture_sources + additional_texture_sources
+            unresolved_textures = resolve_room_textures(
+                models, texture_sources, disc_room_sources
+            )
+            used_texture_owners = {
+                poly.material_owner
+                for model in models
+                for _group, polygons in model.polygons_by_group
+                for poly in polygons
+                if poly.material_index is not None
+            }
+
+            # Preserve raw resource evidence only when at least one polygon in
+            # this room actually resolves to an image from that resource.
+            used_resource_paths = set()
+            raw_dir = output_root / f"STAGE{stage}" / room / "raw_resources"
+            for seg_path, filename, raw, source in raw_resource_candidates:
+                used = source.filename in used_texture_owners
+                for record in resource_records:
+                    if record["file"] == seg_path:
+                        record["used_by_room"] = used
+                        break
+                if used:
+                    raw_dir.mkdir(parents=True, exist_ok=True)
+                    (raw_dir / filename).write_bytes(raw)
+                    used_resource_paths.add(seg_path)
+
+            all_texture_sources = texture_sources + disc_room_sources
             manifest = export_room(room, stage, models, output_root,
                                    rotation_x, face_direction, all_texture_sources)
             manifest["archive"] = archive_path.name
@@ -1094,8 +1155,9 @@ def run_export(archive_path: Path, table_path: Path, output_root: Path,
             manifest["resource_segments"] = resource_records
             manifest["disc_scan_sources"] = [
                 {"file": source.filename, "kind": source.kind,
-                 "size_bytes": len(source.raw), "images": len(source.images)}
-                for source in additional_texture_sources
+                 "size_bytes": len(source.raw), "images": len(source.images),
+                 "used_by_room": source.filename in used_texture_owners}
+                for source in disc_room_sources
             ]
             manifest["validated_segments"] = [
                 {"file": seg.path, "offset": seg.offset, "size": seg.size,
@@ -1197,9 +1259,8 @@ def run_export_disc(disc_root: Path, table_path: Path, output_root: Path,
     if not found:
         raise ValueError(f"No indexed PS1 stage archives were found under {root}")
 
-    # Associate each indexed archive with its stage(s). Deep-scanned sidecar
-    # files are scoped by a STAGExx directory when one exists; only genuinely
-    # unscoped/global files are offered as the final fallback.
+    # Deep scan only plausible texture resources, then bind each source to
+    # its owning room/stage. Never broadcast an entire disc's texture catalog.
     archive_stages: dict[Path, set[str]] = defaultdict(set)
     for member, archive_path in found:
         normalized_member = member.replace("\\", "/").strip("/").lower()
@@ -1213,6 +1274,7 @@ def run_export_disc(disc_root: Path, table_path: Path, output_root: Path,
             except ValueError:
                 pass
 
+    sources_by_room: dict[tuple[str, str], list[TextureSource]] = defaultdict(list)
     sources_by_stage: dict[str, list[TextureSource]] = defaultdict(list)
     global_sources: list[TextureSource] = []
     scan_results = []
@@ -1220,8 +1282,39 @@ def run_export_disc(disc_root: Path, table_path: Path, output_root: Path,
     files_with_tim_magic = 0
     read_failures = 0
     archive_paths = {path.resolve() for _member, path in found}
+    resource_candidates = []
 
     for candidate in all_paths:
+        if candidate.resolve() in archive_paths:
+            continue
+        suffix = candidate.suffix.upper()
+        name_has_tim = "TIM" in candidate.name.upper()
+        name_has_hmd = "HMD" in candidate.name.upper()
+        path_parts = candidate.relative_to(root).parts
+        stage_hint = None
+        room_hint = None
+        for part in path_parts:
+            stage_match = re.fullmatch(r"STAGE([0-9A-F]{2})", part.upper())
+            if stage_match:
+                stage_hint = stage_match.group(1)
+        if stage_hint:
+            for part in path_parts:
+                room_match = re.fullmatch(r"([0-9A-F]{4})", part.upper())
+                if room_match:
+                    room_hint = room_match.group(1)
+        # Archive members already come from modfs. Loose disc resources are
+        # limited to named TIM banks, and room/stage HMD sidecars.
+        in_stage_tree = stage_hint is not None
+        is_candidate = (
+            name_has_tim or
+            (in_stage_tree and suffix in (".BIN", ".TIM", ".HMD")) or
+            (name_has_hmd and in_stage_tree)
+        )
+        if not is_candidate:
+            continue
+        resource_candidates.append((candidate, stage_hint, room_hint, name_has_tim, name_has_hmd))
+
+    for candidate, stage_hint, room_hint, name_has_tim, name_has_hmd in resource_candidates:
         relative_name = candidate.relative_to(root).as_posix()
         try:
             raw = candidate.read_bytes()
@@ -1235,18 +1328,12 @@ def run_export_disc(disc_root: Path, table_path: Path, output_root: Path,
         tim_magic_count = raw.count(b"\x10\x00\x00\x00")
         if tim_magic_count:
             files_with_tim_magic += 1
-
-        suffix = candidate.suffix.upper()
-        hmd_named = suffix == ".HMD" or "HMD" in candidate.name.upper()
         hmd_header = len(raw) >= 4 and raw[:4] == b"\x50\x00\x00\x00"
         owner_name = "DISC__" + relative_name.replace("/", "__").replace("\\", "__")
         try:
-            # Search every file regardless of extension/name. TIM candidates
-            # are accepted only after full block/VRAM validation. HMD image
-            # primitives are additionally checked in HMD-like resources.
             source = discover_texture_source(
                 owner_name, raw, scan_fallback=True,
-                allow_hmd_images=(hmd_named or hmd_header)
+                allow_hmd_images=(name_has_hmd or hmd_header)
             )
         except (ValueError, struct.error) as exc:
             source = None
@@ -1257,7 +1344,7 @@ def run_export_disc(disc_root: Path, table_path: Path, output_root: Path,
             continue
 
         if source is None:
-            status = "unrecognized_tim_named" if "TIM" in candidate.name.upper() else "no_texture_signature"
+            status = "unrecognized_tim_named" if name_has_tim else "no_texture_signature"
             scan_results.append({
                 "file": relative_name, "status": status,
                 "size_bytes": len(raw), "tim_magic_hits": tim_magic_count,
@@ -1265,33 +1352,39 @@ def run_export_disc(disc_root: Path, table_path: Path, output_root: Path,
             continue
 
         recognized_files += 1
-        stage_hints = set()
-        if candidate.resolve() in archive_paths:
-            stage_hints.update(archive_stages.get(candidate.resolve(), set()))
-        for part in Path(relative_name).parts:
-            match = re.fullmatch(r"STAGE([0-9A-F]{2})", part.upper())
-            if match:
-                stage_hints.add(match.group(1))
+        scope = "global"
+        if stage_hint and room_hint:
+            sources_by_room[(stage_hint, room_hint)].append(source)
+            scope = f"{stage_hint}/{room_hint}"
+        elif stage_hint:
+            sources_by_stage[stage_hint].append(source)
+            scope = stage_hint
+        elif name_has_tim:
+            # Root-level BIGTIM/TITTIM/TYPE_TIM-style banks are global assets.
+            # They remain candidates only; PNGs are written if a room polygon
+            # actually references one of their image entries.
+            global_sources.append(source)
+        else:
+            scan_results.append({
+                "file": relative_name, "status": "recognized_but_unscoped_ignored",
+                "recognized_as": source.kind, "size_bytes": len(raw),
+                "image_count": len(source.images), "tim_magic_hits": tim_magic_count,
+            })
+            continue
+
         scan_results.append({
             "file": relative_name, "status": "recognized",
             "recognized_as": source.kind, "size_bytes": len(raw),
             "image_count": len(source.images), "tim_magic_hits": tim_magic_count,
-            "stage_hints": sorted(stage_hints),
+            "scope": scope,
         })
-        if stage_hints:
-            for stage_hint in stage_hints:
-                sources_by_stage[stage_hint].append(source)
-        else:
-            global_sources.append(source)
-        print(f"[DISC] Found {relative_name}: {len(source.images)} {source.kind} image(s)"
-              + (f" [stage {','.join(sorted(stage_hints))}]" if stage_hints else " [global]"))
+        print(f"[DISC] Found {relative_name}: {len(source.images)} {source.kind} image(s) [{scope}]")
 
-    # Keep the complete scan inventory beside the exports so misses can be
-    # investigated by file name, extension, magic hits and parser outcome.
     output_root.mkdir(parents=True, exist_ok=True)
     scan_report = {
         "disc_root": str(root),
         "files_examined": len(all_paths),
+        "resource_candidates_examined": len(resource_candidates),
         "files_with_tim_magic": files_with_tim_magic,
         "recognized_texture_files": recognized_files,
         "unrecognized_tim_named_files": sum(
@@ -1303,6 +1396,33 @@ def run_export_disc(disc_root: Path, table_path: Path, output_root: Path,
     (output_root / "disc_scan_report.json").write_text(
         json.dumps(scan_report, indent=2), encoding="utf-8"
     )
+
+    # Merge only the sources whose path scope matches each room, plus truly
+    # root-level named global banks. Export_room() filters these again by the
+    # exact image entries referenced by that room's polygons.
+    additional_texture_sources_by_room: dict[tuple[str, str], list[TextureSource]] = {}
+    for member, archive_path in found:
+        for stage in archive_stages.get(archive_path.resolve(), set()):
+            rooms_for_stage = set()
+            for seg in table:
+                try:
+                    seg_stage = stage_code_from_path(seg.path).replace("STAGE", "").upper()
+                    _seg_stage, seg_room = room_code_from_path(seg.path)
+                except ValueError:
+                    continue
+                if seg_stage == stage:
+                    rooms_for_stage.add(seg_room.upper())
+            for room in rooms_for_stage:
+                key = (stage, room.upper())
+                sources = (sources_by_room.get(key, []) +
+                           sources_by_stage.get(stage, []) + global_sources)
+                deduped = []
+                seen = set()
+                for source in sources:
+                    if source.filename not in seen:
+                        seen.add(source.filename)
+                        deduped.append(source)
+                additional_texture_sources_by_room[key] = deduped
 
     manifests = []
     failures = []
@@ -1321,7 +1441,7 @@ def run_export_disc(disc_root: Path, table_path: Path, output_root: Path,
             manifests.extend(run_export(
                 archive_path, table_path, output_root, room_filter,
                 rotation_x, face_direction, disc_file=member,
-                additional_texture_sources=scoped_sources
+                additional_texture_sources_by_room=additional_texture_sources_by_room
             ))
         except (OSError, ValueError, struct.error) as exc:
             failures.append((member, str(exc)))
@@ -1330,8 +1450,9 @@ def run_export_disc(disc_root: Path, table_path: Path, output_root: Path,
                 raise
 
     print(f"[DISC] Located {len(found)}/{len(wanted_archives)} indexed archives under {root}; "
-          f"examined {len(all_paths)} files, {files_with_tim_magic} contained TIM signatures, "
-          f"{recognized_files} yielded validated texture sources, report: "
+          f"indexed archives; examined {len(resource_candidates)} eligible resource files "
+          f"({len(all_paths)} total files), {files_with_tim_magic} contained TIM signatures, "
+          f"{recognized_files} yielded scoped texture sources, report: "
           f"{(output_root / 'disc_scan_report.json').resolve()}")
     if read_failures:
         print(f"[DISC-WARN] {read_failures} file(s) could not be read; see disc_scan_report.json",
