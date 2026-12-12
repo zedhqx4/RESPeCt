@@ -150,7 +150,7 @@ class StageExporterTests(unittest.TestCase):
         self.assertIn("0D03_A.HMD[0]", str(caught.exception))
         self.assertIn("0D03_B.HMD[1]", str(caught.exception))
 
-    def test_uv_on_image_width_boundary_is_rejected(self):
+    def test_uv_on_image_width_boundary_is_preserved_as_uv_edge(self):
         image = exporter.ImageEntry(
             index=0, x=874, y=80, w_words=10, h=64,
             pixels_offset=0, clut_x=352, clut_y=482,
@@ -162,8 +162,12 @@ class StageExporterTests(unittest.TestCase):
             ((168, 80), (208, 80), (168, 142), (208, 142)),
             0x7896, 0x000D,
         )
-        with self.assertRaisesRegex(ValueError, "fall outside their image rectangles"):
-            exporter.resolve_polygon_texture(poly, [("ROOM_TIM.BIN", image)])
+        owner, index, palette_row, uvs = exporter.resolve_polygon_texture(
+            poly, [("ROOM_TIM.BIN", image)]
+        )
+        self.assertEqual((owner, index, palette_row), ("ROOM_TIM.BIN", 0, 0))
+        self.assertEqual(uvs[1][0], 1.0)
+        self.assertEqual(uvs[3][0], 1.0)
 
     def test_ambiguous_local_mapping_is_not_hidden_by_fallback_bank(self):
         raw = bytes(8192)
