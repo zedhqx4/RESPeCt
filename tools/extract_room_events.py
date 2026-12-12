@@ -659,7 +659,7 @@ def build_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument(
         "--stage-count", type=int, default=DEFAULT_STAGE_COUNT,
-        help="Number of 30-room table slots (default: 18, indexed 0..17)",
+        help="Maximum 30-room stage slots to scan (default: 18, indexed 0..17); actual room-table length is detected",
     )
     parser.add_argument(
         "--stage", type=int, action="append", dest="stages",
