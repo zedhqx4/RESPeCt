@@ -132,6 +132,61 @@ class StageExporterTests(unittest.TestCase):
         )
         self.assertEqual((owner, index, palette_row), ("TIM.BIN", 0, 0))
 
+    def test_export_room_writes_only_images_referenced_by_its_polygons(self):
+        import tempfile
+
+        raw = bytes(8192)
+        first = exporter.ImageEntry(
+            index=0, x=874, y=80, w_words=10, h=64,
+            pixels_offset=256, clut_x=352, clut_y=482,
+            clut_w=16, clut_h=1, clut_offset=64,
+            has_clut=True, bpp_override=4,
+        )
+        second = exporter.ImageEntry(
+            index=1, x=64, y=0, w_words=8, h=32,
+            pixels_offset=2048, clut_x=0, clut_y=0,
+            clut_w=16, clut_h=1, clut_offset=1900,
+            has_clut=True, bpp_override=4,
+        )
+        source = exporter.TextureSource(
+            "ROOM_TIM.BIN", "TIM", raw, [first, second]
+        )
+        poly = exporter.Polygon(
+            "GT4", (0, 1, 2, 3),
+            ((168, 80), (206, 80), (168, 142), (206, 142)),
+            0x7896, 0x000D,
+        )
+        group = exporter.PrimitiveGroup("GT4", 0x55, 1, 0, 36, 0)
+        model = exporter.HmdModel(
+            "0903_A.HMD", b"", [], [group], [],
+            [(0, 0, 0), (10, 0, 0), (0, 10, 0), (10, 10, 0)],
+            [], [(group, [poly])],
+        )
+
+        unresolved = exporter.resolve_room_textures([model], [source])
+        self.assertEqual(unresolved, [])
+        self.assertEqual(poly.material_owner, "ROOM_TIM.BIN")
+        self.assertEqual(poly.material_index, 0)
+
+        with tempfile.TemporaryDirectory() as temp_dir:
+            manifest = exporter.export_room(
+                "0903", "09", [model], Path(temp_dir),
+                texture_sources=[source],
+            )
+            texture_dir = (
+                Path(temp_dir) / "STAGE09" / "0903" / "textures" / "ROOM_TIM"
+            )
+            self.assertTrue((texture_dir / "tex_00.png").is_file())
+            self.assertFalse((texture_dir / "tex_01.png").exists())
+            self.assertEqual(manifest["textures"]["images"], 1)
+            self.assertEqual(manifest["textures"]["exported_texture_files"], 1)
+            self.assertEqual(
+                manifest["textures"]["external_sources"][0]["images_exported"], 1
+            )
+            self.assertEqual(
+                manifest["textures"]["external_sources"][0]["images_in_source"], 2
+            )
+
     def test_embedded_tim_scan_handles_unaligned_and_concatenated_images(self):
         import struct
 
