@@ -18,7 +18,7 @@ from collections import defaultdict
 from pathlib import Path
 from typing import Optional
 
-import export_stage_rooms as shared
+import pc_stage_shared as shared
 
 
 STAGE_RE = re.compile(r"STAGE([0-9A-F]{2})", re.IGNORECASE)
