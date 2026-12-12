@@ -448,7 +448,7 @@ def reconstruct_hmd_vram_pages(
         pixel_upload_count = 0
         clut_upload_count = 0
         shared_upload_count = 0
-        shared_pixel_words_filled = 0
+        shared_vram_words_filled = 0
         shared_conflicting_words = 0
         shared_sources_used = set()
 
@@ -460,7 +460,7 @@ def reconstruct_hmd_vram_pages(
             source_name: Optional[str] = None,
         ) -> None:
             nonlocal overlap_word_writes
-            nonlocal shared_pixel_words_filled, shared_conflicting_words
+            nonlocal shared_vram_words_filled, shared_conflicting_words
             if (x < 0 or y < 0 or width_words <= 0 or height <= 0 or
                     x + width_words > 1024 or y + height > 512):
                 raise ValueError(
@@ -511,7 +511,7 @@ def reconstruct_hmd_vram_pages(
                     if state == 0:
                         vram[dest_y][target_at:target_at + 2] = incoming
                         written[dest_y][target_x] = 1
-                        shared_pixel_words_filled += 1
+                        shared_vram_words_filled += 1
                         if source_name:
                             shared_sources_used.add(source_name)
                     elif state == 1:
@@ -731,7 +731,7 @@ def reconstruct_hmd_vram_pages(
             "overlap_word_writes": overlap_word_writes,
             "shared_texture_upload_count": shared_upload_count,
             "shared_texture_sources_used": sorted(shared_sources_used),
-            "shared_pixel_words_filled": shared_pixel_words_filled,
+            "shared_vram_words_filled": shared_vram_words_filled,
             "shared_conflicting_words": shared_conflicting_words,
             "virtual_texture_count": len(virtual_entries),
             "resolved_polygons": sum(
@@ -763,8 +763,8 @@ def reconstruct_hmd_vram_pages(
             "geometry_hmd_count": len(models),
             "resolved_polygons": status_counts.get("resolved", 0),
             "unresolved_polygons": status_counts.get("unresolved", 0),
-            "shared_pixel_words_filled": sum(
-                item["shared_pixel_words_filled"] for item in model_reports
+            "shared_vram_words_filled": sum(
+                item["shared_vram_words_filled"] for item in model_reports
             ),
             "shared_conflicting_words": sum(
                 item["shared_conflicting_words"] for item in model_reports
