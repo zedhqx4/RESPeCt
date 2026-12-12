@@ -120,6 +120,25 @@ class StageExporterTests(unittest.TestCase):
         )
         self.assertEqual((owner, index, palette_row), ("TIM.BIN", 0, 0))
 
+    def test_embedded_tim_scan_handles_unaligned_and_concatenated_images(self):
+        import struct
+
+        clut_pixels = bytes(16 * 2)
+        clut_block = struct.pack("<I4H", 12 + len(clut_pixels), 352, 482, 16, 1) + clut_pixels
+        image_pixels = bytes(10 * 64 * 2)
+        image_block = struct.pack("<I4H", 12 + len(image_pixels), 874, 80, 10, 64) + image_pixels
+        tim = struct.pack("<II", 0x10, 0x08) + clut_block + image_block
+
+        # The first layout starts at byte zero and has no offset table.
+        entries_at_zero = exporter.parse_tim_container(tim + tim)
+        self.assertEqual(len(entries_at_zero), 2)
+
+        # The second layout begins at an unaligned offset inside a wrapper.
+        wrapped = b"X" + tim + tim
+        entries_unaligned = exporter.parse_tim_container(wrapped)
+        self.assertEqual(len(entries_unaligned), 2)
+        self.assertEqual(entries_unaligned[0].pixels_offset, entries_at_zero[0].pixels_offset + 1)
+
     def test_table_parser_keeps_external_tim_bin_segments(self):
         import tempfile
         from pathlib import Path
