@@ -44,6 +44,12 @@ The default transform rotates geometry 180 degrees around X: (x,y,z) -> (x,-y,-z
 
 The exporter preserves static geometry, per-corner UVs, CLUT/TPAGE texture association and transparent zero-colour texels. It does not yet reconstruct Gouraud vertex colours, PS1 semi-transparency/STP blend modes, lighting, fog, animated textures, or camera transforms. Unknown non-mesh HMD group types are listed in the manifest and skipped rather than guessed.
 
+## Missing or unresolved textures
+
+Texture lookup is non-fatal to geometry export. If a polygon's CLUT/TPAGE/UV tuple cannot be matched to an image entry in the room's A/B HMDs, the exporter still writes both OBJ files. That polygon is emitted without UV references and uses a neutral fallback material; its original texture coordinates and lookup failure are recorded in `manifest.json` under `textures.unresolved_polygons`.
+
+This keeps valid room geometry available for Blender/Unreal work without claiming that the texture has been reconstructed. The unresolved records are diagnostic evidence for improving the HMD image parser or texture mapping. They must not be treated as proof that the original polygon is untextured.
+
 ## Validation
 
 The exporter and its asset-independent tests were checked against all five rooms in STGBG7.BIN (0700-0704). Run the tests with:
