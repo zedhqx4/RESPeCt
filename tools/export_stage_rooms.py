@@ -1005,7 +1005,12 @@ def export_room(room: str, stage: str, models: list[HmdModel], output_root: Path
                      ],
                      "external_sources": [
                          {"file": source.filename, "kind": source.kind,
-                          "size_bytes": len(source.raw), "images": len(source.images)}
+                          "size_bytes": len(source.raw),
+                          "images_exported": len(next(
+                              (entries for owner, _raw, entries in image_sources
+                               if owner == source.filename), []
+                          )),
+                          "images_in_source": len(source.images)}
                          for source in texture_sources if source.filename in used_external_owners
                      ],
                      "materials_defined": len(material_names),
@@ -1133,7 +1138,6 @@ def run_export(archive_path: Path, table_path: Path, output_root: Path,
 
             # Preserve raw resource evidence only when at least one polygon in
             # this room actually resolves to an image from that resource.
-            used_resource_paths = set()
             raw_dir = output_root / f"STAGE{stage}" / room / "raw_resources"
             for seg_path, filename, raw, source in raw_resource_candidates:
                 used = source.filename in used_texture_owners
@@ -1144,7 +1148,6 @@ def run_export(archive_path: Path, table_path: Path, output_root: Path,
                 if used:
                     raw_dir.mkdir(parents=True, exist_ok=True)
                     (raw_dir / filename).write_bytes(raw)
-                    used_resource_paths.add(seg_path)
 
             all_texture_sources = texture_sources + disc_room_sources
             manifest = export_room(room, stage, models, output_root,
@@ -1305,6 +1308,12 @@ def run_export_disc(disc_root: Path, table_path: Path, output_root: Path,
         # Archive members already come from modfs. Loose disc resources are
         # limited to named TIM banks, and room/stage HMD sidecars.
         in_stage_tree = stage_hint is not None
+        # When exporting one room, do not even read other stages or sibling
+        # room sidecars. Root-level named shared banks remain eligible.
+        if filter_stage and stage_hint and f"STAGE{stage_hint}" != filter_stage:
+            continue
+        if room_filter and stage_hint and room_hint and room_hint.upper() != room_filter.upper():
+            continue
         is_candidate = (
             name_has_tim or
             (in_stage_tree and suffix in (".BIN", ".TIM", ".HMD")) or
@@ -1427,16 +1436,6 @@ def run_export_disc(disc_root: Path, table_path: Path, output_root: Path,
     manifests = []
     failures = []
     for member, archive_path in found:
-        member_stages = archive_stages.get(archive_path.resolve(), set())
-        archive_fallback = []
-        for stage_hint in member_stages:
-            archive_fallback.extend(sources_by_stage.get(stage_hint, []))
-        scoped_sources = []
-        seen_sources = set()
-        for source in archive_fallback + global_sources:
-            if source.filename not in seen_sources:
-                seen_sources.add(source.filename)
-                scoped_sources.append(source)
         try:
             manifests.extend(run_export(
                 archive_path, table_path, output_root, room_filter,
@@ -1450,7 +1449,7 @@ def run_export_disc(disc_root: Path, table_path: Path, output_root: Path,
                 raise
 
     print(f"[DISC] Located {len(found)}/{len(wanted_archives)} indexed archives under {root}; "
-          f"indexed archives; examined {len(resource_candidates)} eligible resource files "
+          f"examined {len(resource_candidates)} eligible resource files "
           f"({len(all_paths)} total files), {files_with_tim_magic} contained TIM signatures, "
           f"{recognized_files} yielded scoped texture sources, report: "
           f"{(output_root / 'disc_scan_report.json').resolve()}")
