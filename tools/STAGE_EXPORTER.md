@@ -1,6 +1,6 @@
 # PS1 stage-room exporter
 
-tools/export_stage_rooms.py exports static room meshes and texture images from PS1 B/STGBG*.BIN stage archives. It reads segment offsets and CRC32 values from port/src/mods/tables/modfs_pc.h. The table includes room-scoped resources such as external TIM.BIN banks as well as HMD files; no PC-version data is needed.
+tools/export_stage_rooms.py exports static room meshes and texture images from PS1 B/STGBG*.BIN stage archives. It reads segment offsets and CRC32 values from port/src/mods/tables/modfs_pc.h. The table includes room-scoped and stage-shared resources such as external TIM.BIN banks, alongside HMD files; no PC-version data is needed.
 
 ## Requirements
 
@@ -22,7 +22,7 @@ To let the exporter locate all stage archives under a mounted or extracted PS1 C
 python3 tools/export_stage_rooms.py --disc-root "D:\\"
 ```
 
-The root scan follows the archive names in `modfs_pc.h`, prefers the exact relative path (such as `B/STGBGD.BIN`), and falls back to a basename only when it is unique. Extracted segments are checked against their table CRC32 values. It does not interpret arbitrary BIN files as textures.
+The root scan follows archive names in `modfs_pc.h`, prefers exact relative paths (such as `B/STGBGD.BIN`), and falls back to a basename only when it is unique. Extracted segments are checked against their table CRC32 values. It also inspects other `.BIN` files for valid TIM offset tables and files whose names contain `TIM` for embedded TIM data. Stage-shared banks are made available to all rooms in that stage. A file is not accepted as a texture merely because its extension is `.BIN`.
 
 To export only one room:
 
@@ -47,7 +47,7 @@ The default transform rotates geometry 180 degrees around X: (x,y,z) -> (x,-y,-z
 - FT4, GT4, FT3 and GT3 polygon records are decoded from their HMD primitive blocks.
 - Quads are split over the shared corner-1/corner-2 diagonal. With HMD corner order q0,q1,q2,q3, the outward pair is q0,q1,q2 and q1,q3,q2. For the common HMD vertex list [0,1,3,2], this yields source-vertex triangles [0,1,3] and [1,2,3].
 - The default inward setting reverses the winding of every generated triangle, including native triangles; UV corners follow their original vertices.
-- Texture lookup is room-wide across sibling A/B HMD files and additional room resources. Standard TIM files and count/offset TIM.BIN banks are decoded into image entries and participate in the same CLUT/TPAGE/UV lookup.
+- Texture lookup is room-wide across sibling A/B HMD files, room resources, and stage-shared resources. Standard TIM files and count/offset TIM.BIN banks are decoded into image entries and participate in the same CLUT/TPAGE/UV lookup. Disc-root mode can also discover TIM images in other BINs and TIM-named files.
 - A TIM.BIN bank may contain a count followed by offsets to individual standard PS1 TIM images; offsets, block dimensions, pixel payloads, CLUT dimensions, and archive segment CRCs are validated before use.
 
 ## Known fidelity limits
