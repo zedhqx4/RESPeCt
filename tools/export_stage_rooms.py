@@ -824,14 +824,18 @@ def export_room(room: str, stage: str, models: list[HmdModel], output_root: Path
                     material_names.add((owner, poly.material_index))
             for (owner, material_index, palette_row), group_polys in by_material.items():
                 owner_stem = Path(owner).stem
-                material_name = (
-                    f"{owner_stem}_Untextured" if material_index < 0 else
-                    f"{owner_stem}_tex_{material_index:02d}" +
-                    (f"_pal_{palette_row:02d}" if palette_row else "")
-                )
-                group_label = (f"{model_name}_{group.kind}_Untextured" if material_index < 0 else
-                               f"{model_name}_{group.kind}_tex_{material_index:02d}_from_{owner_stem}")
-                textured_lines += [f"g {group_label}", f"usemtl {material_name}"]
+                if material_index < 0:
+                    # Keep unresolved/non-textured faces in the OBJ, but do not
+                    # invent a dummy material or bind them to a fake texture.
+                    group_label = f"{model_name}_{group.kind}_NoMaterial"
+                    textured_lines.append(f"g {group_label}")
+                else:
+                    material_name = (
+                        f"{owner_stem}_tex_{material_index:02d}" +
+                        (f"_pal_{palette_row:02d}" if palette_row else "")
+                    )
+                    group_label = f"{model_name}_{group.kind}_tex_{material_index:02d}_from_{owner_stem}"
+                    textured_lines += [f"g {group_label}", f"usemtl {material_name}"]
                 geometry_lines += [f"g {group_label}"]
                 for poly in group_polys:
                     local_vt = []
@@ -867,22 +871,6 @@ def export_room(room: str, stage: str, models: list[HmdModel], output_root: Path
 
     mtl_material_paths = dict(texture_paths)
     write_mtl(geom_dir / mtl_name, material_names, mtl_material_paths)
-    untextured_models = {
-        Path(model.filename).stem for model in models
-        if any(
-            not getattr(poly, "textured", True) or
-            poly.material_index is None
-            for _group, polygons in model.polygons_by_group for poly in polygons
-        )
-    }
-    if untextured_models:
-        with (geom_dir / mtl_name).open("a", encoding="utf-8") as mtl:
-            for model_name in sorted(untextured_models):
-                mtl.write(
-                    f"\nnewmtl {model_name}_Untextured\n"
-                    "Ka 1.0 1.0 1.0\nKd 1.0 1.0 1.0\n"
-                    "Ks 0.0 0.0 0.0\nd 1.0\n"
-                )
     geom_dir.mkdir(parents=True, exist_ok=True)
     (geom_dir / textured_name).write_text("\n".join(textured_lines), encoding="utf-8")
     (geom_dir / geometry_name).write_text("\n".join(geometry_lines), encoding="utf-8")
