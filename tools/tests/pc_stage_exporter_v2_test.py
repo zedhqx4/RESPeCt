@@ -210,7 +210,7 @@ class PCStageExporterV2Tests(unittest.TestCase):
         self.assertEqual(audit["summary"]["resolved_polygons"], 1)
         self.assertEqual(audit["polygons"][0]["status"], "resolved")
         self.assertTrue(
-            audit["models"][0]["shared_pixel_words_filled"] > 0
+            audit["models"][0]["shared_vram_words_filled"] > 0
         )
         self.assertIn(
             donor.filename,
