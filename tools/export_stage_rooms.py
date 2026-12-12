@@ -637,7 +637,7 @@ def resolve_polygon_texture(
             local_x = (word_x - entry.x) * pixels_per_word + (u % pixels_per_word)
             local_y = page_y + v - entry.y
             # UVs are texel coordinates: the last valid index is width-1/height-1.
-            if not (0 <= local_x < entry.width and 0 <= local_y < entry.h):
+            if not (0 <= local_x <= entry.width and 0 <= local_y <= entry.h):
                 out_of_bounds.append((u, v, local_x, local_y))
                 continue
             coords.append((local_x / entry.width, 1.0 - local_y / entry.h))
@@ -719,6 +719,14 @@ def resolve_room_textures(
     for model in models:
         for group, polygons in model.polygons_by_group:
             for polygon_index, poly in enumerate(polygons):
+                # Clear any previous assignment before resolving again. A failed
+                # second pass must never leave a stale material from an earlier pass.
+                poly.material_owner = None
+                poly.material_index = None
+                poly.palette_row = 0
+                poly.normalized_uvs = ()
+                poly.texture_resolution_error = None
+
                 if not getattr(poly, "textured", True):
                     continue
 
@@ -894,6 +902,22 @@ def export_room(room: str, stage: str, models: list[HmdModel], output_root: Path
     available_image_sources.extend((source.filename, source.raw, source.images)
                                    for source in texture_sources)
     image_sources = []
+    candidate_image_inventory = [
+        {
+            "source": owner,
+            "image_index": image.index,
+            "bpp": image.bpp,
+            "image_rect": [image.x, image.y, image.width, image.h],
+            "clut_rect": (
+                [image.clut_x, image.clut_y, image.clut_w, image.clut_h]
+                if image.has_clut else None
+            ),
+            "pixels_offset": image.pixels_offset,
+            "clut_offset": image.clut_offset if image.has_clut else None,
+        }
+        for owner, _raw, entries in available_image_sources
+        for image in entries
+    ]
     exported_image_keys = set()
     used_external_owners = set()
     for owner, source_data, entries in available_image_sources:
@@ -1102,7 +1126,8 @@ def export_room(room: str, stage: str, models: list[HmdModel], output_root: Path
                      "output_triangles": total_out_tris, "uv_corners": total_uv},
         "transform": {"rotation_x_degrees": rotation_x, "face_direction": face_direction,
                       "rotation_180_mapping": "(x,y,z) -> (x,-y,-z)" if rotation_x % 360 == 180 else None},
-        "textures": {"match_policy": "unique full CLUT/TPAGE/UV match; ambiguous matches remain unresolved",
+        "textures": {"match_policy": "unique full CLUT/pixel-depth/TPAGE/UV match; ambiguous matches remain unresolved",
+                     "candidate_image_inventory": candidate_image_inventory,
                      "images": len({(owner, image.index) for owner, _raw, entries in image_sources
                                            for image in entries}),
                      "exported_texture_files": len(exported_image_keys),
