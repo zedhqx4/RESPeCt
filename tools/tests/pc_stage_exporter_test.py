@@ -75,6 +75,25 @@ class PCStageExporterTests(unittest.TestCase):
                 self.assertEqual(record["status"], "recognized")
                 self.assertEqual(record["tim_images"], 1)
 
+    def test_indexed_tim_bank_is_found_inside_room_bin(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            room = root / "STAGE0D" / "0D03"
+            room.mkdir(parents=True)
+            tim_bank = struct.pack("<II", 1, 8) + make_small_tim()
+            path = room / "TIM.BIN"
+            path.write_bytes(tim_bank)
+
+            sources, record = pc.resource_sources_from_bytes(
+                path, root / "STAGE0D", path.read_bytes(),
+                allow_hmd_images=True,
+            )
+            self.assertEqual(len(sources), 1)
+            self.assertEqual(sources[0].kind, "TIM")
+            self.assertEqual(len(sources[0].images), 1)
+            self.assertEqual(record["status"], "recognized")
+            self.assertEqual(record["tim_images"], 1)
+
     def test_room_discovery_keeps_stage_and_room_boundaries(self):
         with tempfile.TemporaryDirectory() as temp:
             root = Path(temp)
