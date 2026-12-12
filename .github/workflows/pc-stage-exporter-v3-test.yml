@@ -1,0 +1,29 @@
+name: PC stage exporter V3 self-test
+
+on:
+  push:
+    branches:
+      - feature/pc-stage-exporter-v3
+    paths:
+      - tools/export_pc_stage_rooms_v3.py
+      - tools/tests/pc_stage_exporter_v3_test.py
+      - tools/pc_stage_shared.py
+      - .github/workflows/pc-stage-exporter-v3-test.yml
+  workflow_dispatch:
+
+jobs:
+  self-test:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+      - name: Compile V3 exporter and tests
+        run: |
+          python -m py_compile tools/export_pc_stage_rooms_v3.py
+          python -m py_compile tools/tests/pc_stage_exporter_v3_test.py
+      - name: Run V3 diagnostic tests
+        run: python tools/tests/pc_stage_exporter_v3_test.py
