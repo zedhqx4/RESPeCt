@@ -291,7 +291,7 @@ def parse_primitive_groups(data: bytes, sections: list[list[int]]) -> tuple[list
                                key=lambda item: (len(item[0]), sum(x.count for x in item[0])))
 
     for group in groups:
-        spec = primitive_specs.get(group.raw_type & 0xFFFF)
+        spec = ROOM_PRIMITIVES.get(group.raw_type & 0xFFFF)
         if spec is None:
             raise ValueError(
                 f"No primitive layout for {group.kind} type 0x{group.raw_type & 0xFFFF:04X}"
@@ -494,7 +494,11 @@ def parse_polygons(data: bytes, groups: list[PrimitiveGroup], sections: list[lis
                  s16(data, vertex_base + i * 8 + 4)) for i in range(vertex_count)]
     polygons_by_group = []
     for group in groups:
-        spec = next(v for v in PRIMITIVES.values() if v["kind"] == group.kind)
+        spec = primitive_specs.get(group.raw_type & 0xFFFF)
+        if spec is None:
+            raise ValueError(
+                f"No primitive layout for {group.kind} type 0x{group.raw_type & 0xFFFF:04X}"
+            )
         polygons = []
         for i in range(group.count):
             rec = group.start + i * group.stride
