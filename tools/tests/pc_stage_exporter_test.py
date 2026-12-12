@@ -168,6 +168,34 @@ class PCStageExporterTests(unittest.TestCase):
             self.assertEqual(record["status"], "recognized")
             self.assertEqual(record["tim_images"], 1)
 
+    def test_ambiguous_texture_match_is_not_ranked_by_image_area(self):
+        # Both TIM images cover the complete polygon lookup, but one is larger.
+        # The resolver must report ambiguity instead of silently choosing one.
+        polygon = pc.shared.Polygon(
+            "FT3",
+            (0, 1, 2),
+            ((0, 0), (8, 0), (0, 8)),
+            (480 << 6) | 2,
+            0,
+        )
+        small = pc.shared.ImageEntry(
+            0, 0, 0, 16, 16, 0,
+            32, 480, 16, 1, 100, True, 4,
+        )
+        large = pc.shared.ImageEntry(
+            1, 0, 0, 32, 32, 64,
+            32, 480, 16, 1, 200, True, 4,
+        )
+
+        with self.assertRaisesRegex(
+            pc.shared.AmbiguousTextureMatch,
+            "Ambiguous texture match.*small.TIM.*large.TIM",
+        ):
+            pc.shared.resolve_polygon_texture(
+                polygon,
+                [("small.TIM", small), ("large.TIM", large)],
+            )
+
     def test_room_discovery_keeps_stage_and_room_boundaries(self):
         with tempfile.TemporaryDirectory() as temp:
             root = Path(temp)
