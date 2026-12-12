@@ -17,22 +17,9 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Optional
 
-# Primitive IDs are the low 16 bits of the HMD group type word.
-# Primitive layouts are shared by room group records and door unit descriptors.
-# Door-specific libgs drivers were cross-checked against port/decomp/gs_drivers.c.
-PRIMITIVES = {
-    0x08: {"kind": "F3L", "stride": 12, "index_offsets": (6, 8, 10),
-           "uv_offsets": (), "textured": False},
-    0x10: {"kind": "F4L", "stride": 16, "index_offsets": (6, 8, 10, 12),
-           "uv_offsets": (), "textured": False},
-    0x11: {"kind": "FT4L", "stride": 24, "index_offsets": (16, 18, 20, 22),
-           "uv_offsets": (0, 4, 8, 12), "clut_offset": 2, "tpage_offset": 6},
-    0x15: {"kind": "GT4L", "stride": 28, "index_offsets": (14, 18, 22, 26),
-           "uv_offsets": (0, 4, 8, 12), "clut_offset": 2, "tpage_offset": 6},
-    0x50: {"kind": "F4_DIV", "stride": 12, "index_offsets": (4, 6, 8, 10),
-           "uv_offsets": (), "textured": False},
-    0x54: {"kind": "G4_DIV", "stride": 24, "index_offsets": (16, 18, 20, 22),
-           "uv_offsets": (), "textured": False},
+# PC stage-room HMDs use the same room-group descriptor namespace as
+# the PS1 room exporter. Door category-0 unit IDs are intentionally excluded.
+ROOM_PRIMITIVES = {
     0x51: {"kind": "FT4", "stride": 24, "index_offsets": (14, 18, 20, 22),
            "uv_offsets": (4, 8, 12, 16), "clut_offset": 6, "tpage_offset": 10},
     0x55: {"kind": "GT4", "stride": 36, "index_offsets": (26, 30, 32, 34),
@@ -42,6 +29,7 @@ PRIMITIVES = {
     0x49: {"kind": "FT3", "stride": 20, "index_offsets": (14, 16, 18),
            "uv_offsets": (4, 8, 12), "clut_offset": 6, "tpage_offset": 10},
 }
+PRIMITIVES = ROOM_PRIMITIVES
 
 TABLE_RE = re.compile(
     r'\{\s*"([^"]+)"\s*,\s*"([^"]+)"\s*,\s*(\d+)u\s*,\s*(\d+)u\s*,\s*0x([0-9A-Fa-f]+)u\s*\}'
