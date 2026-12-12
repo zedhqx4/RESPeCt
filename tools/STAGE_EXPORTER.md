@@ -56,9 +56,9 @@ The exporter preserves static geometry, per-corner UVs, CLUT/TPAGE texture assoc
 
 ## Missing or unresolved textures
 
-Texture lookup is non-fatal to geometry export. If a polygon's CLUT/TPAGE/UV tuple cannot be matched to an image entry in the room's A/B HMDs, the exporter still writes both OBJ files. That polygon is emitted without UV references and uses a neutral fallback material; its original texture coordinates and lookup failure are recorded in `manifest.json` under `textures.unresolved_polygons`.
+Texture lookup is non-fatal to geometry export. If a textured polygon's CLUT/TPAGE/UV tuple cannot be matched to an image entry in the room's A/B HMDs or discovered banks, the exporter still writes both OBJ files and assigns a conspicuous diagnostic material unique to that PS1 CLUT/TPAGE pair. The material name includes the decoded CLUT VRAM coordinates and raw TPAGE value (for example, `DIAG_MISSING_CLUT_560_480_TPAGE_000D`), so missing faces remain easy to isolate in Blender and can later be matched against an emulator VRAM/texture capture. The `.mtl` contains a bright placeholder colour only; it is not claimed to be the recovered source texture. The manifest records each diagnostic material, raw/decoded CLUT and TPAGE, polygon references and original UV coordinates under `textures.diagnostic_materials` and `textures.unresolved_polygons`.
 
-This keeps valid room geometry available for Blender/Unreal work without claiming that the texture has been reconstructed. Unresolved faces remain in both OBJ exports, but the textured OBJ does not assign them a made-up neutral material or emit a fake `usemtl` binding. Their records are diagnostic evidence for improving the HMD image parser or texture mapping; they must not be treated as proof that the original polygon is untextured.
+Unresolved faces remain in both OBJ exports and receive separate diagnostic materials by CLUT/TPAGE instead of being merged into one generic untextured bucket. HMD primitives that genuinely contain no texture coordinates use a separate `DIAG_NON_TEXTURED_GEOMETRY` material. Neither diagnostic material type represents a recovered game texture.
 
 ## Validation
 
