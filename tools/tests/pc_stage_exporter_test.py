@@ -118,6 +118,48 @@ class PCStageExporterTests(unittest.TestCase):
                 [("STAGE0D", "0D03")],
             )
 
+    def test_all_room_files_are_archived_even_when_not_texture_sources(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            room = root / "STAGE0D" / "0D03"
+            files = {
+                "0D03_A.HMD": b"geometry HMD",
+                "TIM.BIN": b"indexed texture bank",
+                "CAMERA.BIN": b"unknown BIN payload",
+                "ROOMENV.DAT": b"room environment data",
+                "nested/EXTRA.PAK": b"unknown nested payload",
+                "NO_EXTENSION": b"unclassified resource",
+            }
+            file_data = {}
+            room_files = []
+            for relative, payload in files.items():
+                path = room / relative
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.write_bytes(payload)
+                room_files.append(path)
+                file_data[path] = payload
+
+            output = root / "export" / "STAGE0D" / "0D03"
+            archived = pc.archive_room_files(
+                root / "STAGE0D", room, output, room_files, file_data
+            )
+
+            self.assertEqual(len(archived), len(files))
+            by_source = {item["file"]: item for item in archived}
+            self.assertEqual(
+                (output / "raw_hmd" / "0D03_A.HMD").read_bytes(),
+                files["0D03_A.HMD"],
+            )
+            for relative in (
+                "TIM.BIN", "CAMERA.BIN", "ROOMENV.DAT",
+                "nested/EXTRA.PAK", "NO_EXTENSION",
+            ):
+                destination = output / "raw_resources" / "room" / relative
+                self.assertEqual(destination.read_bytes(), files[relative])
+                source_key = f"0D03/{relative}"
+                self.assertEqual(by_source[source_key]["category"], "room_resource")
+            self.assertEqual(by_source["0D03_A.HMD"]["category"], "hmd")
+
     def test_source_keys_do_not_collapse_extension_variants(self):
         with tempfile.TemporaryDirectory() as temp:
             root = Path(temp)
