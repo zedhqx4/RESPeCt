@@ -376,7 +376,7 @@ def reconstruct_hmd_vram_pages(
                     model.raw[src_start:src_start + row_size]
                 )
                 written[dest_y][dest_x:dest_x + width_words] = (
-                    b"\\x01" * width_words
+                    b"\x01" * width_words
                 )
 
         # The parser preserves image-block order. Apply each pixel upload and
