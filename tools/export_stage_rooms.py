@@ -793,6 +793,8 @@ def export_room(room: str, stage: str, models: list[HmdModel], output_root: Path
     obj_vertex_base = 0
     vt_index = 1
     total_quads = total_source_tris = total_out_tris = total_uv = 0
+    diagnostic_materials: OrderedDict[str, dict] = OrderedDict()
+    needs_non_textured_material = False
 
     for model in models:
         model_name = Path(model.filename).stem
@@ -818,29 +820,65 @@ def export_room(room: str, stage: str, models: list[HmdModel], output_root: Path
         geometry_lines.append("")
 
         for group, polygons in model.polygons_by_group:
-            by_material: OrderedDict[tuple[str, int, int], list[Polygon]] = OrderedDict()
-            for poly in polygons:
+            by_material: OrderedDict[tuple, list[tuple[int, Polygon]]] = OrderedDict()
+            for polygon_index, poly in enumerate(polygons):
                 owner = poly.material_owner or model.filename
                 material_index = poly.material_index if poly.material_index is not None else -1
-                by_material.setdefault((owner, material_index, poly.palette_row), []).append(poly)
-                if poly.material_index is not None:
-                    material_names.add((owner, poly.material_index))
-            for (owner, material_index, palette_row), group_polys in by_material.items():
-                owner_stem = Path(owner).stem
-                if material_index < 0:
-                    # Keep unresolved/non-textured faces in the OBJ, but do not
-                    # invent a dummy material or bind them to a fake texture.
-                    group_label = f"{model_name}_{group.kind}_NoMaterial"
-                    textured_lines.append(f"g {group_label}")
+                is_textured = getattr(poly, "textured", True)
+                if material_index >= 0:
+                    key = (owner, material_index, poly.palette_row, 0, 0, True)
+                    material_names.add((owner, material_index))
+                elif is_textured:
+                    # Keep separate buckets for each original PS1 texture lookup.
+                    key = (owner, -1, poly.palette_row, poly.clut, poly.tpage, True)
                 else:
+                    key = (owner, -1, 0, 0, 0, False)
+                by_material.setdefault(key, []).append((polygon_index, poly))
+
+            for (owner, material_index, palette_row, clut_raw, tpage_raw,
+                 is_textured), group_polys in by_material.items():
+                owner_stem = Path(owner).stem
+                if material_index >= 0:
                     material_name = (
                         f"{owner_stem}_tex_{material_index:02d}" +
                         (f"_pal_{palette_row:02d}" if palette_row else "")
                     )
                     group_label = f"{model_name}_{group.kind}_tex_{material_index:02d}_from_{owner_stem}"
-                    textured_lines += [f"g {group_label}", f"usemtl {material_name}"]
+                elif is_textured:
+                    clut_x, clut_y = decode_clut_xy(clut_raw)
+                    page_x, page_y, depth = decode_tpage(tpage_raw)
+                    material_name = (
+                        f"DIAG_MISSING_CLUT_{clut_x:03d}_{clut_y:03d}_"
+                        f"TPAGE_{tpage_raw:04X}"
+                    )
+                    group_label = f"{model_name}_{group.kind}_{material_name}"
+                    info = diagnostic_materials.setdefault(material_name, {
+                        "name": material_name,
+                        "purpose": "texture lookup unresolved; diagnostic placeholder only",
+                        "clut_raw": f"0x{clut_raw:04X}",
+                        "clut_xy": [clut_x, clut_y],
+                        "tpage_raw": f"0x{tpage_raw:04X}",
+                        "tpage_decoded": {
+                            "page_x": page_x, "page_y": page_y, "depth": depth,
+                        },
+                        "polygon_count": 0,
+                        "polygons": [],
+                    })
+                    info["polygon_count"] += len(group_polys)
+                    info["polygons"].extend({
+                        "model": model.filename,
+                        "group": group.kind,
+                        "polygon_index": polygon_index,
+                        "raw_uvs": [list(pair) for pair in poly.uvs],
+                    } for polygon_index, poly in group_polys)
+                else:
+                    material_name = "DIAG_NON_TEXTURED_GEOMETRY"
+                    group_label = f"{model_name}_{group.kind}_NonTextured"
+                    needs_non_textured_material = True
+
+                textured_lines += [f"g {group_label}", f"usemtl {material_name}"]
                 geometry_lines += [f"g {group_label}"]
-                for poly in group_polys:
+                for _polygon_index, poly in group_polys:
                     local_vt = []
                     texture_resolved = (
                         getattr(poly, "textured", True) and
@@ -870,10 +908,37 @@ def export_room(room: str, stage: str, models: list[HmdModel], output_root: Path
                         total_out_tris += 1
                 textured_lines.append("")
                 geometry_lines.append("")
-        obj_vertex_base += len(model.vertices)
+
+    obj_vertex_base += len(model.vertices)
 
     mtl_material_paths = dict(texture_paths)
     write_mtl(geom_dir / mtl_name, material_names, mtl_material_paths)
+    if diagnostic_materials or needs_non_textured_material:
+        with (geom_dir / mtl_name).open("a", encoding="utf-8") as mtl:
+            if diagnostic_materials:
+                mtl.write(
+                    "\n# Diagnostic placeholders: these are deliberately conspicuous; "
+                    "replace with recovered PS1 textures when available.\n"
+                )
+            for material_name in diagnostic_materials:
+                mtl.write(
+                    f"\nnewmtl {material_name}\n"
+                    "Ka 1.0 0.0 1.0\n"
+                    "Kd 1.0 0.0 1.0\n"
+                    "Ks 0.0 0.0 0.0\n"
+                    "illum 1\n"
+                    "d 1.0\n"
+                )
+            if needs_non_textured_material:
+                mtl.write(
+                    "\n# Geometry primitive without UV/texture data in the source.\n"
+                    "newmtl DIAG_NON_TEXTURED_GEOMETRY\n"
+                    "Ka 0.5 0.5 0.5\n"
+                    "Kd 0.65 0.65 0.65\n"
+                    "Ks 0.0 0.0 0.0\n"
+                    "illum 1\n"
+                    "d 1.0\n"
+                )
     geom_dir.mkdir(parents=True, exist_ok=True)
     (geom_dir / textured_name).write_text("\n".join(textured_lines), encoding="utf-8")
     (geom_dir / geometry_name).write_text("\n".join(geometry_lines), encoding="utf-8")
@@ -915,6 +980,7 @@ def export_room(room: str, stage: str, models: list[HmdModel], output_root: Path
                      "materials_referenced": len({(p.material_owner, p.material_index)
                                                    for m in models for _g, ps in m.polygons_by_group
                                                    for p in ps if p.material_index is not None}),
+                     "diagnostic_materials": list(diagnostic_materials.values()),
                      "unresolved_polygon_count": sum(
                          1 for m in models for _g, ps in m.polygons_by_group
                          for p in ps if p.texture_resolution_error
