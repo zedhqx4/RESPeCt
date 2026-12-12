@@ -19,10 +19,24 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Optional
 
-# Primitive IDs are the low 16 bits of the HMD group type word.
-# Primitive layouts are keyed by the low 16 bits of the HMD unit type.
-# Door-specific libgs drivers were cross-checked against port/decomp/gs_drivers.c.
-PRIMITIVES = {
+# Stage-room HMDs use the room primitive-group directory. These are the
+# four layouts verified for that directory; do not mix in door unit IDs here.
+ROOM_PRIMITIVES = {
+    0x51: {"kind": "FT4", "stride": 24, "index_offsets": (14, 18, 20, 22),
+           "uv_offsets": (4, 8, 12, 16), "clut_offset": 6, "tpage_offset": 10},
+    0x55: {"kind": "GT4", "stride": 36, "index_offsets": (26, 30, 32, 34),
+           "uv_offsets": (16, 20, 24, 28), "clut_offset": 18, "tpage_offset": 22},
+    0x4D: {"kind": "GT3", "stride": 28, "index_offsets": (22, 24, 26),
+           "uv_offsets": (12, 16, 20), "clut_offset": 14, "tpage_offset": 18},
+    0x49: {"kind": "FT3", "stride": 20, "index_offsets": (14, 16, 18),
+           "uv_offsets": (4, 8, 12), "clut_offset": 6, "tpage_offset": 10},
+}
+
+# Door HMDs use category-0 descriptors inside per-model unit chains. Their
+# primitive ID namespace includes additional libgs drivers not used by the
+# room-level group-directory scanner above.
+DOOR_PRIMITIVES = {
+    **ROOM_PRIMITIVES,
     0x08: {"kind": "F3L", "stride": 12, "index_offsets": (6, 8, 10),
            "uv_offsets": (), "textured": False},
     0x10: {"kind": "F4L", "stride": 16, "index_offsets": (6, 8, 10, 12),
@@ -35,15 +49,10 @@ PRIMITIVES = {
            "uv_offsets": (), "textured": False},
     0x54: {"kind": "G4_DIV", "stride": 24, "index_offsets": (16, 18, 20, 22),
            "uv_offsets": (), "textured": False},
-    0x51: {"kind": "FT4", "stride": 24, "index_offsets": (14, 18, 20, 22),
-           "uv_offsets": (4, 8, 12, 16), "clut_offset": 6, "tpage_offset": 10},
-    0x55: {"kind": "GT4", "stride": 36, "index_offsets": (26, 30, 32, 34),
-           "uv_offsets": (16, 20, 24, 28), "clut_offset": 18, "tpage_offset": 22},
-    0x4D: {"kind": "GT3", "stride": 28, "index_offsets": (22, 24, 26),
-           "uv_offsets": (12, 16, 20), "clut_offset": 14, "tpage_offset": 18},
-    0x49: {"kind": "FT3", "stride": 20, "index_offsets": (14, 16, 18),
-           "uv_offsets": (4, 8, 12), "clut_offset": 6, "tpage_offset": 10},
 }
+
+# Backwards-compatible name for callers that operate on stage-room HMDs.
+PRIMITIVES = ROOM_PRIMITIVES
 
 TABLE_RE = re.compile(
     r'\{\s*"([^"]+)"\s*,\s*"([^"]+)"\s*,\s*(\d+)u\s*,\s*(\d+)u\s*,\s*0x([0-9A-Fa-f]+)u\s*\}'
@@ -278,7 +287,7 @@ def parse_primitive_groups(data: bytes, sections: list[list[int]]) -> tuple[list
         for i in range(count):
             at = desc_start + i * 12
             raw_type = u32(data, at)
-            spec = PRIMITIVES.get(raw_type & 0xFFFF)
+            spec = ROOM_PRIMITIVES.get(raw_type & 0xFFFF)
             count_word = u32(data, at + 4)
             word_offset = u32(data, at + 8)
             if not (count_word & 0x80000000):
@@ -311,7 +320,7 @@ def parse_primitive_groups(data: bytes, sections: list[list[int]]) -> tuple[list
                                key=lambda item: (len(item[0]), sum(x.count for x in item[0])))
 
     for group in groups:
-        spec = next(v for v in PRIMITIVES.values() if v["kind"] == group.kind)
+        spec = next(v for v in ROOM_PRIMITIVES.values() if v["kind"] == group.kind)
         for i in range(group.count):
             rec = group.start + i * group.stride
             for off in spec["index_offsets"]:
@@ -585,51 +594,192 @@ def decode_tpage(tpage: int) -> tuple[int, int, int]:
     return (tpage & 0x0F) * 64, ((tpage >> 4) & 1) * 256, (tpage >> 7) & 3
 
 
-def resolve_polygon_texture(poly: Polygon, images: list[tuple[str, ImageEntry]]) -> tuple[str, int, int, tuple[tuple[float, float], ...]]:
+class AmbiguousTextureMatch(ValueError):
+    """More than one image satisfies the complete CLUT/TPAGE/UV constraints."""
+
+
+def resolve_polygon_texture(
+    poly: Polygon,
+    images: list[tuple[str, ImageEntry]],
+) -> tuple[str, int, int, tuple[tuple[float, float], ...]]:
     clut_x, clut_y = decode_clut_xy(poly.clut)
     page_x, page_y, depth = decode_tpage(poly.tpage)
     ppx_by_depth = {0: 4, 1: 2, 2: 1}
+    expected_bpp = {0: 4, 1: 8, 2: 16}
     palette_width_by_depth = {0: 16, 1: 256}
     if depth not in ppx_by_depth:
         raise ValueError(f"Unsupported PS1 texture depth {depth} (TPAGE=0x{poly.tpage:04X})")
+
     pixels_per_word = ppx_by_depth[depth]
-    palette_width = palette_width_by_depth.get(depth)
+    expected_palette_width = palette_width_by_depth.get(depth)
     candidates = []
+    clut_matches_outside_uv = []
+
     for owner, entry in images:
-        if palette_width is None:
+        if entry.bpp != expected_bpp[depth]:
+            continue
+
+        if expected_palette_width is None:
             if entry.has_clut:
                 continue
             palette_row = 0
         else:
-            if not entry.has_clut or entry.clut_w != palette_width:
-                continue
-            if entry.clut_x != clut_x or not (entry.clut_y <= clut_y < entry.clut_y + entry.clut_h):
+            if (not entry.has_clut or entry.clut_w != expected_palette_width or
+                    entry.clut_x != clut_x or
+                    not (entry.clut_y <= clut_y < entry.clut_y + entry.clut_h)):
                 continue
             palette_row = clut_y - entry.clut_y
+
         coords = []
-        valid = True
+        out_of_bounds = []
         for u, v in poly.uvs:
             word_x = page_x + (u // pixels_per_word)
             local_x = (word_x - entry.x) * pixels_per_word + (u % pixels_per_word)
             local_y = page_y + v - entry.y
-            if not (0 <= local_x <= entry.width and 0 <= local_y <= entry.h):
-                valid = False
-                break
+            # UVs are texel coordinates: the last valid index is width-1/height-1.
+            if not (0 <= local_x < entry.width and 0 <= local_y < entry.h):
+                out_of_bounds.append((u, v, local_x, local_y))
+                continue
             coords.append((local_x / entry.width, 1.0 - local_y / entry.h))
-        if valid:
-            candidates.append((owner, entry.index, palette_row, tuple(coords), entry.width * entry.h))
+
+        if out_of_bounds:
+            clut_matches_outside_uv.append({
+                "owner": owner,
+                "image_index": entry.index,
+                "image_rect": [entry.x, entry.y, entry.width, entry.h],
+                "clut_rect": (
+                    [entry.clut_x, entry.clut_y, entry.clut_w, entry.clut_h]
+                    if entry.has_clut else None
+                ),
+                "out_of_bounds_uvs": out_of_bounds,
+            })
+            continue
+
+        candidates.append((
+            owner, entry.index, palette_row, tuple(coords),
+            entry.width * entry.h, entry,
+        ))
+
     if len(candidates) == 1:
         return candidates[0][:4]
-    if not candidates:
-        raise ValueError(
-            f"No HMD image matches CLUT ({clut_x},{clut_y}), TPAGE=0x{poly.tpage:04X}, "
-            f"UV={poly.uvs}"
+
+    if len(candidates) > 1:
+        descriptions = [
+            f"{owner}[{index}] rect=({entry.x},{entry.y},{entry.width},{entry.h}) "
+            f"CLUT=({entry.clut_x},{entry.clut_y},{entry.clut_w},{entry.clut_h})"
+            for owner, index, _row, _uv, _area, entry in candidates
+        ]
+        raise AmbiguousTextureMatch(
+            f"Ambiguous texture mapping for CLUT ({clut_x},{clut_y}), "
+            f"TPAGE=0x{poly.tpage:04X}, UV={poly.uvs}: {len(candidates)} images match; "
+            "refusing to choose by image area. Candidates: " + "; ".join(descriptions)
         )
-    candidates.sort(key=lambda c: c[4])
-    return candidates[0][:4]
+
+    if clut_matches_outside_uv:
+        descriptions = [
+            f"{item['owner']}[{item['image_index']}] rect={tuple(item['image_rect'])} "
+            f"out_of_bounds={item['out_of_bounds_uvs']}"
+            for item in clut_matches_outside_uv
+        ]
+        raise ValueError(
+            f"CLUT ({clut_x},{clut_y}) matches image palette(s), but polygon UVs "
+            f"fall outside their image rectangles: " + "; ".join(descriptions)
+        )
+
+    depth_label = expected_bpp[depth]
+    raise ValueError(
+        f"No image matches CLUT ({clut_x},{clut_y}), TPAGE=0x{poly.tpage:04X} "
+        f"({depth_label}-bpp), UV={poly.uvs}"
+    )
 
 
-def parse_polygons(data: bytes, groups: list[PrimitiveGroup], sections: list[list[int]]) -> tuple[list[tuple[PrimitiveGroup, list[Polygon]]], list[tuple[int, int, int]]]:
+def resolve_room_textures(
+    models: list[HmdModel],
+    texture_sources: Optional[list[TextureSource]] = None,
+    fallback_texture_sources: Optional[list[TextureSource]] = None,
+) -> list[dict]:
+    """Resolve local room/stage textures, then optional disc-wide TIM sources.
+
+    A unique complete CLUT/TPAGE/UV match is required. Ambiguous local matches
+    are never hidden by a fallback bank or ranked by image area.
+    """
+    texture_sources = texture_sources or []
+    fallback_texture_sources = fallback_texture_sources or []
+    local_catalog = (
+        [(model.filename, image) for model in models for image in model.images] +
+        [(source.filename, image)
+         for source in texture_sources for image in source.images]
+    )
+    fallback_catalog = [
+        (source.filename, image)
+        for source in fallback_texture_sources for image in source.images
+    ]
+    unresolved: list[dict] = []
+
+    for model in models:
+        for group, polygons in model.polygons_by_group:
+            for polygon_index, poly in enumerate(polygons):
+                if not getattr(poly, "textured", True):
+                    continue
+
+                resolution_error = None
+                try:
+                    match = resolve_polygon_texture(poly, local_catalog)
+                except AmbiguousTextureMatch as exc:
+                    resolution_error = exc
+                except ValueError as local_error:
+                    if fallback_catalog:
+                        try:
+                            match = resolve_polygon_texture(poly, fallback_catalog)
+                        except ValueError as fallback_error:
+                            resolution_error = fallback_error
+                        else:
+                            resolution_error = None
+                    else:
+                        resolution_error = local_error
+
+                if resolution_error is not None:
+                    poly.texture_resolution_error = str(resolution_error)
+                    clut_x, clut_y = decode_clut_xy(poly.clut)
+                    page_x, page_y, depth = decode_tpage(poly.tpage)
+                    unresolved.append({
+                        "model": model.filename,
+                        "group_kind": group.kind,
+                        "polygon_index": polygon_index,
+                        "clut_raw": f"0x{poly.clut:04X}",
+                        "clut_xy": [clut_x, clut_y],
+                        "tpage_raw": f"0x{poly.tpage:04X}",
+                        "tpage_decoded": {
+                            "page_x": page_x,
+                            "page_y": page_y,
+                            "depth": depth,
+                        },
+                        "uvs": [list(uv_pair) for uv_pair in poly.uvs],
+                        "reason": str(resolution_error),
+                    })
+                    continue
+
+                owner, index, palette_row, uv = match
+                poly.texture_resolution_error = None
+                poly.material_owner = owner
+                poly.material_index = index
+                poly.palette_row = palette_row
+                poly.normalized_uvs = uv
+
+    return unresolved
+
+def parse_polygons(
+    data: bytes,
+    groups: list[PrimitiveGroup],
+    sections: list[list[int]],
+    primitive_specs: Optional[dict[int, dict]] = None,
+) -> tuple[list[tuple[PrimitiveGroup, list[Polygon]]], list[tuple[int, int, int]]]:
+    """Decode polygon records using the format-specific primitive namespace.
+
+    Room HMDs use ROOM_PRIMITIVES. Door HMD model-unit chains must explicitly
+    pass DOOR_PRIMITIVES; the two descriptor namespaces are not interchangeable.
+    """
+    primitive_specs = primitive_specs or ROOM_PRIMITIVES
     vertex_base, normal_base = sections[0][1], sections[0][2]
     vertex_count = (normal_base - vertex_base) // 8
     vertices = [(s16(data, vertex_base + i * 8),
@@ -637,7 +787,11 @@ def parse_polygons(data: bytes, groups: list[PrimitiveGroup], sections: list[lis
                  s16(data, vertex_base + i * 8 + 4)) for i in range(vertex_count)]
     polygons_by_group = []
     for group in groups:
-        spec = next(v for v in PRIMITIVES.values() if v["kind"] == group.kind)
+        spec = primitive_specs.get(group.raw_type & 0xFFFF)
+        if spec is None:
+            raise ValueError(
+                f"No primitive layout for {group.kind} type 0x{group.raw_type & 0xFFFF:04X}"
+            )
         polygons = []
         for i in range(group.count):
             rec = group.start + i * group.stride
