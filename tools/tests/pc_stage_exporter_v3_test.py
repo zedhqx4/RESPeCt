@@ -128,7 +128,7 @@ class GameTexturePoolTests(unittest.TestCase):
         self.assertEqual(result["status"], "resolved")
         self.assertEqual(result["selected_pixel_source"], resource.relative_path)
         self.assertEqual(result["candidate_count"], 1)
-        self.assertEqual(polygon.texture_resolution_scope, "game_wide_lazy_pool")
+        self.assertEqual(polygon.texture_resolution_scope, "game_wide_lazy_pool_composite")
         self.assertEqual(polygon.material_owner, resource.owner)
         self.assertEqual(audit["summary"]["uv_preserved_polygons"], 1)
 
