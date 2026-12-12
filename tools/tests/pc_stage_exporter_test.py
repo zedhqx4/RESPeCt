@@ -24,6 +24,13 @@ def make_small_tim():
 
 
 class PCStageExporterTests(unittest.TestCase):
+    def test_pc_room_namespace_excludes_door_only_unit_formats(self):
+        self.assertEqual(
+            set(pc.shared.ROOM_PRIMITIVES), {0x51, 0x55, 0x4D, 0x49}
+        )
+        self.assertNotIn(0x08, pc.shared.PRIMITIVES)
+        self.assertNotIn(0x10, pc.shared.PRIMITIVES)
+
     def test_room_candidates_include_every_extension_and_nested_file(self):
         with tempfile.TemporaryDirectory() as temp:
             root = Path(temp)
