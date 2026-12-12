@@ -64,7 +64,7 @@ def u32(data: bytes, off: int) -> int:
 
 def checked_slice(data: bytes, off: int, size: int, what: str) -> bytes:
     if off < 0 or size < 0 or off + size > len(data):
-        raise ValueError(f"{what}: range 0x{off:X}..0x{off+size:X} exceeds HMD size 0x{len(data):X}")
+        raise ValueError(f"{what}: range 0x{off:X}..0x{off+size:X} exceeds source size 0x{len(data):X}")
     return data[off:off + size]
 
 
@@ -447,7 +447,7 @@ def parse_tim_image(data: bytes, offset: int, index: int) -> tuple[ImageEntry, i
     return entry, cursor + image_size
 
 
-def parse_tim_container(data: bytes) -> list[ImageEntry]:
+def parse_tim_container(data: bytes, scan_fallback: bool = True) -> list[ImageEntry]:
     """Read a TIM, a count/offset TIM.BIN bank, or aligned TIMs in a wrapper."""
     if len(data) < 8:
         return []
@@ -480,6 +480,9 @@ def parse_tim_container(data: bytes) -> list[ImageEntry]:
             if valid and len(entries) == count:
                 return entries
 
+    if not scan_fallback:
+        return []
+
     # Some game banks wrap or concatenate TIMs without a top-level offset table.
     entries = []
     cursor = 0
@@ -497,15 +500,17 @@ def parse_tim_container(data: bytes) -> list[ImageEntry]:
     return entries
 
 
-def discover_texture_source(filename: str, raw: bytes) -> Optional[TextureSource]:
+def discover_texture_source(filename: str, raw: bytes, scan_fallback: bool = True,
+                            allow_hmd_images: bool = True) -> Optional[TextureSource]:
     """Recognize texture data in a room resource without guessing its filename."""
-    tim_images = parse_tim_container(raw)
+    tim_images = parse_tim_container(raw, scan_fallback=scan_fallback)
     if tim_images:
         return TextureSource(filename, "TIM", raw, tim_images)
-    # Some HMD side-resources (camera/actors/props) also carry image primitives.
-    hmd_images = parse_hmd_images(raw)
-    if hmd_images:
-        return TextureSource(filename, "HMD images", raw, hmd_images)
+    if allow_hmd_images:
+        # Some HMD side-resources (camera/actors/props) also carry image primitives.
+        hmd_images = parse_hmd_images(raw)
+        if hmd_images:
+            return TextureSource(filename, "HMD images", raw, hmd_images)
     return None
 
 
@@ -1131,13 +1136,18 @@ def run_export_disc(disc_root: Path, table_path: Path, output_root: Path,
     for candidate in all_paths:
         if candidate.resolve() in archive_paths:
             continue
-        if "TIM" not in candidate.name.upper():
+        tim_named = "TIM" in candidate.name.upper()
+        if candidate.suffix.upper() != ".BIN" and not tim_named:
             continue
         try:
             raw = candidate.read_bytes()
             relative_name = candidate.relative_to(root).as_posix()
             owner_name = "DISC__" + relative_name.replace("/", "__").replace("\\", "__")
-            source = discover_texture_source(owner_name, raw)
+            # For arbitrary BINs, accept only a valid offset-table TIM bank or a
+            # single TIM at byte zero. Scan embedded TIM magic only in TIM-named files.
+            source = discover_texture_source(
+                owner_name, raw, scan_fallback=tim_named, allow_hmd_images=tim_named
+            )
         except (OSError, ValueError, struct.error):
             continue
         if source is not None:
