@@ -136,14 +136,62 @@ def load_opcodes(test_bin: bytes, symbols: Dict[int, str]) -> List[Opcode]:
     return opcodes
 
 
-def read_room_sector_table(test_bin: bytes, stage_count: int) -> List[int]:
-    entries = stage_count * ROOMS_PER_STAGE + 1
-    end = ROOM_SECTOR_TABLE_OFFSET + entries * 4
+def read_room_sector_table(
+    test_bin: bytes, stage_count: int, room_sector_count: int
+) -> Tuple[List[int], List[str]]:
+    """Read the room-sector boundary table, allowing a partially populated last stage.
+
+    The game indexes rooms as stage * 30 + room, but the final stage need not
+    contain all 30 room slots. The table is followed by unrelated TEST.BIN
+    data, so read no farther than the configured maximum and stop at the first
+    value that cannot be a sector index in ROOMENV.DAT.
+    """
+    max_entries = stage_count * ROOMS_PER_STAGE + 1
+    end = ROOM_SECTOR_TABLE_OFFSET + max_entries * 4
     if len(test_bin) < end:
         raise ExtractionError(
-            f"TEST.BIN does not contain {entries} room-sector entries at 0x{ROOM_SECTOR_TABLE_OFFSET:X}"
+            f"TEST.BIN does not contain the configured maximum of {max_entries} "
+            f"room-sector entries at 0x{ROOM_SECTOR_TABLE_OFFSET:X}"
         )
-    return [u32(test_bin, ROOM_SECTOR_TABLE_OFFSET + i * 4) for i in range(entries)]
+
+    values: List[int] = []
+    warnings: List[str] = []
+    stopped_at: Optional[Tuple[int, int]] = None
+    for index in range(max_entries):
+        value = u32(test_bin, ROOM_SECTOR_TABLE_OFFSET + index * 4)
+        if value > room_sector_count:
+            stopped_at = (index, value)
+            break
+        if values and value < values[-1]:
+            raise ExtractionError(
+                f"room-sector table decreases at entry {index}: "
+                f"{values[-1]} -> {value}"
+            )
+        values.append(value)
+
+    if len(values) < 2:
+        detail = (
+            f"; first value is 0x{stopped_at[1]:08X}"
+            if stopped_at else ""
+        )
+        raise ExtractionError(
+            "could not find at least one room-sector range in TEST.BIN" + detail
+        )
+
+    if stopped_at:
+        index, value = stopped_at
+        warnings.append(
+            f"room-sector table stopped at boundary entry {index}; "
+            f"following TEST.BIN DWORD 0x{value:08X} is not a ROOMENV.DAT "
+            f"sector index. Detected {len(values) - 1} room slots."
+        )
+    else:
+        warnings.append(
+            f"room-sector table reached the configured {max_entries}-entry "
+            "limit without a following non-sector value; increase --stage-count "
+            "only if the game has more stage slots."
+        )
+    return values, warnings
 
 
 def validate_sector_table(table: Sequence[int], room_env: bytes) -> List[str]:
@@ -427,18 +475,25 @@ def export(
     room_env = roomenv_path.read_bytes()
     symbols = load_native_symbols(repo_root / "tools" / "recomp" / "native.txt")
     opcodes = load_opcodes(test_bin, symbols)
-    sectors = read_room_sector_table(test_bin, stage_count)
+    sector_count = len(room_env) // SECTOR_SIZE
+    sectors, table_warnings = read_room_sector_table(
+        test_bin, stage_count, sector_count
+    )
     warnings = validate_sector_table(sectors, room_env)
+    warnings.extend(table_warnings)
+    room_entry_count = len(sectors) - 1
+    available_stage_count = (room_entry_count + ROOMS_PER_STAGE - 1) // ROOMS_PER_STAGE
     if not symbols:
         warnings.append(
             "tools/recomp/native.txt missing or contains no TEST symbols; handlers stay numeric"
         )
 
-    stages = list(dict.fromkeys(selected_stages)) if selected_stages else list(range(stage_count))
+    stages = list(dict.fromkeys(selected_stages)) if selected_stages else list(range(available_stage_count))
     for stage in stages:
-        if stage < 0 or stage >= stage_count:
+        if stage < 0 or stage >= available_stage_count:
             raise ExtractionError(
-                f"stage {stage} outside configured range 0..{stage_count - 1}"
+                f"stage {stage} has no room entries; detected stage slots are "
+                f"0..{available_stage_count - 1}"
             )
 
     output.mkdir(parents=True, exist_ok=True)
@@ -466,7 +521,10 @@ def export(
             "opcode_length_table_address": f"0x{OPCODE_LENGTH_ADDR:08X}",
             "opcode_length_table_file_offset": f"0x{OPCODE_LENGTH_OFFSET:X}",
             "rooms_per_stage": ROOMS_PER_STAGE,
-            "stage_table_slots": stage_count,
+            "stage_table_slots": available_stage_count,
+            "configured_stage_table_cap": stage_count,
+            "room_entry_count": room_entry_count,
+            "room_boundary_count": len(sectors),
             "sector_size": SECTOR_SIZE,
         },
         "opcode_count": len(opcodes),
@@ -479,8 +537,12 @@ def export(
     extracted_count = 0
     candidate_count = 0
     for stage in stages:
-        for room in range(ROOMS_PER_STAGE):
-            index = stage * ROOMS_PER_STAGE + room
+        first_room_index = stage * ROOMS_PER_STAGE
+        rooms_in_stage = min(
+            ROOMS_PER_STAGE, room_entry_count - first_room_index
+        )
+        for room in range(rooms_in_stage):
+            index = first_room_index + room
             start_sector, end_sector = sectors[index], sectors[index + 1]
             byte_start = start_sector * SECTOR_SIZE
             byte_end = end_sector * SECTOR_SIZE
@@ -559,7 +621,10 @@ def export(
 
     catalog["summary"] = {
         "selected_stages": stages,
-        "rooms_considered": len(stages) * ROOMS_PER_STAGE,
+        "rooms_considered": sum(
+            min(ROOMS_PER_STAGE, room_entry_count - stage * ROOMS_PER_STAGE)
+            for stage in stages
+        ),
         "rooms_extracted": extracted_count,
         "empty_room_slots": empty_count,
         "cutscene_candidate_rooms": candidate_count,
