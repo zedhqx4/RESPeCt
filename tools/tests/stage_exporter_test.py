@@ -14,6 +14,19 @@ SPEC.loader.exec_module(exporter)
 
 
 class StageExporterTests(unittest.TestCase):
+    def test_room_namespace_excludes_door_only_unit_formats(self):
+        self.assertEqual(set(exporter.ROOM_PRIMITIVES), {0x51, 0x55, 0x4D, 0x49})
+        self.assertNotIn(0x08, exporter.ROOM_PRIMITIVES)
+        self.assertNotIn(0x10, exporter.ROOM_PRIMITIVES)
+        self.assertIn(0x08, exporter.DOOR_PRIMITIVES)
+        self.assertIn(0x10, exporter.DOOR_PRIMITIVES)
+
+    def test_room_polygon_parser_rejects_door_only_descriptor_ids(self):
+        data = bytes(0x200)
+        group = exporter.PrimitiveGroup("F4L", 0x10, 1, 0x100, 16, 0)
+        with self.assertRaisesRegex(ValueError, "No primitive layout"):
+            exporter.parse_polygons(data, [group], [[0, 0x40, 0x60, 0]])
+
     def test_quad_uses_shared_diagonal_1_2(self):
         poly = exporter.Polygon("FT4", (0, 1, 3, 2),
                                 ((0, 0), (10, 0), (0, 10), (10, 10)), 0, 0)
