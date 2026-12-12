@@ -816,66 +816,6 @@ def parse_hmd(filename: str, data: bytes) -> HmdModel:
                     vertices, images, polygons_by_group)
 
 
-def resolve_room_textures(models: list[HmdModel],
-                          texture_sources: Optional[list[TextureSource]] = None,
-                          fallback_texture_sources: Optional[list[TextureSource]] = None) -> list[dict]:
-    """Resolve local room/stage textures first, then optional disc-wide TIM sources."""
-    texture_sources = texture_sources or []
-    fallback_texture_sources = fallback_texture_sources or []
-    local_catalog = ([(model.filename, image) for model in models for image in model.images] +
-                     [(source.filename, image)
-                      for source in texture_sources for image in source.images])
-    fallback_catalog = [(source.filename, image)
-                        for source in fallback_texture_sources for image in source.images]
-    unresolved: list[dict] = []
-    for model in models:
-        for group, polygons in model.polygons_by_group:
-            for polygon_index, poly in enumerate(polygons):
-                if not getattr(poly, "textured", True):
-                    continue
-                try:
-                    owner, index, palette_row, uv = resolve_polygon_texture(poly, local_catalog)
-                except ValueError as local_error:
-                    if fallback_catalog:
-                        try:
-                            owner, index, palette_row, uv = resolve_polygon_texture(poly, fallback_catalog)
-                        except ValueError as fallback_error:
-                            poly.texture_resolution_error = str(fallback_error)
-                        else:
-                            poly.texture_resolution_error = None
-                            poly.material_owner = owner
-                            poly.material_index = index
-                            poly.palette_row = palette_row
-                            poly.normalized_uvs = uv
-                            continue
-                    else:
-                        poly.texture_resolution_error = str(local_error)
-
-                    clut_x, clut_y = decode_clut_xy(poly.clut)
-                    page_x, page_y, depth = decode_tpage(poly.tpage)
-                    unresolved.append({
-                        "model": model.filename,
-                        "group_kind": group.kind,
-                        "polygon_index": polygon_index,
-                        "clut_raw": f"0x{poly.clut:04X}",
-                        "clut_xy": [clut_x, clut_y],
-                        "tpage_raw": f"0x{poly.tpage:04X}",
-                        "tpage_decoded": {
-                            "page_x": page_x,
-                            "page_y": page_y,
-                            "depth": depth,
-                        },
-                        "uvs": [list(uv_pair) for uv_pair in poly.uvs],
-                        "reason": poly.texture_resolution_error,
-                    })
-                    continue
-                poly.material_owner = owner
-                poly.material_index = index
-                poly.palette_row = palette_row
-                poly.normalized_uvs = uv
-    return unresolved
-
-
 def quad_triangles(poly: Polygon, inward: bool = True) -> list[tuple[tuple[int, ...], tuple[int, ...]]]:
     """Split a quad over the 1-2 diagonal; preserve per-corner UV references.
 
