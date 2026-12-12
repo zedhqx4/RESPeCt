@@ -19,7 +19,7 @@ python3 tools/export_stage_rooms.py /path/to/STGBG7.BIN --output ./stage_export
 To let the exporter locate all stage archives under a mounted or extracted PS1 CD root (for example D:/), run:
 
 ```sh
-python3 tools/export_stage_rooms.py --disc-root "D:\\"
+python3 tools/export_stage_rooms.py --disc-root "D:/"
 ```
 
 The root scan follows archive names in `modfs_pc.h`, prefers exact relative paths (such as `B/STGBGD.BIN`), and falls back to a basename only when it is unique. Extracted segments are checked against their table CRC32 values. It also inspects other `.BIN` files for valid TIM offset tables and files whose names contain `TIM` for embedded TIM data. Stage-shared banks are made available to all rooms in that stage. A file is not accepted as a texture merely because its extension is `.BIN`.
