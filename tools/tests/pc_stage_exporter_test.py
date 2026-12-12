@@ -54,6 +54,57 @@ class PCStageExporterTests(unittest.TestCase):
         self.assertEqual(polygon.vertex_indices, (0, 1, 2))
         self.assertFalse(polygon.textured)
 
+    def test_obj_offsets_second_hmd_faces_after_first_hmd_vertices(self):
+        def make_model(name, base):
+            group = pc.shared.PrimitiveGroup(
+                "F3L", 0x08, 1, 0, 12, 0
+            )
+            polygon = pc.shared.Polygon(
+                "F3L", (0, 1, 2), (), 0, 0, textured=False
+            )
+            vertices = [
+                (base, 0, 0),
+                (base + 100, 0, 0),
+                (base, 100, 0),
+            ]
+            return pc.shared.HmdModel(
+                name, b"", [], [group], [], vertices, [],
+                [(group, [polygon])],
+            )
+
+        with tempfile.TemporaryDirectory() as temp:
+            output = Path(temp)
+            pc.shared.export_room(
+                "0D03", "0D",
+                [
+                    make_model("0D03_A.HMD", 0),
+                    make_model("0D03_B.HMD", 1000),
+                ],
+                output,
+                rotation_x=0,
+                face_direction="outward",
+            )
+
+            obj_path = (
+                output / "STAGE0D" / "0D03" /
+                "geometry" / "Room_0D03_geometry.obj"
+            )
+            current_object = None
+            faces_by_object = {}
+            for line in obj_path.read_text(encoding="utf-8").splitlines():
+                if line.startswith("o "):
+                    current_object = line[2:]
+                    faces_by_object[current_object] = []
+                elif line.startswith("f "):
+                    faces_by_object[current_object].append(
+                        tuple(int(token.split("/")[0]) for token in line.split()[1:])
+                    )
+
+            self.assertEqual(faces_by_object["0D03_A"], [(1, 2, 3)])
+            # The second model's local 0,1,2 indices must be offset by
+            # the first model's three vertices in this combined OBJ.
+            self.assertEqual(faces_by_object["0D03_B"], [(4, 5, 6)])
+
     def test_room_candidates_include_every_extension_and_nested_file(self):
         with tempfile.TemporaryDirectory() as temp:
             root = Path(temp)
