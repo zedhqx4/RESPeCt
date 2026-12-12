@@ -169,13 +169,23 @@ class StageExporterTests(unittest.TestCase):
         self.assertEqual(poly.material_index, 0)
 
         with tempfile.TemporaryDirectory() as temp_dir:
+            room_root = Path(temp_dir) / "STAGE09" / "0903"
+            stale_png = room_root / "textures" / "OLD_BANK" / "tex_99.png"
+            preserved_file = room_root / "textures" / "MY_NOTES" / "keep.txt"
+            stale_png.parent.mkdir(parents=True)
+            preserved_file.parent.mkdir(parents=True)
+            stale_png.write_bytes(b"stale exporter output")
+            preserved_file.write_text("keep this user file", encoding="utf-8")
+
             manifest = exporter.export_room(
                 "0903", "09", [model], Path(temp_dir),
                 texture_sources=[source],
             )
             texture_dir = (
-                Path(temp_dir) / "STAGE09" / "0903" / "textures" / "ROOM_TIM"
+                room_root / "textures" / "ROOM_TIM"
             )
+            self.assertFalse(stale_png.exists())
+            self.assertTrue(preserved_file.is_file())
             self.assertTrue((texture_dir / "tex_00.png").is_file())
             self.assertFalse((texture_dir / "tex_01.png").exists())
             self.assertEqual(manifest["textures"]["images"], 1)
