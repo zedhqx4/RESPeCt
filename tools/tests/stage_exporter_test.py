@@ -76,12 +76,24 @@ class StageExporterTests(unittest.TestCase):
             self.assertIn("f ", geometry_obj.read_text(encoding="utf-8"))
             textured_text = textured_obj.read_text(encoding="utf-8")
             mtl_text = mtl.read_text(encoding="utf-8")
-            self.assertIn("g 0903_A_FT4_NoMaterial", textured_text)
-            self.assertNotIn("usemtl 0903_A_Untextured", textured_text)
-            self.assertNotIn("newmtl 0903_A_Untextured", mtl_text)
+            diagnostic_name = "DIAG_MISSING_CLUT_560_480_TPAGE_000D"
+            self.assertIn(f"g 0903_A_FT4_{diagnostic_name}", textured_text)
+            self.assertIn(f"usemtl {diagnostic_name}", textured_text)
+            self.assertIn(f"newmtl {diagnostic_name}", mtl_text)
+            self.assertIn("Kd 1.0 0.0 1.0", mtl_text)
+            self.assertNotIn("0903_A_Untextured", mtl_text)
             self.assertIn("f ", textured_text)
             self.assertEqual(manifest["textures"]["unresolved_polygon_count"], 1)
             self.assertEqual(len(manifest["textures"]["unresolved_polygons"]), 1)
+            self.assertEqual(len(manifest["textures"]["diagnostic_materials"]), 1)
+            diagnostic = manifest["textures"]["diagnostic_materials"][0]
+            self.assertEqual(diagnostic["clut_raw"], "0x7823")
+            self.assertEqual(diagnostic["clut_xy"], [560, 480])
+            self.assertEqual(diagnostic["tpage_raw"], "0x000D")
+            self.assertEqual(diagnostic["polygon_count"], 1)
+            self.assertEqual(diagnostic["polygons"][0]["raw_uvs"], [
+                [167, 157], [167, 204], [162, 157], [162, 204]
+            ])
 
             saved_manifest = json.loads(
                 (room_root / "manifest.json").read_text(encoding="utf-8")
