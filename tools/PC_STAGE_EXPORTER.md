@@ -2,7 +2,7 @@
 
 tools/export_pc_stage_rooms.py is an independent extractor for the PC release's loose resources under:
 
-PCDELETE/PSX_DATA/stage/STAGExx/ROOM/
+PCDELETE/PSX_DATA/stage/STAGExx/ROOMCODE/ (for example, `STAGE0D/0D00/`).
 
 It does not read PS1 STGBG*.BIN archives and does not use the PS1 modfs_pc.h segment table. It uses its own `pc_stage_shared.py` HMD/TIM decoding and OBJ/MTL helpers. The PS1 archive exporter is restored to its earlier known-good geometry baseline; PC source discovery and texture scanning remain isolated.
 
