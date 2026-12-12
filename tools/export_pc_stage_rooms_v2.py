@@ -319,6 +319,274 @@ def attach_scoped_resolution_to_audit(
     audit["summary"]["existing_scoped_unresolved"] = scoped_unresolved
 
 
+
+
+def reconstruct_hmd_vram_pages(
+    models: list[shared.HmdModel],
+) -> tuple[list[shared.TextureSource], dict]:
+    """Build one independent PS1 VRAM image per geometry HMD.
+
+    HMD image records are VRAM upload regions, not necessarily standalone
+    textures. Reconstruct the 16-bit VRAM word plane first, then resolve each
+    polygon's TPAGE/UV against that plane and its independent CLUT address.
+    Geometry HMDs never share this memory bank.
+    """
+    virtual_sources: list[shared.TextureSource] = []
+    polygon_results = []
+    model_reports = []
+    status_counts: dict[str, int] = {}
+
+    for model in models:
+        # A PS1 VRAM word is 16 bits. Keep row storage byte-addressable so the
+        # original little-endian payloads can be copied without color loss.
+        vram = [bytearray(1024 * 2) for _ in range(512)]
+        written = [bytearray(1024) for _ in range(512)]
+        overlap_word_writes = 0
+        pixel_upload_count = 0
+        clut_upload_count = 0
+
+        def upload_block(
+            x: int, y: int, width_words: int, height: int,
+            data_offset: int, label: str,
+        ) -> None:
+            nonlocal overlap_word_writes
+            if (x < 0 or y < 0 or width_words <= 0 or height <= 0 or
+                    x + width_words > 1024 or y + height > 512):
+                raise ValueError(
+                    f"{model.filename}: invalid {label} VRAM rectangle "
+                    f"({x},{y},{width_words},{height})"
+                )
+            byte_count = width_words * height * 2
+            end = data_offset + byte_count
+            if data_offset < 0 or end > len(model.raw):
+                raise ValueError(
+                    f"{model.filename}: truncated {label} payload "
+                    f"at 0x{data_offset:X} ({byte_count} bytes)"
+                )
+            for row_index in range(height):
+                dest_y = y + row_index
+                dest_x = x
+                row_size = width_words * 2
+                src_start = data_offset + row_index * row_size
+                dst_start = dest_x * 2
+                overlap_word_writes += sum(
+                    written[dest_y][dest_x:dest_x + width_words]
+                )
+                vram[dest_y][dst_start:dst_start + row_size] = (
+                    model.raw[src_start:src_start + row_size]
+                )
+                written[dest_y][dest_x:dest_x + width_words] = (
+                    b"\\x01" * width_words
+                )
+
+        # The parser preserves image-block order. Apply each pixel upload and
+        # its CLUT upload in that order, with later writes taking precedence.
+        for image in model.images:
+            upload_block(
+                image.x, image.y, image.w_words, image.h,
+                image.pixels_offset, f"image {image.index} pixels",
+            )
+            pixel_upload_count += 1
+            if image.has_clut:
+                upload_block(
+                    image.clut_x, image.clut_y,
+                    image.clut_w, image.clut_h,
+                    image.clut_offset, f"image {image.index} CLUT",
+                )
+                clut_upload_count += 1
+
+        source_name = "PCVRAM__" + model.filename
+        source_data = bytearray()
+        virtual_entries: list[shared.ImageEntry] = []
+        entry_by_key = {}
+        model_polygon_results = []
+
+        for group_index, (group, polygons) in enumerate(model.polygons_by_group):
+            for polygon_index, polygon in enumerate(polygons):
+                if not getattr(polygon, "textured", True):
+                    continue
+
+                clut_x, clut_y = shared.decode_clut_xy(polygon.clut)
+                page_x, page_y, depth = shared.decode_tpage(polygon.tpage)
+                ppw_by_depth = {0: 4, 1: 2, 2: 1}
+                palette_width_by_depth = {0: 16, 1: 256}
+                result = {
+                    "model": model.filename,
+                    "group_index": group_index,
+                    "group_kind": group.kind,
+                    "polygon_index": polygon_index,
+                    "status": "unresolved",
+                    "source_hmd": model.filename,
+                    "clut": [clut_x, clut_y],
+                    "tpage": {
+                        "raw": f"0x{polygon.tpage:04X}",
+                        "page_x": page_x,
+                        "page_y": page_y,
+                        "depth": depth,
+                    },
+                    "uvs": [list(uv) for uv in polygon.uvs],
+                    "missing_pixel_words_in_uv_bounds": None,
+                    "missing_palette_words": 0,
+                    "reason": None,
+                }
+
+                if depth not in ppw_by_depth:
+                    result["reason"] = f"unsupported_texture_depth_{depth}"
+                elif page_x + 64 > 1024 or page_y + 256 > 512:
+                    result["reason"] = "tpage_outside_vram"
+                else:
+                    pixels_per_word = ppw_by_depth[depth]
+                    page_width = 64 * pixels_per_word
+                    invalid_uvs = [
+                        list(uv) for uv in polygon.uvs
+                        if not (0 <= uv[0] < page_width and 0 <= uv[1] < 256)
+                    ]
+                    result["page"] = {
+                        "x_words": page_x,
+                        "y": page_y,
+                        "width_texels": page_width,
+                        "height_texels": 256,
+                    }
+                    if invalid_uvs:
+                        result["reason"] = "uv_outside_tpage"
+                        result["out_of_page_uvs"] = invalid_uvs
+                    elif not polygon.uvs:
+                        result["reason"] = "polygon_has_no_uvs"
+                    else:
+                        word_coords = [
+                            (page_x + (u // pixels_per_word), page_y + v)
+                            for u, v in polygon.uvs
+                        ]
+                        min_word_x = min(x for x, _y in word_coords)
+                        max_word_x = max(x for x, _y in word_coords)
+                        min_y = min(y for _x, y in word_coords)
+                        max_y = max(y for _x, y in word_coords)
+
+                        missing_bounds = 0
+                        for y in range(min_y, max_y + 1):
+                            missing_bounds += sum(
+                                1 - value
+                                for value in written[y][min_word_x:max_word_x + 1]
+                            )
+                        result["missing_pixel_words_in_uv_bounds"] = missing_bounds
+                        palette_width = palette_width_by_depth.get(depth)
+                        missing_palette = 0
+                        if palette_width is not None:
+                            if clut_x + palette_width > 1024 or clut_y >= 512:
+                                missing_palette = palette_width
+                            else:
+                                missing_palette = sum(
+                                    1 - value
+                                    for value in written[clut_y][clut_x:clut_x + palette_width]
+                                )
+                        result["missing_palette_words"] = missing_palette
+
+                        if missing_bounds:
+                            result["reason"] = "pixel_vram_has_unwritten_words_in_uv_bounds"
+                        elif missing_palette:
+                            result["reason"] = "clut_vram_has_unwritten_words"
+                        else:
+                            key = (page_x, page_y, depth, clut_x, clut_y)
+                            entry = entry_by_key.get(key)
+                            if entry is None:
+                                pixels_offset = len(source_data)
+                                for y in range(page_y, page_y + 256):
+                                    start = page_x * 2
+                                    end = (page_x + 64) * 2
+                                    source_data.extend(vram[y][start:end])
+
+                                if palette_width is not None:
+                                    clut_offset = len(source_data)
+                                    start = clut_x * 2
+                                    end = (clut_x + palette_width) * 2
+                                    source_data.extend(vram[clut_y][start:end])
+                                    has_clut = True
+                                    clut_w = palette_width
+                                    clut_h = 1
+                                else:
+                                    clut_offset = 0
+                                    has_clut = False
+                                    clut_w = 0
+                                    clut_h = 0
+
+                                entry = shared.ImageEntry(
+                                    len(virtual_entries),
+                                    page_x, page_y, 64, 256,
+                                    pixels_offset,
+                                    clut_x if has_clut else 0,
+                                    clut_y if has_clut else 0,
+                                    clut_w, clut_h,
+                                    clut_offset, has_clut, {0: 4, 1: 8, 2: 16}[depth],
+                                )
+                                virtual_entries.append(entry)
+                                entry_by_key[key] = entry
+
+                            polygon.material_owner = source_name
+                            polygon.material_index = entry.index
+                            polygon.palette_row = 0
+                            polygon.normalized_uvs = tuple(
+                                (u / page_width, 1.0 - (v / 256.0))
+                                for u, v in polygon.uvs
+                            )
+                            polygon.texture_resolution_scope = "hmd_vram_page"
+                            polygon.texture_resolution_error = None
+                            result.update({
+                                "status": "resolved",
+                                "texture_source": source_name,
+                                "texture_index": entry.index,
+                                "normalized_uvs": [
+                                    list(uv) for uv in polygon.normalized_uvs
+                                ],
+                                "reason": None,
+                            })
+
+                status_counts[result["status"]] = (
+                    status_counts.get(result["status"], 0) + 1
+                )
+                polygon_results.append(result)
+                model_polygon_results.append(result)
+
+        if virtual_entries:
+            virtual_sources.append(shared.TextureSource(
+                source_name, "VRAM page", bytes(source_data), virtual_entries
+            ))
+
+        model_reports.append({
+            "source_hmd": model.filename,
+            "image_uploads": pixel_upload_count,
+            "clut_uploads": clut_upload_count,
+            "overlap_word_writes": overlap_word_writes,
+            "virtual_texture_count": len(virtual_entries),
+            "resolved_polygons": sum(
+                1 for item in model_polygon_results
+                if item["status"] == "resolved"
+            ),
+            "unresolved_polygons": sum(
+                1 for item in model_polygon_results
+                if item["status"] != "resolved"
+            ),
+        })
+
+    return virtual_sources, {
+        "mode": "per_geometry_hmd_vram_reconstruction",
+        "hmd_memory_banks_are_independent": True,
+        "uv_policy": (
+            "preserve page UVs; normalize only against the reconstructed "
+            "TPAGE image, never against an individual source image block"
+        ),
+        "summary": {
+            "polygon_status_counts": status_counts,
+            "virtual_texture_count": sum(
+                len(source.images) for source in virtual_sources
+            ),
+            "geometry_hmd_count": len(models),
+            "resolved_polygons": status_counts.get("resolved", 0),
+            "unresolved_polygons": status_counts.get("unresolved", 0),
+        },
+        "models": model_reports,
+        "polygons": polygon_results,
+    }
+
 def export_pc_room(
     input_root: Path,
     stage_dir: Path,
@@ -469,11 +737,31 @@ def export_pc_room(
         mesh_models, local_texture_sources
     )
 
-    # Keep production material assignment source-scoped and unchanged from V1.
-    # The global pass above is intentionally diagnostic-only.
-    unresolved = shared.resolve_room_textures(mesh_models, local_texture_sources)
+    # Keep a record of the original per-image resolver for comparison, then
+    # let the V2 per-HMD VRAM reconstruction provide primary texture bindings.
+    legacy_unresolved = shared.resolve_room_textures(
+        mesh_models, local_texture_sources
+    )
     attach_scoped_resolution_to_audit(global_texture_audit, mesh_models)
-    all_texture_sources = local_texture_sources
+
+    vram_texture_sources, vram_audit = reconstruct_hmd_vram_pages(mesh_models)
+    audit_by_key = {
+        (record["model"], record["group_index"], record["polygon_index"]): record
+        for record in global_texture_audit["polygons"]
+    }
+    for result in vram_audit["polygons"]:
+        key = (result["model"], result["group_index"], result["polygon_index"])
+        if key in audit_by_key:
+            audit_by_key[key]["vram_resolution"] = result
+
+    all_texture_sources = local_texture_sources + vram_texture_sources
+    unresolved = [
+        polygon
+        for model in mesh_models
+        for _group, polygons in model.polygons_by_group
+        for polygon in polygons
+        if getattr(polygon, "textured", True) and polygon.material_index is None
+    ]
     used_owners = {
         polygon.material_owner
         for model in mesh_models
@@ -502,7 +790,8 @@ def export_pc_room(
         owner_prefix = source_key(path, input_root)
         record["used_by_room"] = (
             owner_prefix in used_owners or
-            any(owner.startswith(owner_prefix + "__") for owner in used_owners)
+            any(owner.startswith(owner_prefix + "__") for owner in used_owners) or
+            ("PCVRAM__" + owner_prefix) in used_owners
         )
         archived = next(
             (item for item in archived_source_files if item["file"] == relative),
@@ -517,6 +806,7 @@ def export_pc_room(
             "file": "texture_resolution_audit.json",
             "policy": global_texture_audit["policy"],
             "summary": global_texture_audit["summary"],
+            "vram_reconstruction": vram_audit["summary"],
         },
         "source_version": "PC loose files",
         "source_root": str(input_root.resolve()),
@@ -565,9 +855,11 @@ def export_pc_room(
         ],
         "textures": {
             **manifest["textures"],
+            "legacy_scoped_unresolved_polygon_count": len(legacy_unresolved),
             "unresolved_polygon_count": len(unresolved),
         },
     })
+    global_texture_audit["vram_reconstruction"] = vram_audit
     (room_output / "texture_resolution_audit.json").write_text(
         json.dumps(global_texture_audit, indent=2), encoding="utf-8"
     )
