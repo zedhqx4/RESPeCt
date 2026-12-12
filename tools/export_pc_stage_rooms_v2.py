@@ -20,109 +20,11 @@ from dataclasses import dataclass
 from typing import Optional
 
 import pc_stage_shared as shared
+import pc_texture_pool_v2 as texture_pool_v2
 
 
 STAGE_RE = re.compile(r"STAGE([0-9A-F]{2})", re.IGNORECASE)
 ROOM_RE = re.compile(r"[0-9A-F]{4}", re.IGNORECASE)
-
-# Confirmed shared texture dependency reported for the PC release.
-# The donor room supplies texture uploads only; its geometry is never imported.
-DEFAULT_SHARED_TEXTURE_ROOM_LINKS = {
-    ("10", "1002"): ("1001",),
-}
-
-
-@dataclass
-class TextureUploadSource:
-    filename: str
-    kind: str
-    raw: bytes
-    images: list[shared.ImageEntry]
-
-
-def collect_room_texture_uploads(
-    input_root: Path,
-    stage_dir: Path,
-    room_code: str,
-) -> tuple[list[TextureUploadSource], list[dict]]:
-    """Collect texture-only uploads from one explicitly linked donor room."""
-    donor_dir = stage_dir / room_code
-    if not donor_dir.is_dir():
-        return [], [{
-            "room": room_code,
-            "status": "missing_room_directory",
-            "sources": [],
-        }]
-
-    uploads: list[TextureUploadSource] = []
-    inventory = []
-    for path in room_candidates(donor_dir):
-        try:
-            raw = path.read_bytes()
-        except OSError as exc:
-            inventory.append({
-                "file": path.relative_to(input_root).as_posix(),
-                "status": "read_error",
-                "error": str(exc),
-                "image_count": 0,
-            })
-            continue
-
-        owner = source_key(path, input_root)
-        recognized = []
-        image_count = 0
-
-        if path.suffix.upper() == ".HMD":
-            try:
-                hmd_images = shared.parse_hmd_images(raw)
-            except (ValueError, struct.error) as exc:
-                hmd_images = []
-                hmd_error = str(exc)
-            else:
-                hmd_error = None
-            if hmd_images:
-                uploads.append(TextureUploadSource(
-                    owner + "__HMD_IMAGES", "HMD images", raw, hmd_images
-                ))
-                recognized.append("HMD images")
-                image_count += len(hmd_images)
-
-        try:
-            tim_images = shared.parse_tim_container(raw, scan_fallback=True)
-        except (ValueError, struct.error) as exc:
-            tim_images = []
-            tim_error = str(exc)
-        else:
-            tim_error = None
-        if tim_images:
-            uploads.append(TextureUploadSource(
-                owner + "__TIM", "TIM", raw, tim_images
-            ))
-            recognized.append("TIM")
-            image_count += len(tim_images)
-
-        record = {
-            "file": path.relative_to(input_root).as_posix(),
-            "status": "recognized" if recognized else "no_supported_texture_data",
-            "recognized_as": recognized,
-            "image_count": image_count,
-        }
-        if hmd_error:
-            record["hmd_parse_warning"] = hmd_error
-        if tim_error:
-            record["tim_parse_warning"] = tim_error
-        inventory.append(record)
-
-    return uploads, [{
-        "room": room_code,
-        "status": "scanned",
-        "source_file_count": len(inventory),
-        "image_upload_count": sum(len(source.images) for source in uploads),
-        "sources": inventory,
-    }]
-
-
-
 
 def source_key(path: Path, root: Path) -> str:
     """Give each loose file a stable, collision-resistant owner name."""
@@ -420,369 +322,14 @@ def attach_scoped_resolution_to_audit(
 
 
 
-def reconstruct_hmd_vram_pages(
-    models: list[shared.HmdModel],
-    shared_texture_uploads: Optional[list[TextureUploadSource]] = None,
-) -> tuple[list[shared.TextureSource], dict]:
-    """Build one independent PS1 VRAM image per geometry HMD.
-
-    HMD image records are VRAM upload regions, not necessarily standalone
-    textures. Reconstruct the 16-bit VRAM word plane first, then resolve each
-    polygon's TPAGE/UV against that plane and its independent CLUT address.
-    Geometry HMDs never share this memory bank.
-    """
-    shared_texture_uploads = shared_texture_uploads or []
-    virtual_sources: list[shared.TextureSource] = []
-    polygon_results = []
-    model_reports = []
-    status_counts: dict[str, int] = {}
-
-    for model in models:
-        # A PS1 VRAM word is 16 bits. Keep row storage byte-addressable so the
-        # original little-endian payloads can be copied without color loss.
-        vram = [bytearray(1024 * 2) for _ in range(512)]
-        # 0=unwritten, 1=valid, 2=conflicting shared-room uploads.
-        written = [bytearray(1024) for _ in range(512)]
-        primary_written = [bytearray(1024) for _ in range(512)]
-        overlap_word_writes = 0
-        pixel_upload_count = 0
-        clut_upload_count = 0
-        shared_upload_count = 0
-        shared_vram_words_filled = 0
-        shared_conflicting_words = 0
-        shared_sources_used = set()
-
-        def upload_block(
-            upload_raw: bytes,
-            x: int, y: int, width_words: int, height: int,
-            data_offset: int, label: str,
-            is_primary: bool,
-            source_name: Optional[str] = None,
-        ) -> None:
-            nonlocal overlap_word_writes
-            nonlocal shared_vram_words_filled, shared_conflicting_words
-            if (x < 0 or y < 0 or width_words <= 0 or height <= 0 or
-                    x + width_words > 1024 or y + height > 512):
-                raise ValueError(
-                    f"{model.filename}: invalid {label} VRAM rectangle "
-                    f"({x},{y},{width_words},{height})"
-                )
-            byte_count = width_words * height * 2
-            end = data_offset + byte_count
-            if data_offset < 0 or end > len(upload_raw):
-                raise ValueError(
-                    f"{model.filename}: truncated {label} payload "
-                    f"at 0x{data_offset:X} ({byte_count} bytes)"
-                )
-
-            for row_index in range(height):
-                dest_y = y + row_index
-                dest_x = x
-                row_size = width_words * 2
-                src_start = data_offset + row_index * row_size
-                dst_start = dest_x * 2
-
-                if is_primary:
-                    overlap_word_writes += sum(
-                        1 for value in
-                        written[dest_y][dest_x:dest_x + width_words]
-                        if value != 0
-                    )
-                    vram[dest_y][dst_start:dst_start + row_size] = (
-                        upload_raw[src_start:src_start + row_size]
-                    )
-                    written[dest_y][dest_x:dest_x + width_words] = (
-                        b"\x01" * width_words
-                    )
-                    primary_written[dest_y][dest_x:dest_x + width_words] = (
-                        b"\x01" * width_words
-                    )
-                    continue
-
-                for word_index in range(width_words):
-                    target_x = dest_x + word_index
-                    source_at = src_start + word_index * 2
-                    target_at = (target_x * 2)
-                    state = written[dest_y][target_x]
-                    if primary_written[dest_y][target_x]:
-                        # A room's own HMD data always has priority.
-                        continue
-                    incoming = upload_raw[source_at:source_at + 2]
-                    if state == 0:
-                        vram[dest_y][target_at:target_at + 2] = incoming
-                        written[dest_y][target_x] = 1
-                        shared_vram_words_filled += 1
-                        if source_name:
-                            shared_sources_used.add(source_name)
-                    elif state == 1:
-                        existing = vram[dest_y][target_at:target_at + 2]
-                        if existing != incoming:
-                            # Two linked donor resources disagree. Do not pick
-                            # one arbitrarily; mark this word unavailable.
-                            written[dest_y][target_x] = 2
-                            shared_conflicting_words += 1
-                    # state==2 is already contested; keep it unresolved.
-
-        # Load the target HMD first. These uploads take precedence over donors.
-        for image in model.images:
-            upload_block(
-                model.raw, image.x, image.y, image.w_words, image.h,
-                image.pixels_offset, f"image {image.index} pixels",
-                True,
-            )
-            pixel_upload_count += 1
-            if image.has_clut:
-                upload_block(
-                    model.raw, image.clut_x, image.clut_y,
-                    image.clut_w, image.clut_h,
-                    image.clut_offset, f"image {image.index} CLUT",
-                    True,
-                )
-                clut_upload_count += 1
-
-        # Explicitly linked room resources fill holes only. They cannot
-        # overwrite target-HMD words; donor conflicts remain unresolved.
-        for donor in shared_texture_uploads:
-            for image in donor.images:
-                upload_block(
-                    donor.raw, image.x, image.y, image.w_words, image.h,
-                    image.pixels_offset,
-                    f"{donor.filename} image {image.index} pixels",
-                    False, donor.filename,
-                )
-                shared_upload_count += 1
-                if image.has_clut:
-                    upload_block(
-                        donor.raw, image.clut_x, image.clut_y,
-                        image.clut_w, image.clut_h,
-                        image.clut_offset,
-                        f"{donor.filename} image {image.index} CLUT",
-                        False, donor.filename,
-                    )
-                    shared_upload_count += 1
-
-        source_name = "PCVRAM__" + model.filename
-        source_data = bytearray()
-        virtual_entries: list[shared.ImageEntry] = []
-        entry_by_key = {}
-        model_polygon_results = []
-
-        for group_index, (group, polygons) in enumerate(model.polygons_by_group):
-            for polygon_index, polygon in enumerate(polygons):
-                if not getattr(polygon, "textured", True):
-                    continue
-
-                clut_x, clut_y = shared.decode_clut_xy(polygon.clut)
-                page_x, page_y, depth = shared.decode_tpage(polygon.tpage)
-                ppw_by_depth = {0: 4, 1: 2, 2: 1}
-                palette_width_by_depth = {0: 16, 1: 256}
-                result = {
-                    "model": model.filename,
-                    "group_index": group_index,
-                    "group_kind": group.kind,
-                    "polygon_index": polygon_index,
-                    "status": "unresolved",
-                    "source_hmd": model.filename,
-                    "clut": [clut_x, clut_y],
-                    "tpage": {
-                        "raw": f"0x{polygon.tpage:04X}",
-                        "page_x": page_x,
-                        "page_y": page_y,
-                        "depth": depth,
-                    },
-                    "uvs": [list(uv) for uv in polygon.uvs],
-                    "missing_pixel_words_in_uv_bounds": None,
-                    "missing_palette_words": 0,
-                    "reason": None,
-                }
-
-                if depth not in ppw_by_depth:
-                    result["reason"] = f"unsupported_texture_depth_{depth}"
-                elif page_x + 64 > 1024 or page_y + 256 > 512:
-                    result["reason"] = "tpage_outside_vram"
-                else:
-                    pixels_per_word = ppw_by_depth[depth]
-                    page_width = 64 * pixels_per_word
-                    invalid_uvs = [
-                        list(uv) for uv in polygon.uvs
-                        if not (0 <= uv[0] < page_width and 0 <= uv[1] < 256)
-                    ]
-                    result["page"] = {
-                        "x_words": page_x,
-                        "y": page_y,
-                        "width_texels": page_width,
-                        "height_texels": 256,
-                    }
-                    if invalid_uvs:
-                        result["reason"] = "uv_outside_tpage"
-                        result["out_of_page_uvs"] = invalid_uvs
-                    elif not polygon.uvs:
-                        result["reason"] = "polygon_has_no_uvs"
-                    else:
-                        word_coords = [
-                            (page_x + (u // pixels_per_word), page_y + v)
-                            for u, v in polygon.uvs
-                        ]
-                        min_word_x = min(x for x, _y in word_coords)
-                        max_word_x = max(x for x, _y in word_coords)
-                        min_y = min(y for _x, y in word_coords)
-                        max_y = max(y for _x, y in word_coords)
-
-                        missing_bounds = 0
-                        conflicting_bounds = 0
-                        for y in range(min_y, max_y + 1):
-                            values = written[y][min_word_x:max_word_x + 1]
-                            missing_bounds += sum(1 for value in values if value == 0)
-                            conflicting_bounds += sum(1 for value in values if value == 2)
-                        result["missing_pixel_words_in_uv_bounds"] = missing_bounds
-                        result["conflicting_pixel_words_in_uv_bounds"] = conflicting_bounds
-                        palette_width = palette_width_by_depth.get(depth)
-                        missing_palette = 0
-                        if palette_width is not None:
-                            if clut_x + palette_width > 1024 or clut_y >= 512:
-                                missing_palette = palette_width
-                            else:
-                                palette_states = written[clut_y][clut_x:clut_x + palette_width]
-                                missing_palette = sum(1 for value in palette_states if value == 0)
-                                conflicting_palette = sum(1 for value in palette_states if value == 2)
-                        else:
-                            conflicting_palette = 0
-                        result["missing_palette_words"] = missing_palette
-                        result["conflicting_palette_words"] = conflicting_palette
-
-                        if conflicting_bounds:
-                            result["reason"] = "pixel_vram_has_conflicting_shared_uploads"
-                        elif conflicting_palette:
-                            result["reason"] = "clut_vram_has_conflicting_shared_uploads"
-                        elif missing_bounds:
-                            result["reason"] = "pixel_vram_has_unwritten_words_in_uv_bounds"
-                        elif missing_palette:
-                            result["reason"] = "clut_vram_has_unwritten_words"
-                        else:
-                            key = (page_x, page_y, depth, clut_x, clut_y)
-                            entry = entry_by_key.get(key)
-                            if entry is None:
-                                pixels_offset = len(source_data)
-                                for y in range(page_y, page_y + 256):
-                                    start = page_x * 2
-                                    end = (page_x + 64) * 2
-                                    source_data.extend(vram[y][start:end])
-
-                                if palette_width is not None:
-                                    clut_offset = len(source_data)
-                                    start = clut_x * 2
-                                    end = (clut_x + palette_width) * 2
-                                    source_data.extend(vram[clut_y][start:end])
-                                    has_clut = True
-                                    clut_w = palette_width
-                                    clut_h = 1
-                                else:
-                                    clut_offset = 0
-                                    has_clut = False
-                                    clut_w = 0
-                                    clut_h = 0
-
-                                entry = shared.ImageEntry(
-                                    len(virtual_entries),
-                                    page_x, page_y, 64, 256,
-                                    pixels_offset,
-                                    clut_x if has_clut else 0,
-                                    clut_y if has_clut else 0,
-                                    clut_w, clut_h,
-                                    clut_offset, has_clut, {0: 4, 1: 8, 2: 16}[depth],
-                                )
-                                virtual_entries.append(entry)
-                                entry_by_key[key] = entry
-
-                            polygon.material_owner = source_name
-                            polygon.material_index = entry.index
-                            polygon.palette_row = 0
-                            polygon.normalized_uvs = tuple(
-                                (u / page_width, 1.0 - (v / 256.0))
-                                for u, v in polygon.uvs
-                            )
-                            polygon.texture_resolution_scope = "hmd_vram_page"
-                            polygon.texture_resolution_error = None
-                            result.update({
-                                "status": "resolved",
-                                "texture_source": source_name,
-                                "texture_index": entry.index,
-                                "normalized_uvs": [
-                                    list(uv) for uv in polygon.normalized_uvs
-                                ],
-                                "reason": None,
-                            })
-
-                status_counts[result["status"]] = (
-                    status_counts.get(result["status"], 0) + 1
-                )
-                polygon_results.append(result)
-                model_polygon_results.append(result)
-
-        if virtual_entries:
-            virtual_sources.append(shared.TextureSource(
-                source_name, "VRAM page", bytes(source_data), virtual_entries
-            ))
-
-        model_reports.append({
-            "source_hmd": model.filename,
-            "image_uploads": pixel_upload_count,
-            "clut_uploads": clut_upload_count,
-            "overlap_word_writes": overlap_word_writes,
-            "shared_texture_upload_count": shared_upload_count,
-            "shared_texture_sources_used": sorted(shared_sources_used),
-            "shared_vram_words_filled": shared_vram_words_filled,
-            "shared_conflicting_words": shared_conflicting_words,
-            "virtual_texture_count": len(virtual_entries),
-            "resolved_polygons": sum(
-                1 for item in model_polygon_results
-                if item["status"] == "resolved"
-            ),
-            "unresolved_polygons": sum(
-                1 for item in model_polygon_results
-                if item["status"] != "resolved"
-            ),
-        })
-
-    return virtual_sources, {
-        "mode": "per_geometry_hmd_vram_reconstruction",
-        "hmd_memory_banks_are_independent": True,
-        "shared_upload_policy": (
-            "explicitly linked room resources fill unwritten words only; "
-            "target-HMD data wins and conflicting donor words stay unresolved"
-        ),
-        "uv_policy": (
-            "preserve page UVs; normalize only against the reconstructed "
-            "TPAGE image, never against an individual source image block"
-        ),
-        "summary": {
-            "polygon_status_counts": status_counts,
-            "virtual_texture_count": sum(
-                len(source.images) for source in virtual_sources
-            ),
-            "geometry_hmd_count": len(models),
-            "resolved_polygons": status_counts.get("resolved", 0),
-            "unresolved_polygons": status_counts.get("unresolved", 0),
-            "shared_vram_words_filled": sum(
-                item["shared_vram_words_filled"] for item in model_reports
-            ),
-            "shared_conflicting_words": sum(
-                item["shared_conflicting_words"] for item in model_reports
-            ),
-        },
-        "models": model_reports,
-        "polygons": polygon_results,
-    }
-
 def export_pc_room(
     input_root: Path,
     stage_dir: Path,
     room_dir: Path,
     output_root: Path,
+    texture_pool: texture_pool_v2.GameTexturePool,
     rotation_x: int = 180,
     face_direction: str = "inward",
-    shared_texture_uploads: Optional[list[TextureUploadSource]] = None,
-    shared_texture_room_reports: Optional[list[dict]] = None,
 ) -> dict:
     stage_match = STAGE_RE.fullmatch(stage_dir.name)
     if not stage_match:
@@ -933,27 +480,41 @@ def export_pc_room(
     )
     attach_scoped_resolution_to_audit(global_texture_audit, mesh_models)
 
-    shared_texture_uploads = shared_texture_uploads or []
-    shared_texture_room_reports = shared_texture_room_reports or []
-    vram_texture_sources, vram_audit = reconstruct_hmd_vram_pages(
-        mesh_models, shared_texture_uploads
+    # Retain the former per-image resolver as a comparison baseline only.
+    # Its assignments are cleared before the game-wide pool performs lookup.
+    legacy_unresolved = shared.resolve_room_textures(
+        mesh_models, local_texture_sources
     )
+    attach_scoped_resolution_to_audit(global_texture_audit, mesh_models)
+
+    for model in mesh_models:
+        for _group, polygons in model.polygons_by_group:
+            for polygon in polygons:
+                polygon.material_owner = None
+                polygon.material_index = None
+                polygon.palette_row = 0
+                polygon.normalized_uvs = ()
+                polygon.texture_resolution_error = None
+                polygon.texture_resolution_scope = None
+
+    pool_session, pool_audit = texture_pool.resolve_models(mesh_models)
     audit_by_key = {
         (record["model"], record["group_index"], record["polygon_index"]): record
         for record in global_texture_audit["polygons"]
     }
-    for result in vram_audit["polygons"]:
+    for result in pool_audit["polygons"]:
         key = (result["model"], result["group_index"], result["polygon_index"])
         if key in audit_by_key:
-            audit_by_key[key]["vram_resolution"] = result
+            audit_by_key[key]["game_pool_resolution"] = result
 
-    all_texture_sources = local_texture_sources + vram_texture_sources
+    all_texture_sources = pool_session.texture_sources()
     unresolved = [
         polygon
         for model in mesh_models
         for _group, polygons in model.polygons_by_group
         for polygon in polygons
-        if getattr(polygon, "textured", True) and polygon.material_index is None
+        if getattr(polygon, "textured", True) and
+           polygon.texture_resolution_error is not None
     ]
     used_owners = {
         polygon.material_owner
@@ -999,7 +560,7 @@ def export_pc_room(
             "file": "texture_resolution_audit.json",
             "policy": global_texture_audit["policy"],
             "summary": global_texture_audit["summary"],
-            "vram_reconstruction": vram_audit["summary"],
+            "game_wide_lazy_pool": pool_audit["summary"],
         },
         "source_version": "PC loose files",
         "source_root": str(input_root.resolve()),
@@ -1037,15 +598,11 @@ def export_pc_room(
         ],
         "pc_hmd_inventory": hmd_inventory,
         "pc_room_resources": room_resource_inventory,
-        "shared_texture_rooms": shared_texture_room_reports,
-        "shared_texture_upload_sources": [
-            {
-                "source": source.filename,
-                "kind": source.kind,
-                "images": len(source.images),
-            }
-            for source in shared_texture_uploads
-        ],
+        "game_texture_pool": texture_pool.summary(),
+        "game_texture_pool_usage": {
+            "selected_resources": sorted(pool_session.selected_resources),
+            "diagnostic_placeholder_count": pool_session.placeholder_count,
+        },
         "pc_texture_sources_used": [
             {
                 "source": source.filename,
@@ -1055,13 +612,25 @@ def export_pc_room(
             for source in all_texture_sources
             if source.filename in used_owners
         ],
+        "game_pool_sources_used": [
+            {
+                "source": source.filename,
+                "kind": source.kind,
+                "images_in_source": len(source.images),
+            }
+            for source in all_texture_sources
+            if source.filename in used_owners and
+               source.filename.startswith("GAMEPOOL_")
+        ],
         "textures": {
             **manifest["textures"],
             "legacy_scoped_unresolved_polygon_count": len(legacy_unresolved),
             "unresolved_polygon_count": len(unresolved),
+            "uv_preserved_polygon_count": pool_audit["summary"]["uv_preserved_polygons"],
+            "diagnostic_placeholder_count": pool_session.placeholder_count,
         },
     })
-    global_texture_audit["vram_reconstruction"] = vram_audit
+    global_texture_audit["game_wide_lazy_pool"] = pool_audit
     (room_output / "texture_resolution_audit.json").write_text(
         json.dumps(global_texture_audit, indent=2), encoding="utf-8"
     )
@@ -1075,7 +644,8 @@ def export_pc_room(
         f"{manifest['geometry']['vertices']} vertices, "
         f"{manifest['geometry']['output_triangles']} triangles, "
         f"{manifest['textures']['exported_texture_files']} referenced texture file(s), "
-        f"{len(unresolved)} unresolved polygon texture(s)"
+        f"{len(unresolved)} unresolved polygon texture(s), "
+        f"{pool_session.placeholder_count} UV-preserving diagnostic placeholder(s)"
     )
     return manifest
 
@@ -1139,6 +709,10 @@ def main(argv: Optional[list[str]] = None) -> int:
         "--output", type=Path, default=Path("stage_export_pc_v2"),
         help="Output root (default: ./stage_export_pc_v2; separate from V1 and PS1 output)",
     )
+    parser.add_argument(
+        "--resource-root", type=Path, default=None,
+        help="Whole-game resource root for the lazy texture pool (default: stage_root parent, usually PSX_DATA)",
+    )
     parser.add_argument("--rotation-x", type=int, default=180)
     parser.add_argument(
         "--face-direction", choices=("inward", "outward"), default="inward"
@@ -1148,29 +722,31 @@ def main(argv: Optional[list[str]] = None) -> int:
     try:
         root = args.stage_root.resolve()
         rooms = discover_pc_rooms(root, args.stage, args.room)
+        resource_root = (
+            args.resource_root.resolve()
+            if args.resource_root is not None
+            else root.parent
+        )
         args.output.mkdir(parents=True, exist_ok=True)
+
+        # Index all game resources once. The index stores metadata only;
+        # payloads are loaded lazily when a polygon has a possible match.
+        print(f"[PC-V2] Indexing game texture resources under {resource_root}...")
+        game_texture_pool = texture_pool_v2.GameTexturePool.build(resource_root)
+        pool_summary = game_texture_pool.summary()
+        print(
+            f"[PC-V2] Indexed {pool_summary['resource_bank_count']} texture bank(s) "
+            f"from {pool_summary['scanned_file_count']} file(s); "
+            f"{pool_summary['image_record_count']} image record(s)"
+        )
+
         reports = []
         failures = []
         for stage_dir, room_dir in rooms:
             try:
-                stage_code = STAGE_RE.fullmatch(stage_dir.name).group(1).upper()
-                room_code = room_dir.name.upper()
-                donor_room_codes = DEFAULT_SHARED_TEXTURE_ROOM_LINKS.get(
-                    (stage_code, room_code), ()
-                )
-                donor_uploads = []
-                donor_reports = []
-                for donor_room_code in donor_room_codes:
-                    room_uploads, room_report = collect_room_texture_uploads(
-                        root, stage_dir, donor_room_code
-                    )
-                    donor_uploads.extend(room_uploads)
-                    donor_reports.extend(room_report)
-
                 reports.append(export_pc_room(
                     root, stage_dir, room_dir, args.output,
-                    args.rotation_x, args.face_direction,
-                    donor_uploads, donor_reports,
+                    game_texture_pool, args.rotation_x, args.face_direction,
                 ))
             except (OSError, ValueError, struct.error) as exc:
                 failures.append({
@@ -1186,15 +762,7 @@ def main(argv: Optional[list[str]] = None) -> int:
             "source_root": str(root),
             "rooms_discovered": len(rooms),
             "rooms_exported": len(reports),
-            "shared_texture_room_links": [
-                {
-                    "stage": stage_code,
-                    "target_room": target_room,
-                    "donor_rooms": list(donor_rooms),
-                }
-                for (stage_code, target_room), donor_rooms
-                in DEFAULT_SHARED_TEXTURE_ROOM_LINKS.items()
-            ],
+            "game_texture_pool": pool_summary,
             "failures": failures,
         }
         (args.output / "pc_stage_scan_report.json").write_text(
