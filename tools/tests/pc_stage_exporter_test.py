@@ -24,12 +24,35 @@ def make_small_tim():
 
 
 class PCStageExporterTests(unittest.TestCase):
-    def test_pc_room_namespace_excludes_door_only_unit_formats(self):
+    def test_pc_hmd_parser_retains_extended_mesh_primitive_formats(self):
         self.assertEqual(
             set(pc.shared.ROOM_PRIMITIVES), {0x51, 0x55, 0x4D, 0x49}
         )
-        self.assertNotIn(0x08, pc.shared.PRIMITIVES)
-        self.assertNotIn(0x10, pc.shared.PRIMITIVES)
+        self.assertTrue({
+            0x08, 0x10, 0x11, 0x15, 0x50, 0x54,
+            0x51, 0x55, 0x4D, 0x49,
+        }.issubset(pc.shared.PRIMITIVES))
+
+        # Minimal HMD group directory containing a flat triangle (F3L).
+        data = bytearray(0x20C)
+        struct.pack_into("<I", data, 0x20, 0x80000001)  # one descriptor
+        struct.pack_into("<III", data, 0x24, 0x08, 0x80010000, 0)
+        struct.pack_into("<HHH", data, 0x206, 0, 1, 2)
+        sections = [[0x200, 0x100, 0x118]]
+
+        groups, unsupported = pc.shared.parse_primitive_groups(bytes(data), sections)
+        self.assertEqual(unsupported, [])
+        self.assertEqual(len(groups), 1)
+        self.assertEqual(groups[0].kind, "F3L")
+        self.assertEqual(groups[0].stride, 12)
+
+        polygons_by_group, vertices = pc.shared.parse_polygons(
+            bytes(data), groups, sections
+        )
+        self.assertEqual(len(vertices), 3)
+        polygon = polygons_by_group[0][1][0]
+        self.assertEqual(polygon.vertex_indices, (0, 1, 2))
+        self.assertFalse(polygon.textured)
 
     def test_room_candidates_include_every_extension_and_nested_file(self):
         with tempfile.TemporaryDirectory() as temp:
