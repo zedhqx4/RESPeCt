@@ -74,7 +74,12 @@ class StageExporterTests(unittest.TestCase):
             self.assertTrue(textured_obj.is_file())
             self.assertTrue(mtl.is_file())
             self.assertIn("f ", geometry_obj.read_text(encoding="utf-8"))
-            self.assertIn("0903_A_Untextured", mtl.read_text(encoding="utf-8"))
+            textured_text = textured_obj.read_text(encoding="utf-8")
+            mtl_text = mtl.read_text(encoding="utf-8")
+            self.assertIn("g 0903_A_FT4_NoMaterial", textured_text)
+            self.assertNotIn("usemtl 0903_A_Untextured", textured_text)
+            self.assertNotIn("newmtl 0903_A_Untextured", mtl_text)
+            self.assertIn("f ", textured_text)
             self.assertEqual(manifest["textures"]["unresolved_polygon_count"], 1)
             self.assertEqual(len(manifest["textures"]["unresolved_polygons"]), 1)
 
