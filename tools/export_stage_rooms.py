@@ -129,6 +129,7 @@ class Polygon:
     palette_row: int = 0
     normalized_uvs: tuple[tuple[float, float], ...] = ()
     textured: bool = True
+    texture_resolution_error: Optional[str] = None
 
 
 @dataclass
@@ -504,19 +505,47 @@ def parse_hmd(filename: str, data: bytes) -> HmdModel:
                     vertices, images, polygons_by_group)
 
 
-def resolve_room_textures(models: list[HmdModel]) -> None:
-    """Resolve polygons against every image primitive in the room's A/B HMDs."""
+def resolve_room_textures(models: list[HmdModel]) -> list[dict]:
+    """Resolve room textures without making a missing image fatal to geometry export.
+
+    Every unresolved polygon keeps its source CLUT, TPAGE and UV values. The
+    caller can export its geometry with a neutral material and inspect the
+    detailed reason in the room manifest.
+    """
     catalog = [(model.filename, image) for model in models for image in model.images]
+    unresolved: list[dict] = []
     for model in models:
-        for _group, polygons in model.polygons_by_group:
-            for poly in polygons:
+        for group, polygons in model.polygons_by_group:
+            for polygon_index, poly in enumerate(polygons):
                 if not getattr(poly, "textured", True):
                     continue
-                owner, index, palette_row, uv = resolve_polygon_texture(poly, catalog)
+                try:
+                    owner, index, palette_row, uv = resolve_polygon_texture(poly, catalog)
+                except ValueError as exc:
+                    poly.texture_resolution_error = str(exc)
+                    clut_x, clut_y = decode_clut_xy(poly.clut)
+                    page_x, page_y, depth = decode_tpage(poly.tpage)
+                    unresolved.append({
+                        "model": model.filename,
+                        "group_kind": group.kind,
+                        "polygon_index": polygon_index,
+                        "clut_raw": f"0x{poly.clut:04X}",
+                        "clut_xy": [clut_x, clut_y],
+                        "tpage_raw": f"0x{poly.tpage:04X}",
+                        "tpage_decoded": {
+                            "page_x": page_x,
+                            "page_y": page_y,
+                            "depth": depth,
+                        },
+                        "uvs": [list(uv_pair) for uv_pair in poly.uvs],
+                        "reason": str(exc),
+                    })
+                    continue
                 poly.material_owner = owner
                 poly.material_index = index
                 poly.palette_row = palette_row
                 poly.normalized_uvs = uv
+    return unresolved
 
 
 def quad_triangles(poly: Polygon, inward: bool = True) -> list[tuple[tuple[int, ...], tuple[int, ...]]]:
@@ -630,7 +659,11 @@ def export_room(room: str, stage: str, models: list[HmdModel], output_root: Path
                 geometry_lines += [f"g {group_label}"]
                 for poly in group_polys:
                     local_vt = []
-                    if getattr(poly, "textured", True):
+                    texture_resolved = (
+                        getattr(poly, "textured", True) and
+                        poly.material_index is not None
+                    )
+                    if texture_resolved:
                         for uu, vv in poly.normalized_uvs:
                             textured_lines.append(f"vt {uu:.8f} {vv:.8f}")
                             local_vt.append(vt_index)
@@ -644,7 +677,7 @@ def export_room(room: str, stage: str, models: list[HmdModel], output_root: Path
                         tri_specs = [triangle_face(poly, inward)]
                     for vertex_indices, corner_indices in tri_specs:
                         v_tokens = [str(obj_vertex_base + index + 1) for index in vertex_indices]
-                        if getattr(poly, "textured", True):
+                        if texture_resolved:
                             vt_tokens = [str(local_vt[index]) for index in corner_indices]
                             face_text = " ".join(f"{v}/{t}" for v, t in zip(v_tokens, vt_tokens))
                         else:
@@ -660,8 +693,11 @@ def export_room(room: str, stage: str, models: list[HmdModel], output_root: Path
     write_mtl(geom_dir / mtl_name, material_names, mtl_material_paths)
     untextured_models = {
         Path(model.filename).stem for model in models
-        if any(not getattr(poly, "textured", True)
-               for _group, polygons in model.polygons_by_group for poly in polygons)
+        if any(
+            not getattr(poly, "textured", True) or
+            poly.material_index is None
+            for _group, polygons in model.polygons_by_group for poly in polygons
+        )
     }
     if untextured_models:
         with (geom_dir / mtl_name).open("a", encoding="utf-8") as mtl:
@@ -693,6 +729,25 @@ def export_room(room: str, stage: str, models: list[HmdModel], output_root: Path
                      "materials_referenced": len({(p.material_owner, p.material_index)
                                                    for m in models for _g, ps in m.polygons_by_group
                                                    for p in ps if p.material_index is not None}),
+                     "unresolved_polygon_count": sum(
+                         1 for m in models for _g, ps in m.polygons_by_group
+                         for p in ps if p.texture_resolution_error
+                     ),
+                     "unresolved_polygons": [
+                         {
+                             "model": m.filename,
+                             "group_kind": group.kind,
+                             "polygon_index": index,
+                             "clut_raw": f"0x{p.clut:04X}",
+                             "tpage_raw": f"0x{p.tpage:04X}",
+                             "uvs": [list(pair) for pair in p.uvs],
+                             "reason": p.texture_resolution_error,
+                         }
+                         for m in models
+                         for group, polygons in m.polygons_by_group
+                         for index, p in enumerate(polygons)
+                         if p.texture_resolution_error
+                     ],
                      "alpha": "zero RGB555 texels transparent; PS1 STP blend modes remain approximate"},
         "files": {"textured_obj": f"geometry/{textured_name}",
                   "geometry_obj": f"geometry/{geometry_name}", "mtl": f"geometry/{mtl_name}"},
@@ -729,7 +784,7 @@ def run_export(archive_path: Path, table_path: Path, output_root: Path,
                 raw_dir = output_root / f"STAGE{stage}" / room / "raw_hmd"
                 raw_dir.mkdir(parents=True, exist_ok=True)
                 (raw_dir / filename).write_bytes(raw)
-            resolve_room_textures(models)
+            unresolved_textures = resolve_room_textures(models)
             manifest = export_room(room, stage, models, output_root, rotation_x, face_direction)
             manifest["archive"] = archive_path.name
             manifest["archive_size"] = len(archive)
@@ -744,6 +799,12 @@ def run_export(archive_path: Path, table_path: Path, output_root: Path,
             print(f"[OK] STAGE{stage}/{room}: {manifest['geometry']['vertices']} vertices, "
                   f"{manifest['geometry']['output_triangles']} triangles, "
                   f"{manifest['textures']['images']} embedded images")
+            if unresolved_textures:
+                print(
+                    f"[WARN] STAGE{stage}/{room}: {len(unresolved_textures)} polygon texture(s) "
+                    "unresolved; geometry was exported with neutral materials. "
+                    "See manifest.json -> textures.unresolved_polygons."
+                )
         except (ValueError, struct.error) as exc:
             failures.append((stage, room, str(exc)))
             print(f"[SKIP] STAGE{stage}/{room}: {exc}", file=sys.stderr)
