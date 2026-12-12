@@ -448,16 +448,20 @@ def parse_tim_image(data: bytes, offset: int, index: int) -> tuple[ImageEntry, i
 
 
 def parse_tim_container(data: bytes, scan_fallback: bool = True) -> list[ImageEntry]:
-    """Read a TIM, a count/offset TIM.BIN bank, or aligned TIMs in a wrapper."""
+    """Read a TIM, an offset-table bank, or standard TIMs embedded at any byte offset."""
     if len(data) < 8:
         return []
+
+    # Fast path for a standalone TIM. If the header is a false positive, keep
+    # searching instead of returning early: wrappers can begin with unrelated data.
     if u32(data, 0) == 0x10:
         try:
             entry, _end = parse_tim_image(data, 0, 0)
             return [entry]
-        except ValueError:
-            return []
+        except (ValueError, struct.error):
+            pass
 
+    # Common RESPeCt banks store a count followed by absolute byte offsets.
     count = u32(data, 0)
     table_end = 4 + count * 4
     if 1 <= count <= 4096 and table_end <= len(data):
@@ -483,22 +487,25 @@ def parse_tim_container(data: bytes, scan_fallback: bool = True) -> list[ImageEn
     if not scan_fallback:
         return []
 
-    # Some game banks wrap or concatenate TIMs without a top-level offset table.
+    # TIM starts are not guaranteed to be 4-byte aligned in all wrappers.
+    # Search the byte signature directly, then validate the complete TIM block.
+    # Advancing to end after a valid block avoids mistaking pixel/CLUT data for
+    # nested TIM headers; invalid signatures advance by one byte.
     entries = []
     cursor = 0
+    signature = b"\x10\x00\x00\x00"
     while cursor + 8 <= len(data):
-        if u32(data, cursor) == 0x10:
-            try:
-                entry, end = parse_tim_image(data, cursor, len(entries))
-            except (ValueError, struct.error):
-                cursor += 4
-                continue
-            entries.append(entry)
-            cursor = end
-        else:
-            cursor += 4
+        offset = data.find(signature, cursor)
+        if offset < 0:
+            break
+        try:
+            entry, end = parse_tim_image(data, offset, len(entries))
+        except (ValueError, struct.error):
+            cursor = offset + 1
+            continue
+        entries.append(entry)
+        cursor = max(end, offset + 4)
     return entries
-
 
 def discover_texture_source(filename: str, raw: bytes, scan_fallback: bool = True,
                             allow_hmd_images: bool = True) -> Optional[TextureSource]:
@@ -1066,7 +1073,7 @@ def run_export(archive_path: Path, table_path: Path, output_root: Path,
 def run_export_disc(disc_root: Path, table_path: Path, output_root: Path,
                     room_filter: Optional[str], rotation_x: int,
                     face_direction: str) -> list[dict]:
-    """Search a mounted CD root for indexed archives and extra TIM-named files."""
+    """Deep-scan a mounted PS1 disc for indexed resources and embedded texture data."""
     root = disc_root.resolve()
     if not root.is_dir():
         raise ValueError(f"Disc root is not a directory: {root}")
@@ -1085,7 +1092,6 @@ def run_export_disc(disc_root: Path, table_path: Path, output_root: Path,
             try:
                 _stage, room = room_code_from_path(seg.path)
             except ValueError:
-                # Stage-shared resources are valid only in the matching stage.
                 room = None
             if room is not None and room.upper() != room_filter.upper():
                 continue
@@ -1134,59 +1140,150 @@ def run_export_disc(disc_root: Path, table_path: Path, output_root: Path,
     if not found:
         raise ValueError(f"No indexed PS1 stage archives were found under {root}")
 
+    # Associate each indexed archive with its stage(s). Deep-scanned sidecar
+    # files are scoped by a STAGExx directory when one exists; only genuinely
+    # unscoped/global files are offered as the final fallback.
+    archive_stages: dict[Path, set[str]] = defaultdict(set)
+    for member, archive_path in found:
+        normalized_member = member.replace("\\", "/").strip("/").lower()
+        for seg in table:
+            if seg.disc_file.replace("\\", "/").strip("/").lower() != normalized_member:
+                continue
+            try:
+                archive_stages[archive_path.resolve()].add(
+                    stage_code_from_path(seg.path).replace("STAGE", "").upper()
+                )
+            except ValueError:
+                pass
+
+    sources_by_stage: dict[str, list[TextureSource]] = defaultdict(list)
+    global_sources: list[TextureSource] = []
+    scan_results = []
+    recognized_files = 0
+    files_with_tim_magic = 0
+    read_failures = 0
     archive_paths = {path.resolve() for _member, path in found}
-    additional_texture_sources = []
-    unrecognized_tim_files = []
+
     for candidate in all_paths:
-        if candidate.resolve() in archive_paths:
-            continue
-        tim_named = "TIM" in candidate.name.upper()
-        if candidate.suffix.upper() != ".BIN" and not tim_named:
-            continue
+        relative_name = candidate.relative_to(root).as_posix()
         try:
             raw = candidate.read_bytes()
-            relative_name = candidate.relative_to(root).as_posix()
-            owner_name = "DISC__" + relative_name.replace("/", "__").replace("\\", "__")
-            # For arbitrary BINs, accept only a valid offset-table TIM bank or a
-            # single TIM at byte zero. Scan embedded TIM magic only in TIM-named files.
-            source = discover_texture_source(
-                owner_name, raw, scan_fallback=tim_named, allow_hmd_images=tim_named
-            )
-        except (OSError, ValueError, struct.error):
+        except OSError as exc:
+            read_failures += 1
+            scan_results.append({
+                "file": relative_name, "status": "read_error", "error": str(exc),
+            })
             continue
-        if source is not None:
-            additional_texture_sources.append(source)
-            print(f"[DISC] Found {source.filename}: {len(source.images)} TIM/HMD image(s)")
-        elif tim_named:
-            unrecognized_tim_files.append(relative_name)
 
-    for name in unrecognized_tim_files:
-        print(f"[DISC-WARN] TIM-named resource has an unrecognized container layout: {name}",
-              file=sys.stderr)
+        tim_magic_count = raw.count(b"\x10\x00\x00\x00")
+        if tim_magic_count:
+            files_with_tim_magic += 1
+
+        suffix = candidate.suffix.upper()
+        hmd_named = suffix == ".HMD" or "HMD" in candidate.name.upper()
+        hmd_header = len(raw) >= 4 and raw[:4] == b"\x50\x00\x00\x00"
+        owner_name = "DISC__" + relative_name.replace("/", "__").replace("\\", "__")
+        try:
+            # Search every file regardless of extension/name. TIM candidates
+            # are accepted only after full block/VRAM validation. HMD image
+            # primitives are additionally checked in HMD-like resources.
+            source = discover_texture_source(
+                owner_name, raw, scan_fallback=True,
+                allow_hmd_images=(hmd_named or hmd_header)
+            )
+        except (ValueError, struct.error) as exc:
+            source = None
+            scan_results.append({
+                "file": relative_name, "status": "parse_error",
+                "tim_magic_hits": tim_magic_count, "error": str(exc),
+            })
+            continue
+
+        if source is None:
+            status = "unrecognized_tim_named" if "TIM" in candidate.name.upper() else "no_texture_signature"
+            scan_results.append({
+                "file": relative_name, "status": status,
+                "size_bytes": len(raw), "tim_magic_hits": tim_magic_count,
+            })
+            continue
+
+        recognized_files += 1
+        stage_hints = set()
+        if candidate.resolve() in archive_paths:
+            stage_hints.update(archive_stages.get(candidate.resolve(), set()))
+        for part in Path(relative_name).parts:
+            match = re.fullmatch(r"STAGE([0-9A-F]{2})", part.upper())
+            if match:
+                stage_hints.add(match.group(1))
+        scan_results.append({
+            "file": relative_name, "status": "recognized",
+            "recognized_as": source.kind, "size_bytes": len(raw),
+            "image_count": len(source.images), "tim_magic_hits": tim_magic_count,
+            "stage_hints": sorted(stage_hints),
+        })
+        if stage_hints:
+            for stage_hint in stage_hints:
+                sources_by_stage[stage_hint].append(source)
+        else:
+            global_sources.append(source)
+        print(f"[DISC] Found {relative_name}: {len(source.images)} {source.kind} image(s)"
+              + (f" [stage {','.join(sorted(stage_hints))}]" if stage_hints else " [global]"))
+
+    # Keep the complete scan inventory beside the exports so misses can be
+    # investigated by file name, extension, magic hits and parser outcome.
+    output_root.mkdir(parents=True, exist_ok=True)
+    scan_report = {
+        "disc_root": str(root),
+        "files_examined": len(all_paths),
+        "files_with_tim_magic": files_with_tim_magic,
+        "recognized_texture_files": recognized_files,
+        "unrecognized_tim_named_files": sum(
+            1 for item in scan_results if item["status"] == "unrecognized_tim_named"
+        ),
+        "read_failures": read_failures,
+        "scan_results": scan_results,
+    }
+    (output_root / "disc_scan_report.json").write_text(
+        json.dumps(scan_report, indent=2), encoding="utf-8"
+    )
 
     manifests = []
     failures = []
     for member, archive_path in found:
+        member_stages = archive_stages.get(archive_path.resolve(), set())
+        archive_fallback = []
+        for stage_hint in member_stages:
+            archive_fallback.extend(sources_by_stage.get(stage_hint, []))
+        scoped_sources = []
+        seen_sources = set()
+        for source in archive_fallback + global_sources:
+            if source.filename not in seen_sources:
+                seen_sources.add(source.filename)
+                scoped_sources.append(source)
         try:
             manifests.extend(run_export(
                 archive_path, table_path, output_root, room_filter,
                 rotation_x, face_direction, disc_file=member,
-                additional_texture_sources=additional_texture_sources
+                additional_texture_sources=scoped_sources
             ))
         except (OSError, ValueError, struct.error) as exc:
             failures.append((member, str(exc)))
             print(f"[SKIP] {member}: {exc}", file=sys.stderr)
             if room_filter:
                 raise
+
     print(f"[DISC] Located {len(found)}/{len(wanted_archives)} indexed archives under {root}; "
-          f"{len(additional_texture_sources)} additional TIM source(s) recognized, "
-          f"{len(unrecognized_tim_files)} TIM-named file(s) need format inspection")
+          f"examined {len(all_paths)} files, {files_with_tim_magic} contained TIM signatures, "
+          f"{recognized_files} yielded validated texture sources, report: "
+          f"{(output_root / 'disc_scan_report.json').resolve()}")
+    if read_failures:
+        print(f"[DISC-WARN] {read_failures} file(s) could not be read; see disc_scan_report.json",
+              file=sys.stderr)
     if failures:
         print(f"[WARNING] {len(failures)} archive(s) could not be exported.", file=sys.stderr)
     if not manifests:
         raise ValueError("No rooms could be exported from the mounted disc")
     return manifests
-
 
 def main(argv: Optional[list[str]] = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
