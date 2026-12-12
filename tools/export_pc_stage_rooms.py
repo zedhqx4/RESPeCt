@@ -32,58 +32,57 @@ def source_key(path: Path, root: Path) -> str:
     return "PC__" + safe
 
 
-def resource_source(path: Path, root: Path, allow_hmd_images: bool = False
-                    ) -> tuple[Optional[shared.TextureSource], dict]:
-    """Read a loose file and identify validated TIM or HMD image payloads."""
+def resource_sources_from_bytes(
+    path: Path,
+    root: Path,
+    raw: bytes,
+    allow_hmd_images: bool = True,
+) -> tuple[list[shared.TextureSource], dict]:
+    """Extract every recognized texture payload from one file, whatever its extension."""
     relative = path.relative_to(root).as_posix()
+    owner = source_key(path, root)
     record = {
         "file": relative,
-        "size_bytes": 0,
-        "recognized_as": None,
-        "image_count": 0,
-        "status": "not_read",
+        "size_bytes": len(raw),
+        "status": "scanned",
+        "tim_images": 0,
+        "hmd_images": 0,
+        "recognized_as": [],
     }
-    try:
-        raw = path.read_bytes()
-    except OSError as exc:
-        record.update(status="read_error", error=str(exc))
-        return None, record
+    sources: list[shared.TextureSource] = []
 
-    record["size_bytes"] = len(raw)
     try:
-        source = shared.discover_texture_source(
-            source_key(path, root),
-            raw,
-            scan_fallback=True,
-            allow_hmd_images=allow_hmd_images,
-        )
+        tim_images = shared.parse_tim_container(raw, scan_fallback=True)
     except (ValueError, struct.error) as exc:
-        record.update(status="parse_error", error=str(exc))
-        return None, record
+        tim_images = []
+        record.setdefault("parse_warnings", []).append(f"TIM: {exc}")
+    if tim_images:
+        sources.append(shared.TextureSource(
+            owner + "__TIM", "TIM", raw, tim_images
+        ))
+        record["tim_images"] = len(tim_images)
+        record["recognized_as"].append("TIM")
 
-    if source is None:
+    if allow_hmd_images:
+        try:
+            hmd_images = shared.parse_hmd_images(raw)
+        except (ValueError, struct.error) as exc:
+            hmd_images = []
+            record.setdefault("parse_warnings", []).append(f"HMD images: {exc}")
+        if hmd_images:
+            sources.append(shared.TextureSource(
+                owner + "__HMD_IMAGES", "HMD images", raw, hmd_images
+            ))
+            record["hmd_images"] = len(hmd_images)
+            record["recognized_as"].append("HMD images")
+
+    if sources:
+        record["status"] = "recognized"
+    else:
         record["status"] = "no_supported_texture_data"
-        return None, record
+    record["image_count"] = sum(len(source.images) for source in sources)
+    return sources, record
 
-    record.update(
-        status="recognized",
-        recognized_as=source.kind,
-        image_count=len(source.images),
-    )
-    return source, record
-
-
-def stage_shared_candidates(stage_dir: Path) -> list[Path]:
-    """Only direct files in STAGExx are stage-shared; never recurse into rooms."""
-    candidates = []
-    for path in sorted(stage_dir.iterdir(), key=lambda item: item.name.lower()):
-        if not path.is_file():
-            continue
-        suffix = path.suffix.upper()
-        has_tim_name = "TIM" in path.name.upper()
-        if suffix in (".BIN", ".TIM", ".HMD") or has_tim_name:
-            candidates.append(path)
-    return candidates
 
 
 def room_candidates(room_dir: Path) -> list[Path]:
@@ -112,26 +111,43 @@ def export_pc_room(
 
     mesh_models = []
     local_texture_sources: list[shared.TextureSource] = []
-    stage_texture_sources: list[shared.TextureSource] = []
     hmd_inventory = []
     room_resource_inventory = []
-    stage_resource_inventory = []
 
+    # This room directory and all its descendants are the complete search
+    # domain. Do not import siblings or files from the parent STAGExx folder.
     room_files = room_candidates(room_dir)
-    hmd_files = [path for path in room_files if path.suffix.upper() == ".HMD"]
-
-    # Every HMD in the room folder is examined, not just ROOM_A/ROOM_B.
-    # An HMD may be geometry, an image-only sidecar, or both.
-    for path in hmd_files:
-        relative = path.relative_to(input_root).as_posix()
+    file_data: dict[Path, bytes] = {}
+    unreadable_files = set()
+    for path in room_files:
         try:
-            raw = path.read_bytes()
+            file_data[path] = path.read_bytes()
         except OSError as exc:
+            unreadable_files.add(path)
+            room_resource_inventory.append({
+                "file": path.relative_to(input_root).as_posix(),
+                "size_bytes": 0,
+                "status": "read_error",
+                "error": str(exc),
+                "tim_images": 0,
+                "hmd_images": 0,
+                "image_count": 0,
+                "recognized_as": [],
+            })
+
+    hmd_files = [path for path in room_files if path.suffix.upper() == ".HMD"]
+    geometry_hmd_paths = set()
+
+    # Parse every HMD in this room. Any HMD with supported primitive groups is
+    # exported as a mesh; image-only HMDs contribute their image primitives.
+    for path in hmd_files:
+        if path not in file_data:
             hmd_inventory.append({
-                "file": relative, "role": "read_error", "error": str(exc),
+                "file": path.relative_to(input_root).as_posix(),
+                "role": "read_error",
             })
             continue
-
+        raw = file_data[path]
         owner = source_key(path, input_root)
         try:
             model = shared.parse_hmd(owner, raw)
@@ -143,66 +159,61 @@ def export_pc_room(
 
         if model is not None and model.groups:
             mesh_models.append(model)
+            geometry_hmd_paths.add(path)
             hmd_inventory.append({
-                "file": relative,
+                "file": path.relative_to(input_root).as_posix(),
                 "role": "geometry_hmd",
                 "vertices": len(model.vertices),
                 "primitive_groups": len(model.groups),
                 "polygons": sum(group.count for group in model.groups),
                 "embedded_images": len(model.images),
             })
-            continue
-
-        # Some auxiliary HMDs do not have a room mesh directory but still
-        # contain PS1 image primitives used by the room's polygons.
-        images = shared.parse_hmd_images(raw)
-        if images:
-            local_texture_sources.append(shared.TextureSource(
-                owner, "HMD images", raw, images
-            ))
-            hmd_inventory.append({
-                "file": relative,
-                "role": "image_only_hmd",
-                "embedded_images": len(images),
-                "geometry_parse_error": parse_error,
-            })
         else:
             hmd_inventory.append({
-                "file": relative,
-                "role": "not_exported",
+                "file": path.relative_to(input_root).as_posix(),
+                "role": "image_or_resource_hmd",
                 "embedded_images": 0,
                 "geometry_parse_error": parse_error,
             })
 
-    # Scan all non-HMD files in this room folder. This is intentionally local:
-    # the PC room folder is the authoritative candidate set for this room.
+    # Scan the bytes of EVERY file in the room directory, including HMD,
+    # BIN, DAT, TIM, extensionless and nested files. For geometry HMDs, their
+    # parsed model already owns their HMD image entries, so avoid duplicate
+    # HMD-image catalog entries but still look for standalone TIM blocks.
     for path in room_files:
-        if path.suffix.upper() == ".HMD":
+        if path in unreadable_files:
             continue
-        source, record = resource_source(path, input_root, allow_hmd_images=False)
+        raw = file_data[path]
+        owner = source_key(path, input_root)
+        is_geometry_hmd = path in geometry_hmd_paths
+        sources, record = resource_sources_from_bytes(
+            path, input_root, raw,
+            allow_hmd_images=not is_geometry_hmd,
+        )
+        if is_geometry_hmd:
+            record["status"] = (
+                "geometry_hmd_with_additional_tim"
+                if record["tim_images"] else "geometry_hmd"
+            )
         room_resource_inventory.append(record)
-        if source is not None:
-            local_texture_sources.append(source)
+        local_texture_sources.extend(sources)
 
-    # Stage-level files are fallback candidates shared only by rooms in this
-    # same STAGExx folder. They are not copied unless a room polygon uses them.
-    for path in stage_shared_candidates(stage_dir):
-        source, record = resource_source(path, input_root,
-                                         allow_hmd_images=path.suffix.upper() == ".HMD")
-        stage_resource_inventory.append(record)
-        if source is not None:
-            stage_texture_sources.append(source)
+        # Avoid a second copy of the image primitives already attached to a
+        # parsed geometry HMD. Its model.images are already in the shared catalog.
+        if is_geometry_hmd and sources:
+            local_texture_sources[:] = [
+                source for source in local_texture_sources
+                if source.filename not in (owner + "__HMD_IMAGES",)
+            ]
 
     if not mesh_models:
         raise ValueError(
             f"{stage}/{room}: no HMD containing supported room geometry was found; "
-            f"inspect hmd_inventory in the PC scan report"
+            f"inspect pc_hmd_inventory in the room report"
         )
 
-    unresolved = shared.resolve_room_textures(
-        mesh_models, local_texture_sources, stage_texture_sources
-    )
-    all_texture_sources = local_texture_sources + stage_texture_sources
+    unresolved = shared.resolve_room_textures(mesh_models, local_texture_sources)
+    all_texture_sources = local_texture_sources
     used_owners = {
         polygon.material_owner
         for model in mesh_models
@@ -211,9 +222,8 @@ def export_pc_room(
         if polygon.material_index is not None
     }
 
-    # Use the shared OBJ/MTL writer so the output structure and diagnostic
-    # CLUT/TPAGE materials are identical to the PS1 export. It exports only
-    # image entries/palette rows referenced by the polygons.
+    # Use the shared OBJ/MTL writer. It emits only image entries and palette
+    # rows referenced by polygons in this room.
     manifest = shared.export_room(
         room, stage, mesh_models, output_root,
         rotation_x, face_direction, all_texture_sources,
@@ -222,56 +232,52 @@ def export_pc_room(
     room_output = output_root / f"STAGE{stage}" / room
     raw_hmd_dir = room_output / "raw_hmd"
     for path in hmd_files:
-        try:
-            raw = path.read_bytes()
-        except OSError:
+        if path not in file_data:
             continue
         relative = path.relative_to(room_dir)
         destination = raw_hmd_dir / relative
         destination.parent.mkdir(parents=True, exist_ok=True)
-        destination.write_bytes(raw)
+        destination.write_bytes(file_data[path])
 
-    used_room_records = []
+    # Preserve original room resources only when a texture from the file was
+    # actually referenced by one or more room polygons.
+    raw_resources_dir = room_output / "raw_resources" / "room"
+    used_resource_records = []
     for record in room_resource_inventory:
+        relative = record["file"]
+        path = input_root / Path(relative)
         used = any(
-            source_key(path, input_root) in used_owners
-            for path in room_files
-            if path.relative_to(input_root).as_posix() == record["file"]
+            source.filename.startswith(source_key(path, input_root))
+            for source in all_texture_sources
+            if source.filename in used_owners
         )
         record["used_by_room"] = used
         if used:
-            used_room_records.append(record)
-
-    used_stage_records = []
-    for record in stage_resource_inventory:
-        used = any(
-            source_key(path, input_root) in used_owners
-            for path in stage_shared_candidates(stage_dir)
-            if path.relative_to(input_root).as_posix() == record["file"]
-        )
-        record["used_by_room"] = used
-        if used:
-            used_stage_records.append(record)
-
-    raw_resources_dir = room_output / "raw_resources"
-    for group_name, records, candidate_paths in (
-        ("room", used_room_records, room_files),
-        ("stage_shared", used_stage_records, stage_shared_candidates(stage_dir)),
-    ):
-        record_names = {record["file"] for record in records}
-        for path in candidate_paths:
-            relative = path.relative_to(input_root).as_posix()
-            if relative not in record_names:
-                continue
-            destination = raw_resources_dir / group_name / path.name
-            destination.parent.mkdir(parents=True, exist_ok=True)
-            shutil.copy2(path, destination)
+            used_resource_records.append(record)
+            if path in file_data:
+                destination = raw_resources_dir / path.relative_to(room_dir)
+                destination.parent.mkdir(parents=True, exist_ok=True)
+                destination.write_bytes(file_data[path])
 
     manifest.update({
         "source_version": "PC loose files",
         "source_root": str(input_root.resolve()),
         "source_stage_directory": stage_dir.relative_to(input_root).as_posix(),
         "source_room_directory": room_dir.relative_to(input_root).as_posix(),
+        "source_file_count": len(room_files),
+        "source_files_scanned": [
+            {
+                "file": record["file"],
+                "size_bytes": record.get("size_bytes", 0),
+                "status": record["status"],
+                "tim_images": record.get("tim_images", 0),
+                "hmd_images": record.get("hmd_images", 0),
+                "recognized_as": record.get("recognized_as", []),
+                "used_by_room": record.get("used_by_room", False),
+                **({"error": record["error"]} if "error" in record else {}),
+            }
+            for record in room_resource_inventory
+        ],
         "source_models": [
             {
                 "file": model.filename,
@@ -287,7 +293,6 @@ def export_pc_room(
         ],
         "pc_hmd_inventory": hmd_inventory,
         "pc_room_resources": room_resource_inventory,
-        "pc_stage_shared_resources": stage_resource_inventory,
         "pc_texture_sources_used": [
             {
                 "source": source.filename,
@@ -308,13 +313,13 @@ def export_pc_room(
 
     print(
         f"[PC-OK] {stage}/{room}: {len(mesh_models)} geometry HMD(s), "
+        f"{len(room_files)} files scanned, "
         f"{manifest['geometry']['vertices']} vertices, "
         f"{manifest['geometry']['output_triangles']} triangles, "
         f"{manifest['textures']['exported_texture_files']} referenced texture file(s), "
         f"{len(unresolved)} unresolved polygon texture(s)"
     )
     return manifest
-
 
 def discover_pc_rooms(
     input_root: Path,
