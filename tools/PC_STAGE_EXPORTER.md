@@ -35,9 +35,10 @@ For each STAGExx/ROOM directory, the exporter recursively inspects every file in
 - Every file's bytes are searched for valid standard TIM blocks and HMD image primitives. This includes TIM data embedded inside arbitrary BIN or other wrapper files.
 - Resources from sibling room directories or the parent stage directory are not mixed into a room. The room folder is the complete candidate set for that export.
 - The PC helper uses the earlier CLUT/TPAGE/UV resolver behavior: when multiple compatible images fit, it selects the smallest matching image, as in the geometry baseline. Unused images and palette rows are not written into the room's texture folder.
-- Unresolved polygons keep their diagnostic information in manifest.json. The PC inventory continues to list every scanned file and all recognized TIM/HMD image sources.
+- Unresolved polygons keep their diagnostic information in manifest.json. The PC inventory lists every scanned file and all recognized TIM/HMD image sources.
+- Every readable source file is preserved, even when it is not currently recognized or referenced by a polygon. HMD files are copied to `raw_hmd/`; all other files (including BIN, DAT, TIM, PAK, extensionless, and nested resources) are copied to `raw_resources/room/`, preserving their relative paths. `used_by_room` remains a separate manifest flag and does not control whether a file is archived.
 
-Each room output contains the same geometry OBJ, textured OBJ, MTL, selected PNG textures, raw HMD copies, used raw resources, and manifest structure as the PS1 exporter, plus PC-specific source inventory. The manifest records every file scanned and whether it contributed texture data used by the room.
+Each room output contains the geometry OBJ, textured OBJ, MTL, selected PNG textures, every raw HMD and other room resource, and the manifest with PC-specific source inventory. The manifest records each file's scan result, archive destination, and whether it contributed texture data used by the room.
 
 Output defaults to stage_export_pc, deliberately separate from the PS1 stage_export output.
 
