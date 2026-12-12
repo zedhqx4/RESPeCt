@@ -1,22 +1,18 @@
 #!/usr/bin/env python3
-"""V2 exporter for Resident Evil Survivor PC loose stage-room HMD assets.
+"""V2 PC room exporter with a lazy, game-wide texture resource pool.
 
-This is an independent copy of the stable PC exporter. It gathers all room
-geometry and resource inventories before running a diagnostic room-wide texture
-candidate audit. Cross-geometry-HMD matches are diagnostic only; the existing
-source-scoped resolver remains responsible for production OBJ materials.
+Geometry is exported room by room. Texture metadata is indexed across the whole
+game once, while image payloads and PNGs are materialized only for resources
+that actually satisfy a polygon's original UV, TPAGE and CLUT requirements.
 """
 from __future__ import annotations
 
 import argparse
 import json
 import re
-import shutil
 import struct
 import sys
-from collections import defaultdict
 from pathlib import Path
-from dataclasses import dataclass
 from typing import Optional
 
 import pc_stage_shared as shared
@@ -472,13 +468,6 @@ def export_pc_room(
     global_texture_audit = build_global_texture_audit(
         mesh_models, local_texture_sources
     )
-
-    # Keep a record of the original per-image resolver for comparison, then
-    # let the V2 per-HMD VRAM reconstruction provide primary texture bindings.
-    legacy_unresolved = shared.resolve_room_textures(
-        mesh_models, local_texture_sources
-    )
-    attach_scoped_resolution_to_audit(global_texture_audit, mesh_models)
 
     # Retain the former per-image resolver as a comparison baseline only.
     # Its assignments are cleared before the game-wide pool performs lookup.
