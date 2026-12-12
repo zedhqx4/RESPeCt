@@ -17,8 +17,9 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Optional
 
-# PC stage-room HMDs use the same room-group descriptor namespace as
-# the PS1 room exporter. Door category-0 unit IDs are intentionally excluded.
+# The PC loose-file parser preserves the complete primitive set it accepted
+# before the PS1 room/door namespaces were separated. Some PC HMDs use the
+# category-0 layouts as mesh groups; dropping them silently removes geometry.
 ROOM_PRIMITIVES = {
     0x51: {"kind": "FT4", "stride": 24, "index_offsets": (14, 18, 20, 22),
            "uv_offsets": (4, 8, 12, 16), "clut_offset": 6, "tpage_offset": 10},
@@ -29,7 +30,24 @@ ROOM_PRIMITIVES = {
     0x49: {"kind": "FT3", "stride": 20, "index_offsets": (14, 16, 18),
            "uv_offsets": (4, 8, 12), "clut_offset": 6, "tpage_offset": 10},
 }
-PRIMITIVES = ROOM_PRIMITIVES
+PC_HMD_PRIMITIVES = {
+    0x08: {"kind": "F3L", "stride": 12, "index_offsets": (6, 8, 10),
+           "uv_offsets": (), "textured": False},
+    0x10: {"kind": "F4L", "stride": 16, "index_offsets": (6, 8, 10, 12),
+           "uv_offsets": (), "textured": False},
+    0x11: {"kind": "FT4L", "stride": 24, "index_offsets": (16, 18, 20, 22),
+           "uv_offsets": (0, 4, 8, 12), "clut_offset": 2, "tpage_offset": 6},
+    0x15: {"kind": "GT4L", "stride": 28, "index_offsets": (14, 18, 22, 26),
+           "uv_offsets": (0, 4, 8, 12), "clut_offset": 2, "tpage_offset": 6},
+    0x50: {"kind": "F4_DIV", "stride": 12, "index_offsets": (4, 6, 8, 10),
+           "uv_offsets": (), "textured": False},
+    0x54: {"kind": "G4_DIV", "stride": 24, "index_offsets": (16, 18, 20, 22),
+           "uv_offsets": (), "textured": False},
+    **ROOM_PRIMITIVES,
+}
+# Compatibility name used by the PC HMD parser. Do not replace this with the
+# narrower PS1 ROOM_PRIMITIVES table.
+PRIMITIVES = PC_HMD_PRIMITIVES
 
 TABLE_RE = re.compile(
     r'\{\s*"([^"]+)"\s*,\s*"([^"]+)"\s*,\s*(\d+)u\s*,\s*(\d+)u\s*,\s*0x([0-9A-Fa-f]+)u\s*\}'
