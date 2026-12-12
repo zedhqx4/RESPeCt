@@ -55,22 +55,18 @@ class TexturePoolResource:
             raise OSError(f"No backing path for texture resource {self.resource_id}")
         return self.path.read_bytes()
 
-    def can_supply(
+    def can_supply_pixels(
         self,
-        polygon: shared.Polygon,
         page_x: int,
         page_y: int,
         depth: int,
-        palette_x: int,
-        palette_y: int,
         min_word_x: int,
         max_word_x: int,
         min_y: int,
         max_y: int,
     ) -> tuple[bool, dict]:
-        """Check complete UV-bounds and CLUT coverage using metadata only."""
+        """Check pixel coverage only; the CLUT may live in another pool bank."""
         bpp_by_depth = {0: 4, 1: 8, 2: 16}
-        palette_width_by_depth = {0: 16, 1: 256}
         expected_bpp = bpp_by_depth.get(depth)
         if expected_bpp is None:
             return False, {"reason": f"unsupported_texture_depth_{depth}"}
@@ -82,8 +78,8 @@ class TexturePoolResource:
         if not pixel_entries:
             return False, {"reason": "resource_has_no_matching_pixel_depth"}
 
-        # The polygon's requested horizontal/vertical sample bounds must be
-        # covered by the union of this resource's image upload rectangles.
+        # This candidate resource must cover every VRAM word in the UV
+        # bounding rectangle. Different resource banks are not merged blindly.
         for y in range(min_y, max_y + 1):
             intervals = []
             for entry in pixel_entries:
@@ -107,27 +103,11 @@ class TexturePoolResource:
                     "uncovered_row": y,
                 }
 
-        palette_width = palette_width_by_depth.get(depth)
-        if palette_width is not None:
-            has_palette = any(
-                image.entry.has_clut and
-                image.entry.clut_x == palette_x and
-                image.entry.clut_w == palette_width and
-                image.entry.clut_y <= palette_y <
-                    image.entry.clut_y + image.entry.clut_h
-                for image in self.images
-            )
-            if not has_palette:
-                return False, {"reason": "resource_has_no_matching_clut"}
-
         return True, {
             "reason": None,
             "matching_bpp": expected_bpp,
             "pixel_entry_count": len(pixel_entries),
-            "palette_x": palette_x if palette_width is not None else None,
-            "palette_y": palette_y if palette_width is not None else None,
         }
-
 
 @dataclass
 class BuiltPage:
@@ -196,17 +176,27 @@ class TexturePoolSession:
 
     def add_page(
         self,
-        resource: TexturePoolResource,
+        pixel_resource: TexturePoolResource,
+        palette_resource: Optional[TexturePoolResource],
         key: tuple[int, ...],
         built: BuiltPage,
     ) -> tuple[str, int]:
-        cache_key = (resource.resource_id, key)
+        palette_id = palette_resource.resource_id if palette_resource else "NO_CLUT"
+        cache_key = (pixel_resource.resource_id + "|" + palette_id, key)
+        owner_hash = hashlib.sha1(cache_key[0].encode("utf-8")).hexdigest()[:12]
+        owner = f"GAMEPOOL_COMPOSITE_{owner_hash}"
+        kind = (
+            f"pixels:{pixel_resource.relative_path};"
+            f"palette:{palette_resource.relative_path if palette_resource else 'none'}"
+        )
         if cache_key in self._page_indices:
-            return resource.owner, self._page_indices[cache_key]
-        index = self._append(resource.owner, resource.kind, key, built)
+            return owner, self._page_indices[cache_key]
+        index = self._append(owner, kind, key, built)
         self._page_indices[cache_key] = index
-        self.selected_resources.add(resource.resource_id)
-        return resource.owner, index
+        self.selected_resources.add(pixel_resource.resource_id)
+        if palette_resource is not None:
+            self.selected_resources.add(palette_resource.resource_id)
+        return owner, index
 
     def add_placeholder(
         self,
@@ -371,30 +361,29 @@ class GameTexturePool:
             files_with_resources=len(resources),
         )
 
-    def candidate_resources(
-        self,
-        depth: int,
-        palette_x: int,
-        palette_y: int,
-        palette_width: int,
-    ) -> list[TexturePoolResource]:
+    def pixel_resources(self, depth: int) -> list[TexturePoolResource]:
         bpp = {0: 4, 1: 8, 2: 16}.get(depth)
         if bpp is None:
             return []
-        if palette_width:
-            candidates = self._clut_index.get((palette_x, palette_width), [])
-            return [
-                resource for resource in candidates
-                if any(
-                    image.entry.has_clut and
-                    image.entry.clut_x == palette_x and
-                    image.entry.clut_w == palette_width and
-                    image.entry.clut_y <= palette_y <
-                        image.entry.clut_y + image.entry.clut_h
-                    for image in resource.images
-                )
-            ]
         return list(self._by_bpp[bpp])
+
+    def palette_resources(
+        self, palette_x: int, palette_y: int, palette_width: int
+    ) -> list[TexturePoolResource]:
+        if not palette_width:
+            return []
+        candidates = self._clut_index.get((palette_x, palette_width), [])
+        return [
+            resource for resource in candidates
+            if any(
+                image.entry.has_clut and
+                image.entry.clut_x == palette_x and
+                image.entry.clut_w == palette_width and
+                image.entry.clut_y <= palette_y <
+                    image.entry.clut_y + image.entry.clut_h
+                for image in resource.images
+            )
+        ]
 
     def summary(self) -> dict:
         by_kind: dict[str, int] = {}
@@ -491,73 +480,133 @@ class GameTexturePool:
 
                         candidates = []
                         candidate_errors = []
-                        for resource in self.candidate_resources(
-                            depth, palette_x, palette_y, palette_width
-                        ):
-                            can_supply, coverage = resource.can_supply(
-                                polygon, page_x, page_y, depth,
-                                palette_x, palette_y,
+                        pixel_resources = []
+                        for pixel_resource in self.pixel_resources(depth):
+                            can_supply, coverage = pixel_resource.can_supply_pixels(
+                                page_x, page_y, depth,
                                 min_word_x, max_word_x, min_y, max_y,
                             )
-                            if not can_supply:
-                                continue
-                            try:
-                                built = _build_page(
-                                    resource, page_x, page_y, depth,
-                                    palette_x, palette_y,
-                                    min_word_x, max_word_x, min_y, max_y,
-                                )
-                            except (OSError, ValueError, IndexError) as exc:
-                                candidate_errors.append({
-                                    "source": resource.relative_path,
-                                    "error": str(exc),
-                                })
-                                continue
-                            candidates.append((resource, built, coverage))
+                            if can_supply:
+                                pixel_resources.append((pixel_resource, coverage))
+
+                        if palette_width:
+                            palette_resources = self.palette_resources(
+                                palette_x, palette_y, palette_width
+                            )
+                        else:
+                            palette_resources = [None]
+
+                        # Pixels and CLUT are independent VRAM uploads. The
+                        # source bank that supplies the pixels need not be the
+                        # source bank that supplies the palette.
+                        combination_limit = 4096
+                        combinations_checked = 0
+                        for pixel_resource, coverage in pixel_resources:
+                            for palette_resource in palette_resources:
+                                if combinations_checked >= combination_limit:
+                                    break
+                                combinations_checked += 1
+                                try:
+                                    built = _build_page(
+                                        pixel_resource, palette_resource,
+                                        page_x, page_y, depth,
+                                        palette_x, palette_y,
+                                        min_word_x, max_word_x, min_y, max_y,
+                                    )
+                                except (OSError, ValueError, IndexError) as exc:
+                                    candidate_errors.append({
+                                        "pixel_source": pixel_resource.relative_path,
+                                        "palette_source": (
+                                            palette_resource.relative_path
+                                            if palette_resource else None
+                                        ),
+                                        "error": str(exc),
+                                    })
+                                    continue
+                                candidates.append((
+                                    pixel_resource, palette_resource, built, coverage
+                                ))
 
                         result["candidate_count"] = len(candidates)
+                        result["candidate_search"] = {
+                            "pixel_resource_count": len(pixel_resources),
+                            "palette_resource_count": len(palette_resources),
+                            "combinations_checked": combinations_checked,
+                            "combination_limit": combination_limit,
+                            "search_truncated": (
+                                len(pixel_resources) * len(palette_resources)
+                                > combination_limit
+                            ),
+                        }
                         result["candidates"] = [
                             {
-                                "source": resource.relative_path,
-                                "source_kind": resource.kind,
-                                "resource_id": resource.resource_id,
+                                "pixel_source": pixel_resource.relative_path,
+                                "pixel_resource_id": pixel_resource.resource_id,
+                                "palette_source": (
+                                    palette_resource.relative_path
+                                    if palette_resource else None
+                                ),
+                                "palette_resource_id": (
+                                    palette_resource.resource_id
+                                    if palette_resource else None
+                                ),
                                 "fingerprint": built.fingerprint,
                                 "coverage": coverage,
                             }
-                            for resource, built, coverage in candidates
+                            for pixel_resource, palette_resource, built, coverage
+                            in candidates
                         ]
                         if candidate_errors:
                             result["candidate_errors"] = candidate_errors
 
-                        fingerprints = {built.fingerprint for _r, built, _c in candidates}
+                        fingerprints = {
+                            built.fingerprint
+                            for _pixels, _palette, built, _coverage in candidates
+                        }
                         if not candidates:
-                            result["reason"] = (
-                                "no_game_resource_covers_uv_bounds_and_clut"
-                            )
+                            if not pixel_resources:
+                                result["reason"] = (
+                                    "no_game_resource_covers_uv_pixel_region"
+                                )
+                            elif palette_width and not palette_resources:
+                                result["reason"] = "no_game_resource_contains_requested_clut"
+                            else:
+                                result["reason"] = "no_complete_game_pool_candidate"
+                        elif result["candidate_search"]["search_truncated"]:
+                            result["reason"] = "game_pool_candidate_search_limit_reached"
                         elif len(fingerprints) > 1:
                             result["reason"] = "ambiguous_game_pool_candidates_differ"
                         else:
-                            # Different game files may carry an identical
-                            # texture. They are equivalent for this polygon;
-                            # choose a stable canonical owner, not HMD ownership.
-                            resource, built, _coverage = sorted(
-                                candidates, key=lambda item: item[0].resource_id
+                            pixel_resource, palette_resource, built, _coverage = sorted(
+                                candidates,
+                                key=lambda item: (
+                                    item[0].resource_id,
+                                    item[1].resource_id if item[1] else "",
+                                ),
                             )[0]
                             key = (
                                 page_x, page_y, depth, palette_x, palette_y
                             )
                             owner, material_index = session.add_page(
-                                resource, key, built
+                                pixel_resource, palette_resource, key, built
                             )
                             polygon.material_owner = owner
                             polygon.material_index = material_index
                             polygon.palette_row = 0
-                            polygon.texture_resolution_scope = "game_wide_lazy_pool"
+                            polygon.texture_resolution_scope = "game_wide_lazy_pool_composite"
                             polygon.texture_resolution_error = None
                             result.update({
                                 "status": "resolved",
-                                "selected_source": resource.relative_path,
-                                "selected_resource_id": resource.resource_id,
+                                "selected_pixel_source": pixel_resource.relative_path,
+                                "selected_pixel_resource_id": pixel_resource.resource_id,
+                                "selected_palette_source": (
+                                    palette_resource.relative_path
+                                    if palette_resource else None
+                                ),
+                                "selected_palette_resource_id": (
+                                    palette_resource.resource_id
+                                    if palette_resource else None
+                                ),
                                 "equivalent_candidate_count": len(candidates),
                                 "reason": None,
                             })
@@ -634,7 +683,8 @@ def _make_resource(
 
 
 def _build_page(
-    resource: TexturePoolResource,
+    pixel_resource: TexturePoolResource,
+    palette_resource: Optional[TexturePoolResource],
     page_x: int,
     page_y: int,
     depth: int,
@@ -650,13 +700,14 @@ def _build_page(
     bpp_by_depth = {0: 4, 1: 8, 2: 16}
     ppw = ppw_by_depth[depth]
     page_word_width = 256 // ppw
-    raw = resource.read_raw()
+
+    pixel_raw = pixel_resource.read_raw()
     page = bytearray(page_word_width * 256 * 2)
     covered = bytearray(page_word_width * 256)
 
-    # Image records are applied in source order. Later records in the same
-    # resource bank overwrite earlier overlapping word addresses.
-    for image in resource.images:
+    # Rebuild only the requested TPAGE from the selected pixel resource.
+    # Image records within that resource preserve their original upload order.
+    for image in pixel_resource.images:
         entry = image.entry
         if entry.bpp != bpp_by_depth[depth]:
             continue
@@ -678,22 +729,38 @@ def _build_page(
             dest_offset = (
                 ((y - page_y) * page_word_width + dest_x) * 2
             )
-            data = raw[src_offset:src_offset + row_bytes]
+            data = pixel_raw[src_offset:src_offset + row_bytes]
             if len(data) != row_bytes:
                 raise ValueError(
-                    f"{resource.relative_path}: truncated pixel upload "
+                    f"{pixel_resource.relative_path}: truncated pixel upload "
                     f"for image {entry.index}"
                 )
             page[dest_offset:dest_offset + row_bytes] = data
             start = (y - page_y) * page_word_width + dest_x
             covered[start:start + row_words] = b"\x01" * row_words
 
+    for y in range(min_y, max_y + 1):
+        start = (y - page_y) * page_word_width + (min_word_x - page_x)
+        end = (y - page_y) * page_word_width + (max_word_x - page_x + 1)
+        if any(value == 0 for value in covered[start:end]):
+            raise ValueError(
+                f"{pixel_resource.relative_path}: materialized page contains "
+                f"a UV hole at row {y}"
+            )
+
     palette_width = palette_width_by_depth.get(depth, 0)
     palette = bytearray()
     if palette_width:
+        if palette_resource is None:
+            raise ValueError("No game-wide resource contains the requested CLUT")
+        palette_raw = (
+            pixel_raw
+            if palette_resource.resource_id == pixel_resource.resource_id
+            else palette_resource.read_raw()
+        )
         palette = bytearray(palette_width * 2)
         palette_covered = False
-        for image in resource.images:
+        for image in palette_resource.images:
             entry = image.entry
             if (not entry.has_clut or entry.clut_x != palette_x or
                     entry.clut_w != palette_width or
@@ -701,26 +768,18 @@ def _build_page(
                 continue
             row = palette_y - entry.clut_y
             src_offset = entry.clut_offset + row * entry.clut_w * 2
-            data = raw[src_offset:src_offset + palette_width * 2]
+            data = palette_raw[src_offset:src_offset + palette_width * 2]
             if len(data) != palette_width * 2:
                 raise ValueError(
-                    f"{resource.relative_path}: truncated CLUT for image {entry.index}"
+                    f"{palette_resource.relative_path}: truncated CLUT "
+                    f"for image {entry.index}"
                 )
             palette[:] = data
             palette_covered = True
         if not palette_covered:
             raise ValueError(
-                f"{resource.relative_path}: CLUT metadata matched but payload was missing"
-            )
-
-    # The metadata pass already verified coverage. Recheck against actual
-    # materialized bytes before accepting a candidate.
-    for y in range(min_y, max_y + 1):
-        start = (y - page_y) * page_word_width + (min_word_x - page_x)
-        end = (y - page_y) * page_word_width + (max_word_x - page_x + 1)
-        if any(value == 0 for value in covered[start:end]):
-            raise ValueError(
-                f"{resource.relative_path}: materialized page contains a UV hole at row {y}"
+                f"{palette_resource.relative_path}: matching CLUT metadata "
+                "has no readable payload"
             )
 
     sampled = bytearray()
