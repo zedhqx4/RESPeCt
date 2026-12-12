@@ -28,7 +28,10 @@ ROOM_RE = re.compile(r"[0-9A-F]{4}", re.IGNORECASE)
 def source_key(path: Path, root: Path) -> str:
     """Give each loose file a stable, collision-resistant owner name."""
     relative = path.relative_to(root).as_posix()
-    safe = re.sub(r"[^A-Za-z0-9_.-]+", "__", relative)
+    # Keep dots out of the owner token because the shared OBJ writer uses
+    # Path(owner).stem to name texture folders; dots here could collapse
+    # distinct sources such as file.HMD and file.HMD__TIM into one folder.
+    safe = re.sub(r"[^A-Za-z0-9_-]+", "__", relative)
     return "PC__" + safe
 
 
@@ -198,6 +201,18 @@ def export_pc_room(
         room_resource_inventory.append(record)
         local_texture_sources.extend(sources)
 
+        if path.suffix.upper() == ".HMD" and path not in geometry_hmd_paths:
+            for hmd_record in hmd_inventory:
+                if hmd_record["file"] == path.relative_to(input_root).as_posix():
+                    hmd_record["embedded_images"] = record["hmd_images"]
+                    if record["hmd_images"]:
+                        hmd_record["role"] = "image_only_hmd"
+                    elif record["tim_images"]:
+                        hmd_record["role"] = "tim_texture_hmd"
+                    else:
+                        hmd_record["role"] = "not_exported"
+                    break
+
         # Avoid a second copy of the image primitives already attached to a
         # parsed geometry HMD. Its model.images are already in the shared catalog.
         if is_geometry_hmd and sources:
@@ -246,10 +261,10 @@ def export_pc_room(
     for record in room_resource_inventory:
         relative = record["file"]
         path = input_root / Path(relative)
-        used = any(
-            source.filename.startswith(source_key(path, input_root))
-            for source in all_texture_sources
-            if source.filename in used_owners
+        owner_prefix = source_key(path, input_root)
+        used = (
+            owner_prefix in used_owners or
+            any(owner.startswith(owner_prefix + "__") for owner in used_owners)
         )
         record["used_by_room"] = used
         if used:
