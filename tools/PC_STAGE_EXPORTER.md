@@ -35,7 +35,7 @@ For each STAGExx/ROOM directory, the exporter recursively inspects every file in
 - Every file's bytes are searched for valid standard TIM blocks and HMD image primitives. This includes TIM data embedded inside arbitrary BIN or other wrapper files.
 - Resources from sibling room directories or the parent stage directory are not mixed into a room. The room folder is the complete candidate set for that export.
 - The same strict CLUT/pixel-depth/TPAGE/UV resolver used by the PS1 exporter assigns only a uniquely matching image. It does not rank ambiguous candidates by size. A polygon with multiple possible image matches remains unresolved, and the manifest records the candidate details instead of silently assigning a potentially unrelated texture. Unused images and palette rows are not written into the room's texture folder.
-- Unresolved polygons keep their separate diagnostic CLUT/TPAGE materials and report their original UVs in manifest.json.
+- Unresolved polygons keep their separate diagnostic CLUT/TPAGE materials and report their original UVs in manifest.json. `textures.candidate_image_inventory` lists every parsed image entry with its source file, image index, pixel depth, VRAM rectangle and CLUT rectangle, even when it was not assigned.
 
 Each room output contains the same geometry OBJ, textured OBJ, MTL, selected PNG textures, raw HMD copies, used raw resources, and manifest structure as the PS1 exporter, plus PC-specific source inventory. The manifest records every file scanned and whether it contributed texture data used by the room.
 
