@@ -105,6 +105,87 @@ class PCStageExporterTests(unittest.TestCase):
             # the first model's three vertices in this combined OBJ.
             self.assertEqual(faces_by_object["0D03_B"], [(4, 5, 6)])
 
+    def test_each_geometry_hmd_uses_its_own_embedded_images_first(self):
+        def make_model(name, image_width_words):
+            group = pc.shared.PrimitiveGroup("FT3", 0x49, 1, 0, 20, 0)
+            polygon = pc.shared.Polygon(
+                "FT3", (0, 1, 2), ((0, 0), (8, 0), (0, 8)),
+                (480 << 6) | 2, 0,
+            )
+            image = pc.shared.ImageEntry(
+                0, 0, 0, image_width_words, 16, 0,
+                32, 480, 16, 1, 64, True, 4,
+            )
+            return pc.shared.HmdModel(
+                name, bytes(256), [], [group], [],
+                [(0, 0, 0), (1, 0, 0), (0, 1, 0)],
+                [image], [(group, [polygon])],
+            )
+
+        model_a = make_model("0D02_A.HMD", 8)
+        model_b = make_model("0D02_B.HMD", 16)
+
+        # Both HMDs reuse the same CLUT/TPAGE/UV area, but their own image
+        # tables are the authoritative source for their respective polygons.
+        unresolved = pc.shared.resolve_room_textures([model_a, model_b])
+        self.assertEqual(unresolved, [])
+        poly_a = model_a.polygons_by_group[0][1][0]
+        poly_b = model_b.polygons_by_group[0][1][0]
+        self.assertEqual(poly_a.material_owner, "0D02_A.HMD")
+        self.assertEqual(poly_b.material_owner, "0D02_B.HMD")
+        self.assertEqual(poly_a.texture_resolution_scope, "model_hmd")
+        self.assertEqual(poly_b.texture_resolution_scope, "model_hmd")
+
+    def test_room_tim_bank_is_fallback_when_geometry_hmd_has_no_images(self):
+        group = pc.shared.PrimitiveGroup("FT3", 0x49, 1, 0, 20, 0)
+        polygon = pc.shared.Polygon(
+            "FT3", (0, 1, 2), ((0, 0), (8, 0), (0, 8)),
+            (480 << 6) | 2, 0,
+        )
+        model = pc.shared.HmdModel(
+            "0D03_A.HMD", bytes(256), [], [group], [],
+            [(0, 0, 0), (1, 0, 0), (0, 1, 0)],
+            [], [(group, [polygon])],
+        )
+        image = pc.shared.ImageEntry(
+            3, 0, 0, 8, 16, 0,
+            32, 480, 16, 1, 64, True, 4,
+        )
+        bank = pc.shared.TextureSource("TIM.BIN", "TIM", bytes(256), [image])
+
+        unresolved = pc.shared.resolve_room_textures([model], [bank])
+        self.assertEqual(unresolved, [])
+        self.assertEqual(polygon.material_owner, "TIM.BIN")
+        self.assertEqual(polygon.material_index, 3)
+        self.assertEqual(polygon.texture_resolution_scope, "room_tim")
+
+    def test_ambiguity_inside_own_hmd_does_not_fall_through_to_tim(self):
+        group = pc.shared.PrimitiveGroup("FT3", 0x49, 1, 0, 20, 0)
+        polygon = pc.shared.Polygon(
+            "FT3", (0, 1, 2), ((0, 0), (8, 0), (0, 8)),
+            (480 << 6) | 2, 0,
+        )
+        image_a = pc.shared.ImageEntry(0, 0, 0, 8, 16, 0,
+                                       32, 480, 16, 1, 64, True, 4)
+        image_b = pc.shared.ImageEntry(1, 0, 0, 16, 16, 128,
+                                       32, 480, 16, 1, 192, True, 4)
+        model = pc.shared.HmdModel(
+            "AMBIGUOUS.HMD", bytes(256), [], [group], [],
+            [(0, 0, 0), (1, 0, 0), (0, 1, 0)],
+            [image_a, image_b], [(group, [polygon])],
+        )
+        fallback_image = pc.shared.ImageEntry(
+            7, 0, 0, 8, 16, 0,
+            32, 480, 16, 1, 64, True, 4,
+        )
+        bank = pc.shared.TextureSource("TIM.BIN", "TIM", bytes(256), [fallback_image])
+
+        unresolved = pc.shared.resolve_room_textures([model], [bank])
+        self.assertEqual(len(unresolved), 1)
+        self.assertIn("Ambiguous texture match", unresolved[0]["reason"])
+        self.assertIsNone(polygon.material_owner)
+        self.assertIsNone(polygon.texture_resolution_scope)
+
     def test_room_candidates_include_every_extension_and_nested_file(self):
         with tempfile.TemporaryDirectory() as temp:
             root = Path(temp)
