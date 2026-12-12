@@ -95,7 +95,7 @@ def audit(root: Path):
             expected = 0
             for group in block.get("groups", []):
                 raw_type = int(group["raw_type"], 16) & 0xFFFF
-                spec = stage.PRIMITIVES.get(raw_type)
+                spec = stage.DOOR_PRIMITIVES.get(raw_type)
                 if spec is None:
                     door_errors.append(f"block {bi}: unknown primitive type {group['raw_type']}")
                     continue
