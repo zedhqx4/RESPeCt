@@ -1073,16 +1073,19 @@ def run_export_disc(disc_root: Path, table_path: Path, output_root: Path,
     table = parse_modfs_table(table_path)
 
     wanted_archives = set()
+    filter_stage = f"STAGE{room_filter[:2].upper()}" if room_filter and len(room_filter) >= 2 else None
     for seg in table:
         try:
-            stage_code_from_path(seg.path)
+            stage = stage_code_from_path(seg.path)
         except ValueError:
+            continue
+        if filter_stage and stage.upper() != filter_stage:
             continue
         if room_filter:
             try:
                 _stage, room = room_code_from_path(seg.path)
             except ValueError:
-                # Keep stage-shared resources for the requested room's archive.
+                # Stage-shared resources are valid only in the matching stage.
                 room = None
             if room is not None and room.upper() != room_filter.upper():
                 continue
