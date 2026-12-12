@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import hashlib
 import re
+from collections import OrderedDict
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Optional
@@ -108,6 +109,36 @@ class TexturePoolResource:
             "matching_bpp": expected_bpp,
             "pixel_entry_count": len(pixel_entries),
         }
+
+class LazyPayloadCache:
+    """Bounded LRU cache; only candidate source files are ever retained."""
+
+    def __init__(self, max_bytes: int = 64 * 1024 * 1024):
+        self.max_bytes = max_bytes
+        self.current_bytes = 0
+        self._cache: OrderedDict[str, bytes] = OrderedDict()
+        self.cache_hits = 0
+        self.cache_misses = 0
+        self.evictions = 0
+
+    def read(self, resource: TexturePoolResource) -> bytes:
+        cached = self._cache.get(resource.resource_id)
+        if cached is not None:
+            self._cache.move_to_end(resource.resource_id)
+            self.cache_hits += 1
+            return cached
+
+        self.cache_misses += 1
+        raw = resource.read_raw()
+        if len(raw) <= self.max_bytes:
+            while self._cache and self.current_bytes + len(raw) > self.max_bytes:
+                _key, evicted = self._cache.popitem(last=False)
+                self.current_bytes -= len(evicted)
+                self.evictions += 1
+            self._cache[resource.resource_id] = raw
+            self.current_bytes += len(raw)
+        return raw
+
 
 @dataclass
 class BuiltPage:
@@ -276,6 +307,7 @@ class GameTexturePool:
         self.files_with_resources = files_with_resources
         self._by_bpp: dict[int, list[TexturePoolResource]] = {4: [], 8: [], 16: []}
         self._clut_index: dict[tuple[int, int], list[TexturePoolResource]] = {}
+        self.payload_cache = LazyPayloadCache()
         self._index_resources()
 
     def _index_resources(self) -> None:
@@ -400,6 +432,10 @@ class GameTexturePool:
             "resource_banks_by_kind": by_kind,
             "payload_policy": "metadata indexed; source payload read only for matching candidates",
             "png_policy": "only page/CLUT variants referenced by exported polygons are written",
+            "payload_cache": {
+                "policy": "bounded LRU cache for selected source payloads only",
+                "max_bytes": self.payload_cache.max_bytes,
+            },
         }
 
     def resolve_models(
@@ -509,6 +545,7 @@ class GameTexturePool:
                                 try:
                                     built = _build_page(
                                         pixel_resource, palette_resource,
+                                        self.payload_cache,
                                         page_x, page_y, depth,
                                         palette_x, palette_y,
                                         min_word_x, max_word_x, min_y, max_y,
@@ -647,7 +684,7 @@ class GameTexturePool:
             "mode": "game_wide_lazy_texture_pool",
             "uv_policy": "all original UVs retained; normalized against 256x256 UV address space; no clamp or discard",
             "resource_policy": "independent source banks; global lookup; no automatic merging of unrelated VRAM coordinate spaces",
-            "payload_policy": "resource bytes loaded only after metadata proves a candidate can cover the polygon's UV bounds and CLUT",
+            "payload_policy": "resource bytes loaded only after metadata proves a candidate can cover UVs; selected payloads kept in a bounded LRU cache",
             "summary": {
                 "texture_pool_resource_count": len(self.resources),
                 "texture_pool_image_count": sum(len(r.images) for r in self.resources),
@@ -657,6 +694,13 @@ class GameTexturePool:
                 "uv_preserved_polygons": len(polygon_reports),
                 "selected_texture_resource_count": len(session.selected_resources),
                 "diagnostic_placeholder_count": session.placeholder_count,
+                "payload_cache": {
+                    "current_bytes": self.payload_cache.current_bytes,
+                    "max_bytes": self.payload_cache.max_bytes,
+                    "cache_hits": self.payload_cache.cache_hits,
+                    "cache_misses": self.payload_cache.cache_misses,
+                    "evictions": self.payload_cache.evictions,
+                },
             },
             "models": model_reports,
             "polygons": polygon_reports,
@@ -685,6 +729,7 @@ def _make_resource(
 def _build_page(
     pixel_resource: TexturePoolResource,
     palette_resource: Optional[TexturePoolResource],
+    payload_cache: LazyPayloadCache,
     page_x: int,
     page_y: int,
     depth: int,
@@ -701,7 +746,7 @@ def _build_page(
     ppw = ppw_by_depth[depth]
     page_word_width = 256 // ppw
 
-    pixel_raw = pixel_resource.read_raw()
+    pixel_raw = payload_cache.read(pixel_resource)
     page = bytearray(page_word_width * 256 * 2)
     covered = bytearray(page_word_width * 256)
 
@@ -756,7 +801,7 @@ def _build_page(
         palette_raw = (
             pixel_raw
             if palette_resource.resource_id == pixel_resource.resource_id
-            else palette_resource.read_raw()
+            else payload_cache.read(palette_resource)
         )
         palette = bytearray(palette_width * 2)
         palette_covered = False
