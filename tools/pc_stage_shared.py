@@ -1,10 +1,8 @@
 #!/usr/bin/env python3
-"""Export RESPeCt PS1 stage-room HMD geometry and embedded textures to OBJ/MTL.
+"""PC-only HMD/TIM parsing and OBJ/MTL helpers for loose room assets.
 
-The source archive is a B/STGBG*.BIN file from the USA PS1 disc. Segment
-locations and CRCs are read from port/src/mods/tables/modfs_pc.h in this repo.
-No PC-version files or third-party Python packages are required.
-"""
+The PS1 archive exporter intentionally uses its historical geometry baseline.
+This module keeps the separate PC loose-file pipeline and its TIM inventory."""
 from __future__ import annotations
 
 import argparse
@@ -638,10 +636,10 @@ def resolve_room_textures(
     texture_sources: Optional[list[TextureSource]] = None,
     fallback_texture_sources: Optional[list[TextureSource]] = None,
 ) -> list[dict]:
-    """Resolve local room/stage textures, then optional disc-wide TIM sources.
+    """Resolve PC room polygons against embedded and discovered room-local images.
 
-    A unique complete CLUT/TPAGE/UV match is required. Ambiguous local matches
-    are never hidden by a fallback bank or ranked by image area.
+    Uses the historical candidate-ranking behavior: compatible images are
+    ranked by image area when more than one fits.
     """
     texture_sources = texture_sources or []
     fallback_texture_sources = fallback_texture_sources or []
