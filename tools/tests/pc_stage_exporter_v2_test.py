@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Tests for the isolated PC stage-room exporter V2 diagnostic pass."""
 import sys
+import tempfile
 import unittest
 from pathlib import Path
 
@@ -133,6 +134,36 @@ class PCStageExporterV2Tests(unittest.TestCase):
                 (126 / 256, 1.0 - 66 / 256),
             ),
         )
+
+
+    def test_reconstructed_page_uvs_are_written_to_obj_faces(self):
+        model = make_split_vram_model()
+        sources, audit = pc.reconstruct_hmd_vram_pages([model])
+        self.assertEqual(audit["summary"]["resolved_polygons"], 1)
+
+        with tempfile.TemporaryDirectory() as temp_dir:
+            pc.shared.export_room(
+                "0006", "00", [model], Path(temp_dir),
+                texture_sources=sources,
+            )
+            room_root = Path(temp_dir) / "STAGE00" / "0006"
+            obj_path = room_root / "geometry" / "Room_0006_textured.obj"
+            obj_text = obj_path.read_text(encoding="utf-8")
+            uv_lines = [
+                line for line in obj_text.splitlines()
+                if line.startswith("vt ")
+            ]
+            face_lines = [
+                line for line in obj_text.splitlines()
+                if line.startswith("f ")
+            ]
+            self.assertEqual(len(uv_lines), 4)
+            self.assertTrue(face_lines)
+            self.assertTrue(
+                all("/" in token for line in face_lines
+                    for token in line.split()[1:])
+            )
+            self.assertTrue(list((room_root / "textures").rglob("tex_00.png")))
 
     def test_vram_reconstruction_keeps_hmd_banks_separate(self):
         model_a = make_split_vram_model("0006_A.HMD", (0x1111, 0x2222, 0x3333))
