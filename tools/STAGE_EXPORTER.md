@@ -38,7 +38,7 @@ Each exported room contains:
 - textures/<source-name>/tex_XX.png only for image entries and palette rows referenced by that room's polygons
 - raw_hmd/ with the unmodified A/B source HMD segments
 - raw_resources/ with recognized external texture-bearing room resources
-- manifest.json with CRC, geometry, texture and skipped-group information
+- manifest.json with CRC, geometry, texture and skipped-group information; `textures.candidate_image_inventory` lists every parsed image entry (source, index, bpp, VRAM rectangle and CLUT rectangle), including entries that no polygon currently uses
 
 The default transform rotates geometry 180 degrees around X: (x,y,z) -> (x,-y,-z). The default face direction is inward; use --face-direction outward only when outward-facing geometry is required.
 
