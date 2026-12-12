@@ -22,7 +22,7 @@ To let the exporter locate all stage archives under a mounted or extracted PS1 C
 python3 tools/export_stage_rooms.py --disc-root "D:/"
 ```
 
-The root scan follows archive names in `modfs_pc.h`, prefers exact relative paths (such as `B/STGBGD.BIN`), and falls back to a basename only when it is unique. Extracted segments are checked against their table CRC32 values. It then scans the contents of every file under the disc root, regardless of extension or filename, for standard PS1 TIM blocks and HMD image primitives. TIM signatures are searched at byte offsets (not only 4-byte boundaries), and concatenated TIM blocks are enumerated. Candidates are accepted only after validating the complete block sizes, VRAM rectangles, pixel payloads and CLUT data. Recognized resources are scoped to a `STAGExx` directory when available; only resources with no stage hint are treated as global fallback sources. A full `disc_scan_report.json` records every inspected file, detected TIM signature counts, recognition status and read/parse failures.
+The root scan follows archive names in `modfs_pc.h`, prefers exact relative paths (such as `B/STGBGD.BIN`), and falls back to a basename only when it is unique. Extracted segments are checked against their table CRC32 values. It scans only plausible loose texture resources: TIM-named files anywhere on the disc, plus BIN/TIM/HMD sidecars inside a `STAGExx` tree. Indexed `STGBG*.BIN` archives are not scanned a second time; their room and stage resources are taken from the verified offsets in `modfs_pc.h`. TIM signatures are searched at byte offsets (not only 4-byte boundaries), and concatenated TIM blocks are enumerated. Candidates are accepted only after validating complete block sizes, VRAM rectangles, pixel payloads and CLUT data. Loose resources are assigned to their exact `STAGExx/room` folder when path information exists, to the stage when only a stage folder exists, or to the global fallback only for root-level TIM-named banks such as BIGTIM/TITTIM/TYPE_TIM. With `--room`, sidecars from other stages and sibling rooms are not read. `disc_scan_report.json` records the eligible resource files inspected and recognition/read failures.
 
 To export only one room:
 
@@ -35,7 +35,7 @@ Each exported room contains:
 - geometry/Room_<room>_textured.obj
 - geometry/Room_<room>_geometry.obj
 - geometry/Room_<room>.mtl
-- textures/<source-name>/tex_XX.png from both HMD-embedded images and external TIM banks
+- textures/<source-name>/tex_XX.png only for image entries and palette rows referenced by that room's polygons
 - raw_hmd/ with the unmodified A/B source HMD segments
 - raw_resources/ with recognized external texture-bearing room resources
 - manifest.json with CRC, geometry, texture and skipped-group information
@@ -47,7 +47,7 @@ The default transform rotates geometry 180 degrees around X: (x,y,z) -> (x,-y,-z
 - FT4, GT4, FT3 and GT3 polygon records are decoded from their HMD primitive blocks.
 - Quads are split over the shared corner-1/corner-2 diagonal. With HMD corner order q0,q1,q2,q3, the outward pair is q0,q1,q2 and q1,q3,q2. For the common HMD vertex list [0,1,3,2], this yields source-vertex triangles [0,1,3] and [1,2,3].
 - The default inward setting reverses the winding of every generated triangle, including native triangles; UV corners follow their original vertices.
-- Texture lookup is room-wide across sibling A/B HMD files, room resources, stage-shared resources, and validated disc-scan sources. Standard TIM files, count/offset TIM.BIN banks, concatenated TIM blocks and TIMs embedded at unaligned byte offsets are decoded into image entries and participate in the same CLUT/TPAGE/UV lookup.
+- Texture lookup is room-wide across sibling A/B HMD files, that room's resources, stage-shared resources, and correctly scoped disc-scan sources. Standard TIM files, count/offset TIM.BIN banks, concatenated TIM blocks and TIMs embedded at unaligned byte offsets are decoded into image entries and participate in the same CLUT/TPAGE/UV lookup. The exporter writes only image entries and CLUT palette rows actually referenced by resolved polygons in that room; unused entries in a shared bank are not copied into every room's texture folder. Raw external resource files are preserved only when a room polygon actually uses them.
 - A TIM.BIN bank may contain a count followed by offsets to individual standard PS1 TIM images; offsets, block dimensions, pixel payloads, CLUT dimensions, and archive segment CRCs are validated before use.
 
 ## Known fidelity limits
