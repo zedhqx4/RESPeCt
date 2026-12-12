@@ -178,8 +178,8 @@ def parse_bank(index: int, start_sector: int, end_sector: int, block: bytes) -> 
         u16(block, size_table_offset + 2 * waveform) * 8
         for waveform in range(1, waveform_count + 1)
     ]
-    if any(size <= 0 or size % 16 for size in waveform_sizes):
-        raise ExtractionError("se encontró un tamaño VAG inválido")
+    if any(size % 16 for size in waveform_sizes):
+        raise ExtractionError("se encontró un tamaño VAG no alineado a bloques de 16 bytes")
     if body_offset + sum(waveform_sizes) > len(block):
         raise ExtractionError("las muestras VAG exceden el tamaño del bloque")
 
@@ -426,14 +426,25 @@ def extract(noise_path: Path, kernel_path: Path, output: Path, force: bool = Fal
         })
 
         bank_tones: Dict[int, List[dict]] = {}
+        sequence_rows_before = len(sequence_rows)
         for tone in bank.program_tones:
             tone_rows.append({"bank": bank_index, **tone})
             bank_tones.setdefault(tone["waveform"], []).append(tone)
 
         for waveform in range(1, bank.waveform_count + 1):
             local_offset = vag_offset_in_bank(bank, waveform)
-            raw = block[local_offset:local_offset + bank.waveform_sizes[waveform - 1]]
-            if not raw or len(raw) != bank.waveform_sizes[waveform - 1]:
+            waveform_size = bank.waveform_sizes[waveform - 1]
+            raw = block[local_offset:local_offset + waveform_size]
+            if waveform_size == 0:
+                slot_rows.append({
+                    "bank": bank_index, "waveform": waveform, "sample_id": "",
+                    "sha256": "", "crc32": "", "file_offset": start + local_offset,
+                    "offset_in_bank": local_offset, "adpcm_bytes": 0,
+                    "tone_reference_count": len(bank_tones.get(waveform, [])),
+                    "raw_file": "", "wav_file": "", "status": "EMPTY_SLOT",
+                })
+                continue
+            if not raw or len(raw) != waveform_size:
                 raise ExtractionError(
                     f"bank {bank_index}, waveform {waveform}: lectura ADPCM truncada"
                 )
@@ -482,6 +493,7 @@ def extract(noise_path: Path, kernel_path: Path, output: Path, force: bool = Fal
                 "tone_reference_count": len(bank_tones.get(waveform, [])),
                 "raw_file": f"RAW/ADPCM/{sample_id}.adpcm",
                 "wav_file": f"WAV/UNIQUE/{sample_id}.wav",
+                "status": "OK",
             })
 
         # Sequence parts are raw pQES program sequences, not WAV/SFX samples.
@@ -502,11 +514,13 @@ def extract(noise_path: Path, kernel_path: Path, output: Path, force: bool = Fal
                 "sha256": sha256(seq),
                 "file": seq_rel,
             })
+        bank_rows[-1]["sequence_count"] = len(sequence_rows) - sequence_rows_before
 
     sample_rows = sorted(samples.values(), key=lambda x: x["sample_id"])
     reference_counts: Dict[str, int] = {}
     for row in slot_rows:
-        reference_counts[row["sample_id"]] = reference_counts.get(row["sample_id"], 0) + 1
+        if row["sample_id"]:
+            reference_counts[row["sample_id"]] = reference_counts.get(row["sample_id"], 0) + 1
     for row in sample_rows:
         row["bank_waveform_slot_count"] = reference_counts.get(row["sample_id"], 0)
 
@@ -517,7 +531,7 @@ def extract(noise_path: Path, kernel_path: Path, output: Path, force: bool = Fal
     ], bank_rows)
     write_csv(output / "CATALOG" / "BANK_SLOTS.csv", [
         "bank", "waveform", "sample_id", "sha256", "crc32", "file_offset",
-        "offset_in_bank", "adpcm_bytes", "tone_reference_count", "raw_file", "wav_file"
+        "offset_in_bank", "adpcm_bytes", "tone_reference_count", "raw_file", "wav_file", "status"
     ], slot_rows)
     write_csv(output / "CATALOG" / "SAMPLES.csv", [
         "sample_id", "sha256", "crc32", "raw_file", "wav_file", "adpcm_bytes",
