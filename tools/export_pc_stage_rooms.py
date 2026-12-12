@@ -140,6 +140,7 @@ def export_pc_room(
 
     hmd_files = [path for path in room_files if path.suffix.upper() == ".HMD"]
     geometry_hmd_paths = set()
+    geometry_models_by_path = {}
 
     # Parse every HMD in this room. Any HMD with supported primitive groups is
     # exported as a mesh; image-only HMDs contribute their image primitives.
@@ -163,6 +164,7 @@ def export_pc_room(
         if model is not None and model.groups:
             mesh_models.append(model)
             geometry_hmd_paths.add(path)
+            geometry_models_by_path[path] = model
             hmd_inventory.append({
                 "file": path.relative_to(input_root).as_posix(),
                 "role": "geometry_hmd",
@@ -194,9 +196,20 @@ def export_pc_room(
             allow_hmd_images=not is_geometry_hmd,
         )
         if is_geometry_hmd:
+            geometry_model = geometry_models_by_path[path]
+            record["hmd_images"] = len(geometry_model.images)
+            if geometry_model.images:
+                record["recognized_as"].append("HMD embedded images")
+            record["recognized_as"].append("HMD geometry")
+            record["image_count"] += len(geometry_model.images)
             record["status"] = (
+                "geometry_hmd_with_embedded_images_and_tim"
+                if geometry_model.images and record["tim_images"] else
+                "geometry_hmd_with_embedded_images"
+                if geometry_model.images else
                 "geometry_hmd_with_additional_tim"
-                if record["tim_images"] else "geometry_hmd"
+                if record["tim_images"] else
+                "geometry_hmd"
             )
         room_resource_inventory.append(record)
         local_texture_sources.extend(sources)
