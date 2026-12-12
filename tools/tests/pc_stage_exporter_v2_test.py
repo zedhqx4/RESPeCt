@@ -111,18 +111,18 @@ class PCStageExporterV2Tests(unittest.TestCase):
         self.assertEqual(
             page_data[entry.pixels_offset + 0 * 128 + 14 * 2:
                       entry.pixels_offset + 0 * 128 + 14 * 2 + 2],
-            b"\\x11\\x11",
+            b"\x11\x11",
         )
         # At V=66 the same polygon crosses into the two lower uploads.
         self.assertEqual(
             page_data[entry.pixels_offset + 66 * 128 + 14 * 2:
                       entry.pixels_offset + 66 * 128 + 14 * 2 + 2],
-            b"\\x22\\x22",
+            b"\x22\x22",
         )
         self.assertEqual(
             page_data[entry.pixels_offset + 66 * 128 + 31 * 2:
                       entry.pixels_offset + 66 * 128 + 31 * 2 + 2],
-            b"\\x33\\x33",
+            b"\x33\x33",
         )
         self.assertEqual(
             polygon.normalized_uvs,
