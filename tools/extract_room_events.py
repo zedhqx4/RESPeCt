@@ -178,14 +178,7 @@ def read_room_sector_table(
             "could not find at least one room-sector range in TEST.BIN" + detail
         )
 
-    if stopped_at:
-        index, value = stopped_at
-        warnings.append(
-            f"room-sector table stopped at boundary entry {index}; "
-            f"following TEST.BIN DWORD 0x{value:08X} is not a ROOMENV.DAT "
-            f"sector index. Detected {len(values) - 1} room slots."
-        )
-    else:
+    if stopped_at is None:
         warnings.append(
             f"room-sector table reached the configured {max_entries}-entry "
             "limit without a following non-sector value; increase --stage-count "
@@ -693,6 +686,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     summary = catalog["summary"]
     print("Room-event extraction complete.")
     print(f"  rooms extracted: {summary['rooms_extracted']}")
+    print(f"  room slots considered: {summary['rooms_considered']}")
+    print(f"  stage slots detected: {catalog['layout']['stage_table_slots']}")
     print(f"  empty room slots: {summary['empty_room_slots']}")
     print(f"  cutscene candidate rooms: {summary['cutscene_candidate_rooms']}")
     print(f"  warnings: {summary['warnings']}")
