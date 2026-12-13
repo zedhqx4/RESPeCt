@@ -17,6 +17,7 @@ import export_pc_stage_rooms_v2 as v2
 import export_pc_stage_rooms_v3 as v3
 import pc_texture_catalog_v3 as catalog_mod
 import pc_stage_shared as shared
+import pc_vram_recovery_v3 as recovery_mod
 
 
 def make_full_page_model(name="STAGE10/1001/donor.HMD"):
@@ -327,6 +328,140 @@ class ObjRecoveryTests(unittest.TestCase):
             new_vts = [line for line in new_lines if line.startswith("vt ")]
             self.assertEqual(new_vts[:len(old_vts)], old_vts)
             self.assertEqual(len(new_vts), len(old_vts) + 3)
+
+
+
+
+class ExternalVramRecoveryTests(unittest.TestCase):
+    def make_split_tim_bank(self):
+        first_pixels_size = 64 * 48 * 2
+        palette_size = 16 * 2
+        second_pixels_offset = first_pixels_size + palette_size
+        second_pixels_size = 64 * 208 * 2
+        raw = bytearray(second_pixels_offset + second_pixels_size)
+        raw[:first_pixels_size] = b"\\x11" * first_pixels_size
+        raw[first_pixels_size:first_pixels_size + palette_size] = struct.pack(
+            "<16H", *([0x001F] * 16)
+        )
+        raw[second_pixels_offset:] = b"\\x11" * second_pixels_size
+
+        images = [
+            shared.ImageEntry(
+                0, 0, 0, 64, 48, 0,
+                32, 480, 16, 1, first_pixels_size, True, 4,
+            ),
+            shared.ImageEntry(
+                1, 0, 48, 64, 208, second_pixels_offset,
+                0, 0, 0, 0, 0, False, 4,
+            ),
+        ]
+        return bytes(raw), images
+
+    def make_polygon_model(self):
+        polygon = shared.Polygon(
+            "FT3", (0, 1, 2), ((10, 10), (30, 10), (10, 60)),
+            (480 << 6) | 2, 0,
+        )
+        group = shared.PrimitiveGroup("FT3", 0x49, 1, 0, 20, 0)
+        model = shared.HmdModel(
+            "STAGE10/1002/target.HMD", bytes(512), [], [group], [],
+            [(0, 0, 0), (1, 0, 0), (0, 1, 0)], [], [(group, [polygon])],
+        )
+        return model, polygon
+
+    def test_external_tim_uploads_reconstruct_one_page_across_split_images(self):
+        raw, images = self.make_split_tim_bank()
+        target, polygon = self.make_polygon_model()
+        atlas_sources, audit = recovery_mod.reconstruct_external_vram_bank(
+            "TIMBANK.BIN", raw, images, [target]
+        )
+
+        self.assertEqual(audit["summary"]["resolved_polygons"], 1)
+        self.assertEqual(audit["models"][0]["image_uploads"], 2)
+        self.assertEqual(audit["models"][0]["clut_uploads"], 1)
+        self.assertEqual(len(atlas_sources), 1)
+        page = atlas_sources[0].images[0]
+        self.assertEqual((page.x, page.y, page.w_words, page.h), (0, 0, 64, 256))
+        self.assertEqual((page.clut_x, page.clut_y, page.clut_w), (32, 480, 16))
+
+    def test_external_vram_page_is_catalogued_and_matches_pending_polygon(self):
+        raw, images = self.make_split_tim_bank()
+        target, polygon = self.make_polygon_model()
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            archive_rel = Path("STAGE10/1001/raw_resources/TIM.BIN")
+            archive = root / archive_rel
+            archive.parent.mkdir(parents=True)
+            archive.write_bytes(raw)
+            source_file = "STAGE10/1001/TIM.BIN"
+            base_owner = "PC__STAGE10__1001__TIM__BIN"
+            source = shared.TextureSource(base_owner + "__TIM", "TIM", raw, images)
+
+            catalog = catalog_mod.TextureCatalog(root / "catalog.sqlite3", root)
+            self.addCleanup(catalog.close)
+            catalog.register_room(
+                "10", "1001", 0, [], [source],
+                {base_owner: source_file},
+                {source_file: archive_rel.as_posix()},
+                {}, "STAGE10/1001/manifest.json",
+            )
+            bank = catalog.external_upload_banks()[0]
+            atlas_sources, audit = recovery_mod.reconstruct_external_vram_bank(
+                bank["owner"], raw, images, [target]
+            )
+            self.assertEqual(len(atlas_sources), 1)
+            catalog.register_reconstructed_atlas(bank, atlas_sources[0], images, audit)
+
+            result = catalog.find_match(polygon, stage="10")
+            self.assertEqual(result["status"], "resolved")
+            self.assertEqual(result["match"]["row"]["texture_kind"], "atlas")
+            self.assertEqual(
+                result["match"]["row"]["source_kind"],
+                "TIM VRAM page",
+            )
+
+
+class UnresolvedUvPreservationTests(unittest.TestCase):
+    def test_v3_recovery_copy_keeps_uvs_while_v2_obj_remains_unchanged(self):
+        polygon = shared.Polygon(
+            "FT3", (0, 1, 2), ((10, 20), (30, 20), (10, 60)),
+            (480 << 6) | 2, 0,
+        )
+        group = shared.PrimitiveGroup("FT3", 0x49, 1, 0, 20, 0)
+        model = shared.HmdModel(
+            "STAGE10/1002/unresolved.HMD", bytes(512), [], [group], [],
+            [(0, 0, 0), (1, 0, 0), (0, 1, 0)], [], [(group, [polygon])],
+        )
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            manifest = shared.export_room(
+                "1002", "10", [model], root,
+                texture_sources=[],
+            )
+            room_output = root / "STAGE10" / "1002"
+            v2_obj = room_output / manifest["files"]["textured_obj"]
+            original_v2_obj = v2_obj.read_text(encoding="utf-8")
+            sequence = v3.build_polygon_export_sequence([model])
+
+            recovery_root, summary = recovery_mod.prepare_recovery_copy(
+                room_output, manifest, [model], sequence, "inward"
+            )
+            recovery_obj = recovery_root / manifest["files"]["textured_obj"]
+            recovery_text = recovery_obj.read_text(encoding="utf-8")
+
+            self.assertEqual(v2_obj.read_text(encoding="utf-8"), original_v2_obj)
+            self.assertIn("vt ", recovery_text)
+            recovered_faces = [line for line in recovery_text.splitlines() if line.startswith("f ")]
+            self.assertEqual(len(recovered_faces), 1)
+            self.assertTrue(all("/" in token for token in recovered_faces[0].split()[1:]))
+            self.assertEqual(summary["unresolved_polygons_with_uvs"], 1)
+            self.assertEqual(summary["unresolved_uv_corners"], 3)
+            self.assertEqual(
+                polygon.normalized_uvs,
+                ((10 / 256, 1 - 20 / 256), (30 / 256, 1 - 20 / 256), (10 / 256, 1 - 60 / 256)),
+            )
 
 
 if __name__ == "__main__":

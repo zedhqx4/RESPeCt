@@ -4,6 +4,7 @@ on:
   push:
     branches:
       - feature/pc-stage-exporter-v3-exact-v2
+      - work/pc-stage-exporter-v3-vram-recovery
     paths:
       - tools/export_pc_stage_rooms_v3.py
       - tools/pc_texture_catalog_v3.py
@@ -28,6 +29,7 @@ jobs:
           python -m py_compile tools/pc_stage_shared.py
           python -m py_compile tools/export_pc_stage_rooms_v3.py
           python -m py_compile tools/pc_texture_catalog_v3.py
+          python -m py_compile tools/pc_vram_recovery_v3.py
           python -m py_compile tools/tests/pc_stage_exporter_v3_test.py
       - name: Run unchanged V2 regression tests
         run: python tools/tests/pc_stage_exporter_v2_test.py
