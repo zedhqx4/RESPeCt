@@ -56,8 +56,8 @@ For every textured polygon, just like V2's pool pass:
 4. Compose the complete VRAM page atlas from those uploads, retaining regions outside this polygon's UV bounds. Disjoint fragments can come from different rooms in the same stage; identical overlaps are equivalent.
 5. Check coverage and conflicting bytes inside the polygon's UV word bounds. Differing overlaps there remain unresolved rather than guessing their runtime order.
 6. Find the exact CLUT independently and compare all readable palette candidates by their bytes.
-7. Assign the full page atlas only when the polygon's UV region is fully covered, non-conflicting and paired with an unambiguous palette.
-8. If coverage is missing or conflicting, export a conspicuous diagnostic magenta material **with the polygon's UVs still present in OBJ**.
+7. Always assign and export the composed 256×256 page atlas for the decoded page/CLUT, even when only some uploads are currently available.
+8. Mark that atlas complete only when the polygon's UV region is fully covered, non-conflicting and paired with an unambiguous palette. Otherwise keep the written atlas assigned, preserve its recovered fragments and original UVs, and record the missing/conflicting pieces as pending. A missing CLUT uses a diagnostic palette; it does not replace the page atlas.
 
 A texture resource may therefore be reused by different HMDs and rooms within the same stage without a manually maintained room-to-room sharing table. There is no hard-coded `1002 -> 1001` exception.
 
@@ -80,20 +80,20 @@ The retry ceiling is **20 look-back passes per room** by default. Override it wi
 A deliberate `--room XXXX` diagnostic is a special case: because no sequence of rooms is being traversed, that room gets one pass against the complete stage index. For cross-room backtracking, run the stage without `--room` (or use `--stage XX` to process every room in one stage).
 ## UV preservation
 
-Original UVs are never discarded just because a texture lookup failed. The local V2 result is diagnostic only; final OBJ materials use the VRAM page/CLUT atlas and normalized coordinates in the 256×256 UV address space:
+Original UVs are never discarded just because some texture pieces are missing. The local V2 result is diagnostic only; final OBJ materials use the generated VRAM page/CLUT atlas and normalized coordinates in the 256×256 UV address space:
 - `u = U / 256`
 - `v = 1 - V / 256`
 
-Coordinates are not clamped to an individual image rectangle. For an unresolved or ambiguous lookup, V3 assigns a diagnostic material so the OBJ writer still emits `vt` entries and `v/vt` faces. The diagnostic texture is magenta to make unresolved mappings visible in Blender rather than silently appearing as untextured geometry.
+Coordinates are not clamped to an individual image rectangle. A partial atlas remains assigned to the polygon, so the OBJ still references the generated page PNG and retains its `vt` entries and `v/vt` faces. Missing page words remain empty in the atlas; a missing CLUT gets a diagnostic palette. Only invalid TPAGE/UV cases that cannot form a normal page use the standalone UV-preserving diagnostic placeholder.
 
-The audit records both raw UVs and exported normalized UVs for every textured polygon.
+The audit records both raw UVs and exported normalized UVs for every textured polygon, and keeps each partial atlas pending for later replacement with a more complete page.
 
 ## Candidate conflicts and safety
 
 - Resource files remain independent sources, but their pixel uploads can contribute to one shared VRAM region.
 - Non-overlapping uploads can be combined across rooms in the same stage.
 - Resources from different `STAGExx` directories are isolated in separate pools.
-- Identical overlapping words are accepted; different overlapping words produce `ambiguous_game_pool_pixel_uploads_conflict` because no reliable cross-file load order is known.
+- Identical overlapping words are accepted; different overlapping words produce `ambiguous_game_pool_pixel_uploads_conflict` because no reliable cross-file load order is known. V3 still writes a deterministic first-writer atlas for inspection, but leaves that atlas pending rather than calling the conflict resolved.
 - Pixel uploads and CLUT sources are resolved separately; all contributing pixel paths and the chosen palette path are preserved.
 - Missing pixel words, conflicting overlaps, or a missing/ambiguous CLUT leave the generated atlas marked pending; they do not suppress the PNG.
 - Every referenced page/CLUT atlas is written, including a page with only partial pixel coverage or a diagnostic palette.
