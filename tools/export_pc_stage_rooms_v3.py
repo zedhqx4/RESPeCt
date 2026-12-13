@@ -927,8 +927,8 @@ def main(argv: Optional[list[str]] = None) -> int:
                         reports_by_room[room_key] = manifest
                         if pending:
                             pending_rooms[room_key] = {
-                                "stage": stage_dir.name,
-                                "room": room_dir.name.upper(),
+                                "stage_dir": stage_dir,
+                                "room_dir": room_dir,
                                 "attempts": 0,
                                 "pending_polygons": pending,
                                 "history": history,
