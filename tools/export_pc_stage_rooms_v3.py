@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""V3 PC room exporter with a lazy, game-wide texture resource pool.
+"""V3 PC room exporter with one lazy shared VRAM pool per STAGExx.
 
 Geometry is exported room by room. Texture metadata is indexed across the whole
 game once, while image payloads and PNGs are materialized only for resources
@@ -470,7 +470,7 @@ def export_pc_room(
     )
 
     # Retain the former per-image resolver as a comparison baseline only.
-    # Its assignments are cleared before the game-wide pool performs lookup.
+    # Its assignments are cleared before the stage-shared pool performs lookup.
     legacy_unresolved = shared.resolve_room_textures(
         mesh_models, local_texture_sources
     )
