@@ -54,11 +54,16 @@ class DonorCatalogTests(unittest.TestCase):
             seen["fallback"] = [source.filename for source in fallback]
             return ["sentinel"]
 
-        resolver = room_1002.make_donor_aware_resolver(donors)
+        resolver = room_1002.make_donor_aware_resolver(
+            donors, base_resolver=fake_resolver
+        )
+        # Simulate the production monkeypatch: even when the module-level
+        # resolver name points back to this wrapper, it must call the captured
+        # original implementation rather than recurse through the module.
         with mock.patch.object(
             room_1002.no_atlas,
             "resolve_room_textures_no_atlas",
-            side_effect=fake_resolver,
+            resolver,
         ):
             result = resolver([], local, [make_source("EXISTING_FALLBACK", "TIM")])
 
