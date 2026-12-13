@@ -469,22 +469,14 @@ def export_pc_room(
         mesh_models, local_texture_sources
     )
 
-    # Retain the former per-image resolver as a comparison baseline only.
-    # Its assignments are cleared before the stage-shared pool performs lookup.
+    # Run the same local resolution order as V2 first:
+    # model HMD -> room TIM -> room HMD sidecars.
+    # Keep every successful local assignment intact. The stage-shared VRAM
+    # pool is strictly a fallback for polygons that remain unresolved.
     legacy_unresolved = shared.resolve_room_textures(
         mesh_models, local_texture_sources
     )
     attach_scoped_resolution_to_audit(global_texture_audit, mesh_models)
-
-    for model in mesh_models:
-        for _group, polygons in model.polygons_by_group:
-            for polygon in polygons:
-                polygon.material_owner = None
-                polygon.material_index = None
-                polygon.palette_row = 0
-                polygon.normalized_uvs = ()
-                polygon.texture_resolution_error = None
-                polygon.texture_resolution_scope = None
 
     pool_session, pool_audit = texture_pool.resolve_models(mesh_models)
     audit_by_key = {
@@ -496,7 +488,9 @@ def export_pc_room(
         if key in audit_by_key:
             audit_by_key[key]["game_pool_resolution"] = result
 
-    all_texture_sources = pool_session.texture_sources()
+    # Keep local source bytes available for locally resolved materials, and
+    # append the synthesized VRAM pages selected by the fallback pool.
+    all_texture_sources = local_texture_sources + pool_session.texture_sources()
     unresolved = [
         polygon
         for model in mesh_models
@@ -631,7 +625,15 @@ def export_pc_room(
         ],
         "textures": {
             **manifest["textures"],
-            "legacy_scoped_unresolved_polygon_count": len(legacy_unresolved),
+            "local_resolved_polygon_count": sum(
+                1 for model in mesh_models
+                for _group, polygons in model.polygons_by_group
+                for polygon in polygons
+                if getattr(polygon, "textured", True) and
+                   polygon.material_index is not None and
+                   polygon.texture_resolution_scope is not None
+            ),
+            "local_unresolved_polygon_count": len(legacy_unresolved),
             "unresolved_polygon_count": len(unresolved),
             "uv_preserved_polygon_count": pool_audit["summary"]["uv_preserved_polygons"],
             "diagnostic_placeholder_count": pool_session.placeholder_count,
