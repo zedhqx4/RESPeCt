@@ -153,6 +153,33 @@ class GameTexturePoolTests(unittest.TestCase):
             b"\x33\x33",
         )
 
+
+    def test_shared_vram_composes_upload_fragments_across_stages(self):
+        donor = make_split_vram_model("shared_source.HMD")
+        target = make_split_vram_model("target.HMD")
+        target.images = []
+
+        stage_a = pool_resource_from_model(
+            donor, "STAGE00/0006/0006_A.HMD"
+        )
+        stage_b = pool_resource_from_model(
+            donor, "STAGE12/1203/1203_B.HMD"
+        )
+        stage_a.images = [image for image in stage_a.images if image.index == 0]
+        stage_b.images = [image for image in stage_b.images if image.index in (1, 2)]
+
+        pool = pool_v2.GameTexturePool.from_resources([stage_a, stage_b])
+        _session, audit = pool.resolve_models([target])
+        result = audit["polygons"][0]
+
+        self.assertEqual(result["status"], "resolved")
+        self.assertEqual(
+            result["selected_pixel_sources"],
+            ["STAGE00/0006/0006_A.HMD", "STAGE12/1203/1203_B.HMD"],
+        )
+        self.assertEqual(audit["summary"]["stitched_from_multiple_resources"], 1)
+        self.assertEqual(result["pixel_composition"]["missing_words"], 0)
+
     def test_texture_payloads_are_loaded_only_for_metadata_candidates(self):
         donor = make_split_vram_model("donor.HMD")
         valid = pool_resource_from_model(donor, "STAGE10/1001/donor.HMD")
@@ -302,7 +329,8 @@ class GameTexturePoolTests(unittest.TestCase):
 
         self.assertEqual(result["status"], "unresolved")
         self.assertEqual(result["candidate_count"], 4)
-        self.assertEqual(result["reason"], "ambiguous_game_pool_candidates_differ")
+        self.assertEqual(result["reason"], "ambiguous_game_pool_pixel_uploads_conflict")
+        self.assertGreater(result["pixel_composition"]["conflicting_words"], 0)
         self.assertEqual(polygon.texture_resolution_scope,
                          "game_pool_uv_preserved_placeholder")
         self.assertEqual(polygon.texture_resolution_error,
