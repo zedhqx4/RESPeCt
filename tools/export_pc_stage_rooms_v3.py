@@ -638,9 +638,14 @@ def export_pc_room(
         },
     })
     global_texture_audit["game_wide_lazy_pool"] = pool_audit
-    (room_output / "texture_resolution_audit.json").write_text(
-        json.dumps(global_texture_audit, indent=2), encoding="utf-8"
-    )
+    # Stream JSON chunks instead of building a second, enormous string in
+    # memory. The pool audit also caps per-polygon candidate samples.
+    with (room_output / "texture_resolution_audit.json").open(
+        "w", encoding="utf-8"
+    ) as audit_file:
+        encoder = json.JSONEncoder(indent=2)
+        for chunk in encoder.iterencode(global_texture_audit):
+            audit_file.write(chunk)
     (room_output / "manifest.json").write_text(
         json.dumps(manifest, indent=2), encoding="utf-8"
     )
