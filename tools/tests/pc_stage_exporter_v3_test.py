@@ -597,6 +597,18 @@ class GameTexturePoolTests(unittest.TestCase):
         )
         self.assertTrue(polygon.material_owner.startswith("GAMEPOOL_COMPOSITE_"))
         self.assertIsNotNone(polygon.texture_resolution_error)
+        first_atlas = first_audit["atlases"][0]
+        self.assertTrue(first_atlas["generated"])
+        self.assertEqual(first_atlas["status"], "pending")
+        first_source = next(
+            source for source in _first_session.texture_sources()
+            if source.filename == polygon.material_owner
+        )
+        first_entry = first_source.images[polygon.material_index]
+        self.assertEqual((first_entry.width, first_entry.h), (256, 256))
+        # The first available upload is already inside the written atlas.
+        first_word = first_entry.pixels_offset + 14 * 2
+        self.assertEqual(first_source.raw[first_word:first_word + 2], b"\\x11\\x11")
 
         added = pool.add_resources([later_room])
         self.assertEqual(added, [later_room])
@@ -609,6 +621,9 @@ class GameTexturePoolTests(unittest.TestCase):
             "stage_shared_vram_composite",
         )
         self.assertEqual(retry_audit["summary"]["unresolved_polygons"], 0)
+        self.assertEqual(retry_audit["summary"]["complete_atlas_count"], 1)
+        self.assertEqual(retry_audit["summary"]["pending_atlas_count"], 0)
+        self.assertEqual(retry_audit["atlases"][0]["status"], "complete")
 
     def test_stage_resource_partition_separates_room_banks_from_stage_banks(self):
         with tempfile.TemporaryDirectory() as temp_dir:
@@ -660,7 +675,8 @@ class GameTexturePoolTests(unittest.TestCase):
                     "polygon_index": 0,
                 },
                 {
-                    "status": "unresolved",
+                    "status": "partial",
+                    "atlas_id": "PAGE_768_256_D0_CLUT_096_000",
                     "model": "pending.HMD",
                     "group_index": 2,
                     "group_kind": "GT4",
