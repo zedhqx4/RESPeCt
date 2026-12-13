@@ -168,6 +168,19 @@ def pending_atlas_records(pool_audit: dict) -> list[dict]:
     ]
 
 
+def atlas_status_records(manifest: dict) -> list[dict]:
+    """Capture the generated/completed state of every atlas at one export pass."""
+    return [
+        {
+            "atlas_id": atlas.get("atlas_id"),
+            "generated": atlas.get("generated", False),
+            "status": atlas.get("status"),
+            "reasons": atlas.get("reasons", []),
+        }
+        for atlas in manifest.get("textures", {}).get("atlas_registry", [])
+    ]
+
+
 def persist_backtracking_manifest(
     output_root: Path,
     manifest: dict,
@@ -963,6 +976,7 @@ def main(argv: Optional[list[str]] = None) -> int:
                                 atlas.get("atlas_id")
                                 for atlas in manifest["textures"].get("atlas_registry", [])
                             ],
+                            "atlas_statuses": atlas_status_records(manifest),
                         }]
                         persist_backtracking_manifest(
                             args.output, manifest, stage_dir.name,
@@ -1084,6 +1098,7 @@ def main(argv: Optional[list[str]] = None) -> int:
                             atlas.get("atlas_id")
                             for atlas in manifest["textures"].get("atlas_registry", [])
                         ],
+                        "atlas_statuses": atlas_status_records(manifest),
                     }]
                     current_stop_reason = (
                         "all_atlases_complete" if not current_pending_atlases else None
@@ -1200,6 +1215,7 @@ def main(argv: Optional[list[str]] = None) -> int:
                             atlas.get("atlas_id")
                             for atlas in retry_manifest["textures"].get("atlas_registry", [])
                         ],
+                        "atlas_statuses": atlas_status_records(retry_manifest),
                         "new_vram_banks": len(new_resources),
                     })
                     reports_by_room[pending_key] = retry_manifest
