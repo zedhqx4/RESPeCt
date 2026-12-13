@@ -560,8 +560,13 @@ class GameTexturePool:
                                         "error": str(exc),
                                     })
                                     continue
+                                # Retain only lightweight metadata for each
+                                # candidate. BuiltPage contains a full 256x256
+                                # page; keeping one per candidate multiplies
+                                # memory use dramatically on a game-wide scan.
                                 candidates.append((
-                                    pixel_resource, palette_resource, built, coverage
+                                    pixel_resource, palette_resource,
+                                    built.fingerprint, coverage
                                 ))
 
                         result["candidate_count"] = len(candidates)
@@ -592,10 +597,10 @@ class GameTexturePool:
                                     palette_resource.resource_id
                                     if palette_resource else None
                                 ),
-                                "fingerprint": built.fingerprint,
+                                "fingerprint": fingerprint,
                                 "coverage": coverage,
                             }
-                            for pixel_resource, palette_resource, built, coverage
+                            for pixel_resource, palette_resource, fingerprint, coverage
                             in candidates[:audit_candidate_limit]
                         ]
                         result["candidates_omitted"] = max(
@@ -609,8 +614,8 @@ class GameTexturePool:
                             )
 
                         fingerprints = {
-                            built.fingerprint
-                            for _pixels, _palette, built, _coverage in candidates
+                            fingerprint
+                            for _pixels, _palette, fingerprint, _coverage in candidates
                         }
                         if not candidates:
                             if not pixel_resources:
@@ -626,13 +631,22 @@ class GameTexturePool:
                         elif len(fingerprints) > 1:
                             result["reason"] = "ambiguous_game_pool_candidates_differ"
                         else:
-                            pixel_resource, palette_resource, built, _coverage = sorted(
+                            pixel_resource, palette_resource, _fingerprint, _coverage = sorted(
                                 candidates,
                                 key=lambda item: (
                                     item[0].resource_id,
                                     item[1].resource_id if item[1] else "",
                                 ),
                             )[0]
+                            # Materialize only the deterministic winner after
+                            # all candidates have been fingerprint-compared.
+                            built = _build_page(
+                                pixel_resource, palette_resource,
+                                self.payload_cache,
+                                page_x, page_y, depth,
+                                palette_x, palette_y,
+                                min_word_x, max_word_x, min_y, max_y,
+                            )
                             key = (
                                 page_x, page_y, depth, palette_x, palette_y
                             )
