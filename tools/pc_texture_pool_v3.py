@@ -1008,6 +1008,7 @@ def _build_composite_page(
 
         # Match V2: once a bank contributes to this page, apply all its image
         # records in source order, not only the record touching the target UVs.
+        spans_by_row: dict[int, list[tuple[int, int]]] = {}
         for image in sorted(resource.images, key=lambda item: item.index):
             entry = image.entry
             if entry.bpp != bpp_by_depth[depth]:
@@ -1038,42 +1039,52 @@ def _build_composite_page(
                 local_covered[
                     dest_word:dest_word + (right - left)
                 ] = b"\x01" * (right - left)
+                spans_by_row.setdefault(y, []).append((left, right))
 
         resource_used = False
-        for y in range(page_y, page_y + 256):
-            row_start = (y - page_y) * page_word_width
-            for x in range(page_x, page_x + page_word_width):
-                word_index = row_start + (x - page_x)
-                if not local_covered[word_index]:
-                    continue
-                resource_used = True
-                local_byte = word_index * 2
-                in_requested_uvs = (
-                    min_word_x <= x <= max_word_x and
-                    min_y <= y <= max_y
-                )
-                if covered[word_index]:
-                    if (
-                        in_requested_uvs and
-                        page[local_byte:local_byte + 2] !=
-                        local_page[local_byte:local_byte + 2]
-                    ):
-                        conflicting_words += 1
-                        if conflict_sample is None:
-                            conflict_sample = {
-                                "word_x": x,
-                                "y": y,
-                                "existing_source": covered_from[word_index],
-                                "conflicting_source": resource.relative_path,
-                            }
+        for y, spans in spans_by_row.items():
+            # Merge row intervals so overlapping records from this same
+            # resource are read only once after their source-order overwrites.
+            merged = []
+            for left, right in sorted(spans):
+                if merged and left <= merged[-1][1]:
+                    merged[-1] = (merged[-1][0], max(merged[-1][1], right))
                 else:
-                    page[local_byte:local_byte + 2] = (
-                        local_page[local_byte:local_byte + 2]
+                    merged.append((left, right))
+
+            row_start = (y - page_y) * page_word_width
+            for left, right in merged:
+                resource_used = True
+                for x in range(left, right):
+                    word_index = row_start + (x - page_x)
+                    local_byte = word_index * 2
+                    in_requested_uvs = (
+                        min_word_x <= x <= max_word_x and
+                        min_y <= y <= max_y
                     )
-                    covered[word_index] = 1
-                    covered_from[word_index] = resource.relative_path
-                    if in_requested_uvs:
-                        used_word_count += 1
+                    if covered[word_index]:
+                        if (
+                            in_requested_uvs and
+                            page[local_byte:local_byte + 2] !=
+                            local_page[local_byte:local_byte + 2]
+                        ):
+                            conflicting_words += 1
+                            if conflict_sample is None:
+                                conflict_sample = {
+                                    "word_x": x,
+                                    "y": y,
+                                    "existing_source": covered_from[word_index],
+                                    "conflicting_source": resource.relative_path,
+                                }
+                    else:
+                        page[local_byte:local_byte + 2] = (
+                            local_page[local_byte:local_byte + 2]
+                        )
+                        covered[word_index] = 1
+                        covered_from[word_index] = resource.relative_path
+                        if in_requested_uvs:
+                            used_word_count += 1
+
         if resource_used:
             contributors.append(resource)
 
