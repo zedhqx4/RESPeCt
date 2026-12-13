@@ -3,16 +3,17 @@
 
 Geometry and room-local resources come exclusively from 1002. The three donor
 rooms are scanned only for HMD/TIM image records; their geometry is never
-imported. The V2-style no-atlas resolver/writer is reused, and donor textures
-remain individual images rather than being assembled into atlases.
+imported. Donor images are a fallback after every 1002-local source tier. The
+V2-style no-atlas resolver/writer is reused; all textures remain individual.
 
 Example (run from the RESPeCt repository root):
-  py tools/export_pc_stage_room_1002.py "H:\\Games\\Resident Evil Survivor\\PCDELETE\\PSX_DATA\\stage" --output "H:\\Games\\Resident Evil Survivor\\extract\\stage_export_pc_1002_donors"
+  py tools/export_pc_stage_room_1002.py "H:/Games/Resident Evil Survivor/PCDELETE/PSX_DATA/stage" --output "H:/Games/Resident Evil Survivor/extract/stage_export_pc_1002_donors"
 """
 from __future__ import annotations
 
 import argparse
 import json
+import struct
 import sys
 from collections import Counter
 from pathlib import Path
@@ -130,13 +131,32 @@ def attach_donor_sources(
 def make_donor_aware_resolver(
     donor_sources: list[shared.TextureSource],
 ):
-    """Wrap the no-atlas resolver with a fixed, ordered 1002 donor catalog."""
+    """Try all 1002-local tiers first; consult donor rooms only as fallback."""
     def resolve(models, texture_sources=None, fallback_texture_sources=None):
         room_sources = texture_sources if texture_sources is not None else []
-        attach_donor_sources(room_sources, donor_sources)
-        return no_atlas.resolve_room_textures_no_atlas(
-            models, room_sources, fallback_texture_sources
+
+        # Donors are deliberately passed in the fallback tier. This preserves
+        # 1002's own geometry-HMD, TIM and HMD-sidecar choices without allowing
+        # a coincidental sibling-room CLUT/TPAGE overlap to replace them.
+        fallback_sources = list(fallback_texture_sources or [])
+        fallback_keys = {
+            (source.filename, source.kind) for source in fallback_sources
+        }
+        for source in donor_sources:
+            key = (source.filename, source.kind)
+            if key not in fallback_keys:
+                fallback_sources.append(source)
+                fallback_keys.add(key)
+
+        unresolved = no_atlas.resolve_room_textures_no_atlas(
+            models, room_sources, fallback_sources
         )
+
+        # The V2 writer consumes all sources from the local list. Add donor
+        # sources only after resolution, so they are exportable without moving
+        # them out of the fallback tier during matching.
+        attach_donor_sources(room_sources, donor_sources)
+        return unresolved
     return resolve
 
 
@@ -175,9 +195,10 @@ def build_recovery_summary(
         "atlas_creation": "disabled",
         "geometry_scope": "1002 only",
         "texture_source_scope": "1002 local resources plus rooms 1000, 1001 and 1003",
-        "donor_priority": (
-            "1002 geometry-HMD images first; then 1002 local TIM/HMD resources "
-            "and donor TIM/HMD resources in the fixed order 1000, 1001, 1003"
+        "resolution_priority": (
+            "1002 geometry-HMD images; 1002 local TIM images; 1002 local HMD "
+            "sidecars; finally donor HMD/TIM images in the fixed room order "
+            "1000, 1001, 1003"
         ),
         "uv_policy": (
             "UV bounds do not reject a CLUT/BPP-compatible image; coordinates "
@@ -310,7 +331,7 @@ def main(argv: Optional[list[str]] = None) -> int:
             root, args.output, args.rotation_x, args.face_direction
         )
         return 0
-    except (OSError, ValueError, KeyError, RuntimeError) as exc:
+    except (OSError, ValueError, KeyError, RuntimeError, struct.error) as exc:
         print(f"ERROR: {exc}", file=sys.stderr)
         return 2
 
