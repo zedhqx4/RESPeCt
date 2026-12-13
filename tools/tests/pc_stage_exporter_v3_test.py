@@ -462,7 +462,7 @@ class GameTexturePoolTests(unittest.TestCase):
         polygon = target.polygons_by_group[0][1][0]
 
         self.assertEqual(result["status"], "partial")
-        self.assertEqual(result["candidate_count"], 0)
+        self.assertEqual(result["candidate_count"], 2)
         self.assertEqual(result["reason"], "ambiguous_game_pool_pixel_uploads_conflict")
         self.assertGreater(result["pixel_composition"]["conflicting_words"], 0)
         self.assertTrue(result["atlas_written"])
