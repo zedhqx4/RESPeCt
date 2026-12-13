@@ -1127,7 +1127,7 @@ def main(argv: Optional[list[str]] = None) -> int:
                     room_index >= 2 or room_index == len(stage_rooms) - 1
                 )
                 if should_look_back:
-                        for pending_key in list(pending_rooms):
+                    for pending_key in list(pending_rooms):
                         if pending_key == room_key:
                             continue
                         state = pending_rooms.get(pending_key)
