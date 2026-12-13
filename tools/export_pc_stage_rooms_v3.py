@@ -902,6 +902,7 @@ def main(argv: Optional[list[str]] = None) -> int:
         retry_events = []
         room_vram_contributions = []
         pending_rooms: dict[str, dict] = {}
+        atlas_registry_by_room: dict[str, list[dict]] = {}
         resolved_after_backtracking = []
 
         # --room is an explicit diagnostic mode: retain the old convenience
@@ -971,6 +972,9 @@ def main(argv: Optional[list[str]] = None) -> int:
                             if pending_atlases else "all_atlases_complete",
                         )
                         reports_by_room[room_key] = manifest
+                        atlas_registry_by_room[room_key] = manifest["textures"].get(
+                            "atlas_registry", []
+                        )
                         if pending_atlases:
                             pending_rooms[room_key] = {
                                 "stage_dir": stage_dir,
@@ -997,8 +1001,8 @@ def main(argv: Optional[list[str]] = None) -> int:
                 del stage_pool
                 continue
 
-            # Only stage-wide banks are available at the start. Room-owned
-            # banks are admitted after their room completes successfully.
+            # Stage-wide banks are available from the beginning. Each room's
+            # own banks are admitted immediately before its atlas generation.
             active_pool = texture_pool_v3.GameTexturePool(
                 stage_pool.resource_root,
                 stage_shared_resources,
@@ -1010,8 +1014,6 @@ def main(argv: Optional[list[str]] = None) -> int:
             )
             stage_retry_attempts = 0
             stage_resolved_after_backtracking = 0
-
-            atlas_registry_by_room = {}
 
             for _stage_dir, room_dir in stage_rooms:
                 room = room_dir.name.upper()
@@ -1278,6 +1280,8 @@ def main(argv: Optional[list[str]] = None) -> int:
                 "room": state["room_dir"].name.upper(),
                 "retry_attempts": state["attempts"],
                 "max_retries": args.max_retries,
+                "pending_atlas_count": len(state["pending_atlases"]),
+                "pending_atlases": state["pending_atlases"],
                 "pending_polygon_count": len(state["pending_polygons"]),
                 "pending_polygons": state["pending_polygons"],
                 "stopped_reason": state["stopped_reason"],
@@ -1290,9 +1294,10 @@ def main(argv: Optional[list[str]] = None) -> int:
             "rooms_discovered": len(rooms),
             "rooms_exported": len(reports_by_room),
             "texture_pool_policy": (
-                "one isolated VRAM timeline per STAGExx; V2 local resolution "
-                "first; room texture banks become available to older pending "
-                "rooms only after the owning room completes successfully"
+                "one isolated VRAM timeline per STAGExx; run V2's local lookup "
+                "for audit, then write every referenced 256x256 VRAM page/CLUT "
+                "atlas even when partial; admit the current room's banks before "
+                "its atlas pass and revisit older incomplete atlases after each room"
             ),
             "texture_backtracking": {
                 "mode": (
@@ -1308,6 +1313,20 @@ def main(argv: Optional[list[str]] = None) -> int:
                 "retry_failures": retry_failures,
                 "room_vram_contributions": room_vram_contributions,
             },
+            "atlas_registry_by_room": atlas_registry_by_room,
+            "atlas_summary": {
+                "generated_atlas_count": sum(
+                    len(records) for records in atlas_registry_by_room.values()
+                ),
+                "complete_atlas_count": sum(
+                    1 for records in atlas_registry_by_room.values()
+                    for atlas in records if atlas.get("status") == "complete"
+                ),
+                "pending_atlas_count": sum(
+                    1 for records in atlas_registry_by_room.values()
+                    for atlas in records if atlas.get("status") != "complete"
+                ),
+            },
             "stage_texture_pools": stage_pool_summaries,
             "failures": failures,
         }
@@ -1321,7 +1340,7 @@ def main(argv: Optional[list[str]] = None) -> int:
         if pending_room_report:
             print(
                 f"[PC-V3-PENDING] {len(pending_room_report)} room(s) still have "
-                f"unresolved polygon textures; see pc_stage_scan_report.json "
+                f"incomplete generated atlases; see pc_stage_scan_report.json "
                 f"and each room's texture_backtracking ledger"
             )
         if failures:
