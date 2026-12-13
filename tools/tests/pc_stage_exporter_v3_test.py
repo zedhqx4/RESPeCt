@@ -457,6 +457,123 @@ class GameTexturePoolTests(unittest.TestCase):
                 "PSX_DATA/stage/STAGE10/1001/only_stage10.TIM",
             )
 
+    def test_pending_polygon_can_resolve_after_later_room_adds_vram_uploads(self):
+        donor = make_split_vram_model("donor.HMD")
+        target = make_split_vram_model("pending_target.HMD")
+        target.images = []
+
+        first_room = pool_resource_from_model(
+            donor, "STAGE10/1001/1001_A.HMD"
+        )
+        first_room.images = [
+            image for image in first_room.images if image.index == 0
+        ]
+        later_room = pool_resource_from_model(
+            donor, "STAGE10/1003/1003_B.HMD"
+        )
+        later_room.images = [
+            image for image in later_room.images if image.index in (1, 2)
+        ]
+
+        pool = pool_v2.GameTexturePool.from_resources([first_room])
+        _first_session, first_audit = pool.resolve_models([target])
+        polygon = target.polygons_by_group[0][1][0]
+
+        self.assertEqual(first_audit["polygons"][0]["status"], "unresolved")
+        self.assertEqual(
+            polygon.texture_resolution_scope,
+            "game_pool_uv_preserved_placeholder",
+        )
+        self.assertIsNotNone(polygon.texture_resolution_error)
+
+        added = pool.add_resources([later_room])
+        self.assertEqual(added, [later_room])
+
+        _retry_session, retry_audit = pool.resolve_models([target])
+        self.assertEqual(retry_audit["polygons"][0]["status"], "resolved")
+        self.assertIsNone(polygon.texture_resolution_error)
+        self.assertEqual(
+            polygon.texture_resolution_scope,
+            "stage_shared_vram_composite",
+        )
+        self.assertEqual(retry_audit["summary"]["unresolved_polygons"], 0)
+
+    def test_stage_resource_partition_separates_room_banks_from_stage_banks(self):
+        with tempfile.TemporaryDirectory() as temp_dir:
+            resource_root = Path(temp_dir)
+            stage_dir = (
+                resource_root / "PSX_DATA" / "stage" / "STAGE10"
+            )
+            stage_dir.mkdir(parents=True)
+
+            model = make_split_vram_model("resource.HMD")
+            resources = [
+                pool_resource_from_model(
+                    model, "PSX_DATA/stage/STAGE10/STGBG10.BIN"
+                ),
+                pool_resource_from_model(
+                    model, "PSX_DATA/stage/STAGE10/1001/1001_A.HMD"
+                ),
+                pool_resource_from_model(
+                    model, "PSX_DATA/stage/STAGE10/1003/1003_B.HMD"
+                ),
+            ]
+            pool = pool_v2.GameTexturePool.from_resources(
+                resources, resource_root=resource_root
+            )
+
+            stage_shared, by_room = pc.partition_stage_texture_resources(
+                pool, stage_dir
+            )
+
+            self.assertEqual(
+                [item.relative_path for item in stage_shared],
+                ["PSX_DATA/stage/STAGE10/STGBG10.BIN"],
+            )
+            self.assertEqual(
+                [item.relative_path for item in by_room["1001"]],
+                ["PSX_DATA/stage/STAGE10/1001/1001_A.HMD"],
+            )
+            self.assertEqual(
+                [item.relative_path for item in by_room["1003"]],
+                ["PSX_DATA/stage/STAGE10/1003/1003_B.HMD"],
+            )
+
+    def test_pending_texture_ledger_keeps_exact_polygon_identity_and_reason(self):
+        records = pc.pending_texture_records({
+            "polygons": [
+                {
+                    "status": "local_resolved",
+                    "model": "resolved.HMD",
+                    "polygon_index": 0,
+                },
+                {
+                    "status": "unresolved",
+                    "model": "pending.HMD",
+                    "group_index": 2,
+                    "group_kind": "GT4",
+                    "polygon_index": 7,
+                    "reason": "no_stage_vram_uploads_cover_uv_region",
+                    "clut_raw": "0x1234",
+                    "tpage_raw": "0x000C",
+                    "raw_uvs": [[1, 2], [3, 4], [5, 6], [7, 8]],
+                },
+            ]
+        })
+
+        self.assertEqual(len(records), 1)
+        self.assertEqual(records[0]["model"], "pending.HMD")
+        self.assertEqual(records[0]["group_index"], 2)
+        self.assertEqual(records[0]["polygon_index"], 7)
+        self.assertEqual(
+            records[0]["reason"],
+            "no_stage_vram_uploads_cover_uv_region",
+        )
+        self.assertEqual(
+            records[0]["raw_uvs"],
+            [[1, 2], [3, 4], [5, 6], [7, 8]],
+        )
+
     def test_pool_summary_is_metadata_only_until_a_polygon_matches(self):
         donor = make_split_vram_model("donor.HMD")
         resource = pool_resource_from_model(donor, "STAGE10/1001/1001_A.HMD")
