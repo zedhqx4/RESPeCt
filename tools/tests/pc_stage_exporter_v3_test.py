@@ -494,7 +494,7 @@ class GameTexturePoolTests(unittest.TestCase):
             ),
         )
         self.assertIsNotNone(polygon.material_index)
-        self.assertEqual(session.placeholder_count, 1)
+        self.assertEqual(session.placeholder_count, 0)
 
         with tempfile.TemporaryDirectory() as temp_dir:
             export_manifest = shared.export_room(
@@ -506,7 +506,7 @@ class GameTexturePoolTests(unittest.TestCase):
             )
             self.assertEqual(export_manifest["textures"]["exported_texture_files"], 1)
             self.assertEqual(len(pngs), 1)
-            self.assertEqual(pngs[0].read_bytes()[:8], b"\\x89PNG\\r\\n\\x1a\\n")
+            self.assertEqual(pngs[0].read_bytes()[:8], b"\x89PNG\r\n\x1a\n")
             self.assertEqual(
                 struct.unpack(">II", pngs[0].read_bytes()[16:24]),
                 (256, 256),
@@ -608,7 +608,7 @@ class GameTexturePoolTests(unittest.TestCase):
         self.assertEqual((first_entry.width, first_entry.h), (256, 256))
         # The first available upload is already inside the written atlas.
         first_word = first_entry.pixels_offset + 14 * 2
-        self.assertEqual(first_source.raw[first_word:first_word + 2], b"\\x11\\x11")
+        self.assertEqual(first_source.raw[first_word:first_word + 2], b"\x11\x11")
 
         added = pool.add_resources([later_room])
         self.assertEqual(added, [later_room])
