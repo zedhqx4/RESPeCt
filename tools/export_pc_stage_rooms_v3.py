@@ -612,10 +612,10 @@ def export_pc_room(
         mesh_models, local_texture_sources
     )
 
-    # Run the same local resolution order as V2 first:
-    # model HMD -> room TIM -> room HMD sidecars.
-    # Keep every successful local assignment intact. The stage-shared VRAM
-    # pool is strictly a fallback for polygons that remain unresolved.
+    # Run V2's local resolution order first and preserve it in the audit:
+    # model HMD -> room TIM -> room HMD sidecars. As V2 does, clear these
+    # temporary image-relative assignments before the atlas pass. The VRAM
+    # pool then processes EVERY textured polygon and builds its page atlas.
     legacy_unresolved = shared.resolve_room_textures(
         mesh_models, local_texture_sources
     )
@@ -633,7 +633,7 @@ def export_pc_room(
     for result in pool_audit["polygons"]:
         key = (result["model"], result["group_index"], result["polygon_index"])
         if key in audit_by_key:
-            audit_by_key[key]["stage_vram_fallback"] = result
+            audit_by_key[key]["stage_vram_atlas"] = result
 
     # V2 exports only the VRAM pages/CLUT atlases built by its pool.
     # Do not pass local image sources through as substitute materials.
@@ -774,7 +774,7 @@ def export_pc_room(
             **manifest["textures"],
             "local_resolved_polygon_count": global_texture_audit["summary"]["existing_scoped_resolved"],
             "local_unresolved_polygon_count": len(legacy_unresolved),
-            "stage_vram_fallback_resolved_polygon_count": pool_audit["summary"]["vram_atlas_resolved_polygons"],
+            "stage_vram_atlas_resolved_polygon_count": pool_audit["summary"]["vram_atlas_resolved_polygons"],
             "partial_atlas_polygon_count": pool_audit["summary"]["partial_atlas_polygons"],
             "unresolved_polygon_count": len(unresolved),
             "uv_preserved_polygon_count": pool_audit["summary"]["uv_preserved_polygons"],
