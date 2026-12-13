@@ -566,7 +566,7 @@ def export_pc_room(
             "file": "texture_resolution_audit.json",
             "policy": global_texture_audit["policy"],
             "summary": global_texture_audit["summary"],
-            "game_wide_lazy_pool": pool_audit["summary"],
+            "stage_shared_vram_pool": pool_audit["summary"],
         },
         "source_version": "PC loose files",
         "source_root": str(input_root.resolve()),
@@ -604,8 +604,8 @@ def export_pc_room(
         ],
         "pc_hmd_inventory": hmd_inventory,
         "pc_room_resources": room_resource_inventory,
-        "game_texture_pool": texture_pool.summary(),
-        "game_texture_pool_usage": {
+        "stage_texture_pool": texture_pool.summary(),
+        "stage_texture_pool_usage": {
             "selected_resources": sorted(pool_session.selected_resources),
             "diagnostic_placeholder_count": pool_session.placeholder_count,
         },
@@ -618,7 +618,7 @@ def export_pc_room(
             for source in all_texture_sources
             if source.filename in used_owners
         ],
-        "game_pool_sources_used": [
+        "stage_pool_sources_used": [
             {
                 "resource_id": resource.resource_id,
                 "source": resource.relative_path,
@@ -637,7 +637,7 @@ def export_pc_room(
             "diagnostic_placeholder_count": pool_session.placeholder_count,
         },
     })
-    global_texture_audit["game_wide_lazy_pool"] = pool_audit
+    global_texture_audit["stage_shared_vram_pool"] = pool_audit
     # Stream JSON chunks instead of building a second, enormous string in
     # memory. The pool audit also caps per-polygon candidate samples.
     with (room_output / "texture_resolution_audit.json").open(
@@ -723,7 +723,7 @@ def main(argv: Optional[list[str]] = None) -> int:
     )
     parser.add_argument(
         "--resource-root", type=Path, default=None,
-        help="Whole-game resource root for the lazy texture pool (default: PCDELETE when stage_root is PSX_DATA/stage)",
+        help="Path root containing the stage tree (default: PCDELETE); texture scans remain isolated to each STAGExx directory",
     )
     parser.add_argument("--rotation-x", type=int, default=180)
     parser.add_argument(
@@ -745,24 +745,37 @@ def main(argv: Optional[list[str]] = None) -> int:
         )
         args.output.mkdir(parents=True, exist_ok=True)
 
-        # Index all game resources once. The index stores metadata only;
-        # payloads are loaded lazily when a polygon has a possible match.
-        print(f"[PC-V3] Indexing game texture resources under {resource_root}...")
-        game_texture_pool = texture_pool_v3.GameTexturePool.build(resource_root)
-        pool_summary = game_texture_pool.summary()
-        print(
-            f"[PC-V3] Indexed {pool_summary['resource_bank_count']} texture bank(s) "
-            f"from {pool_summary['scanned_file_count']} file(s); "
-            f"{pool_summary['image_record_count']} image record(s)"
-        )
-
+        # Each STAGExx owns one shared VRAM context. Index that stage once,
+        # then reuse its pool for every room discovered beneath that stage.
+        stage_texture_pools = {}
+        stage_pool_summaries = {}
         reports = []
         failures = []
         for stage_dir, room_dir in rooms:
+            stage_key = stage_dir.resolve()
+            if stage_key not in stage_texture_pools:
+                print(
+                    f"[PC-V3] Indexing shared VRAM for {stage_dir.name} "
+                    f"under {stage_dir}..."
+                )
+                pool = texture_pool_v3.GameTexturePool.build(
+                    resource_root, scan_root=stage_dir
+                )
+                stage_texture_pools[stage_key] = pool
+                stage_pool_summaries[stage_dir.name] = pool.summary()
+                summary = pool.summary()
+                print(
+                    f"[PC-V3] {stage_dir.name}: "
+                    f"{summary['resource_bank_count']} texture bank(s) from "
+                    f"{summary['scanned_file_count']} file(s); "
+                    f"{summary['image_record_count']} image record(s)"
+                )
+
             try:
                 reports.append(export_pc_room(
                     root, stage_dir, room_dir, args.output,
-                    game_texture_pool, args.rotation_x, args.face_direction,
+                    stage_texture_pools[stage_key],
+                    args.rotation_x, args.face_direction,
                 ))
             except (OSError, ValueError, struct.error) as exc:
                 failures.append({
@@ -778,7 +791,11 @@ def main(argv: Optional[list[str]] = None) -> int:
             "source_root": str(root),
             "rooms_discovered": len(rooms),
             "rooms_exported": len(reports),
-            "game_texture_pool": pool_summary,
+            "texture_pool_policy": (
+                "one shared VRAM context per STAGExx; resources from different "
+                "stages are never mixed automatically"
+            ),
+            "stage_texture_pools": stage_pool_summaries,
             "failures": failures,
         }
         (args.output / "pc_stage_scan_report.json").write_text(
