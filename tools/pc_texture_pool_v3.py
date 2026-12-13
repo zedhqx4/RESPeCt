@@ -581,7 +581,6 @@ class GameTexturePool:
 
                     atlas_key = (page_x, page_y, depth, palette_x, palette_y)
                     atlas_id = (
-                        f"TPAGE_{polygon.tpage:04X}_"
                         f"PAGE_{page_x:03d}_{page_y:03d}_D{depth}_"
                         f"CLUT_{palette_x:03d}_{palette_y:03d}"
                     )
