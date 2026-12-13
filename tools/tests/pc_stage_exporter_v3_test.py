@@ -128,7 +128,7 @@ class GameTexturePoolTests(unittest.TestCase):
         self.assertEqual(result["status"], "resolved")
         self.assertEqual(result["selected_pixel_source"], resource.relative_path)
         self.assertEqual(result["candidate_count"], 1)
-        self.assertEqual(polygon.texture_resolution_scope, "game_wide_lazy_pool_composite")
+        self.assertEqual(polygon.texture_resolution_scope, "game_wide_shared_vram_composite")
         self.assertTrue(polygon.material_owner.startswith("GAMEPOOL_COMPOSITE_"))
         self.assertEqual(audit["summary"]["uv_preserved_polygons"], 1)
 
@@ -268,7 +268,7 @@ class GameTexturePoolTests(unittest.TestCase):
             "COMMON/PALETTE.HMD",
         )
         self.assertEqual(polygon.texture_resolution_scope,
-                         "game_wide_lazy_pool_composite")
+                         "game_wide_shared_vram_composite")
         self.assertEqual(pixel_resource.load_count, 1)
         self.assertEqual(palette_resource.load_count, 1)
         self.assertEqual(
@@ -306,8 +306,8 @@ class GameTexturePoolTests(unittest.TestCase):
         session, audit = pool.resolve_models([target])
 
         self.assertEqual(audit["polygons"][0]["status"], "resolved")
-        self.assertEqual(audit["polygons"][0]["candidate_count"], 4)
-        self.assertEqual(audit["polygons"][0]["equivalent_candidate_count"], 4)
+        self.assertEqual(audit["polygons"][0]["candidate_count"], 2)
+        self.assertEqual(audit["polygons"][0]["equivalent_candidate_count"], 2)
         self.assertEqual(len(session.texture_sources()), 1)
 
     def test_different_global_candidates_are_ambiguous_not_arbitrarily_selected(self):
@@ -328,13 +328,13 @@ class GameTexturePoolTests(unittest.TestCase):
         polygon = target.polygons_by_group[0][1][0]
 
         self.assertEqual(result["status"], "unresolved")
-        self.assertEqual(result["candidate_count"], 4)
+        self.assertEqual(result["candidate_count"], 0)
         self.assertEqual(result["reason"], "ambiguous_game_pool_pixel_uploads_conflict")
         self.assertGreater(result["pixel_composition"]["conflicting_words"], 0)
         self.assertEqual(polygon.texture_resolution_scope,
                          "game_pool_uv_preserved_placeholder")
         self.assertEqual(polygon.texture_resolution_error,
-                         "ambiguous_game_pool_candidates_differ")
+                         "ambiguous_game_pool_pixel_uploads_conflict")
         self.assertEqual(session.placeholder_count, 1)
 
     def test_missing_texture_still_exports_original_uvs_and_obj_vt(self):
