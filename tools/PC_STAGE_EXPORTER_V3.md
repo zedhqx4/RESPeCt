@@ -18,6 +18,17 @@ To use a different path root containing the stage tree, pass `--resource-root` e
 py tools\export_pc_stage_rooms_v3.py "H:\Games\Resident Evil Survivor\PCDELETE\PSX_DATA\stage" --resource-root "H:\Games\Resident Evil Survivor\PCDELETE\PSX_DATA" --output "H:\Games\Resident Evil Survivor\extract\stage_export_pc_v3"
 ```
 
+## Resolution order: V2 local first, shared VRAM second
+
+V3 first runs the same local resolver used by V2, without resetting or replacing its assignments. The local order is:
+1. Images embedded in the geometry HMD itself.
+2. TIM images discovered in files in that room.
+3. HMD-image sidecars in that room.
+
+Only polygons that remain unresolved after those local tiers are passed to the stage-shared VRAM fallback. A local material keeps its original owner, image index, palette row and image-relative UV mapping. The fallback never re-evaluates or overwrites it. For fallback-resolved polygons, the stage pool supplies the synthesized VRAM page and CLUT.
+
+Both local resource sources and synthesized fallback textures are passed to the OBJ/MTL writer so neither class of material loses its source pixels.
+
 ## Texture architecture: one shared VRAM pool per stage
 
 Textures are **not exclusive to the HMD or room whose geometry references them**. Each `STAGExx` pool indexes texture-bearing resources across that stage's directory, including HMD image primitives and TIM data embedded in supported containers such as BIN/DAT/PAK and extensionless files.
@@ -34,7 +45,7 @@ The default path root is `PCDELETE`, but each scan is restricted to one director
 
 Pixel data and palette data are indexed independently. Pixel data may be assembled from several resource files within the same stage, while the exact CLUT may come from another file in that same stage. V3 preserves the upload order of image records within each source file. When two different files overlap the same requested VRAM words, identical bytes are safe to merge; differing bytes are reported as a conflict because the runtime load order is not encoded in the extracted metadata. Palette candidates are then compared by their actual CLUT bytes. Every contributing pixel source and the selected palette source are recorded in the audit and material provenance.
 
-For each textured polygon:
+For each polygon that the local V2 resolver did not resolve:
 1. Preserve its original UV coordinates.
 2. Decode TPAGE and CLUT.
 3. Find every pixel upload intersecting the polygon's UV word bounds, within the current `STAGExx` directory.
@@ -48,7 +59,7 @@ A texture resource may therefore be reused by different HMDs and rooms within th
 
 ## UV preservation
 
-Original UVs are never discarded just because a texture lookup failed. V3 writes normalized coordinates in the 256×256 UV address space:
+Original UVs are never discarded just because a texture lookup failed. Locally resolved polygons keep the image-relative UV mapping produced by V2. Only the VRAM fallback path uses normalized coordinates in the 256×256 UV address space:
 - `u = U / 256`
 - `v = 1 - V / 256`
 
@@ -67,7 +78,7 @@ The audit records both raw UVs and exported normalized UVs for every textured po
 - Only selected page/CLUT variants and diagnostic placeholders are written as PNGs.
 - Original source payloads are loaded only for viable candidates and reused through a bounded 64 MiB LRU cache; all other payloads are discarded after metadata indexing.
 - HMD geometry remains in its own room and HMD OBJ object; the shared stage pool supplies texture data only.
-- The existing per-image resolver remains in the audit as a legacy comparison, not as the production assignment policy.
+- The V2 local resolver is the first production pass. The stage-shared pool is a fallback-only pass for unresolved polygons.
 
 ## Reports
 
@@ -83,7 +94,7 @@ Each room contains:
 - raw room HMDs and all other room resources;
 - `manifest.json` and `texture_resolution_audit.json`.
 
-The room audit's `stage_shared_vram_pool` section reports, per polygon:
+The room audit records the V2 local result separately. The `stage_shared_vram_pool` section then marks locally resolved polygons as `local_resolved` and reports VRAM fallback candidates only for the unresolved remainder:
 - raw and normalized UVs;
 - TPAGE, CLUT and requested VRAM region;
 - contributing pixel uploads from rooms in the same stage and their coverage;
@@ -97,4 +108,4 @@ The room audit's `stage_shared_vram_pool` section reports, per polygon:
 py tools\tests\pc_stage_exporter_v3_test.py
 ```
 
-Synthetic tests cover cross-room same-stage resource lookup, reconstruction from multiple image blocks in one resource, pixel data and CLUT data coming from different resources, bounded lazy payload reuse, equivalent candidates, conflicting candidates, diagnostic UV preservation in OBJ and the legacy resolver audit.
+Synthetic tests cover V2 local-first preservation, stage VRAM fallback for unresolved polygons, cross-room same-stage resource lookup, reconstruction from multiple image blocks in one resource, pixel data and CLUT data coming from different resources, bounded lazy payload reuse, equivalent candidates, conflicting candidates, and diagnostic UV preservation in OBJ.
