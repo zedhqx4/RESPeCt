@@ -527,6 +527,40 @@ class GameTexturePool:
                         continue
 
                     page_x, page_y, depth = shared.decode_tpage(polygon.tpage)
+                    if (
+                        polygon.material_index is not None and
+                        polygon.texture_resolution_error is None
+                    ):
+                        # Preserve successful assignments made by V2's local
+                        # resolver. The shared VRAM pool is fallback-only.
+                        result = {
+                            "model": model.filename,
+                            "group_index": group_index,
+                            "group_kind": group.kind,
+                            "polygon_index": polygon_index,
+                            "clut_raw": f"0x{polygon.clut:04X}",
+                            "tpage_raw": f"0x{polygon.tpage:04X}",
+                            "raw_uvs": [list(uv) for uv in polygon.uvs],
+                            "normalized_uvs": [
+                                list(uv) for uv in polygon.normalized_uvs
+                            ],
+                            "uv_preserved": True,
+                            "status": "local_resolved",
+                            "resolution_scope": polygon.texture_resolution_scope,
+                            "selected_source": polygon.material_owner,
+                            "selected_image_index": polygon.material_index,
+                            "candidate_count": 0,
+                            "candidates": [],
+                            "reason": "resolved_by_local_stage_resolver",
+                        }
+                        status_counts["local_resolved"] = (
+                            status_counts.get("local_resolved", 0) + 1
+                        )
+                        model_resolved += 1
+                        polygon_reports.append(result)
+                        continue
+
+                    page_x, page_y, depth = shared.decode_tpage(polygon.tpage)
                     palette_x, palette_y = shared.decode_clut_xy(polygon.clut)
                     bpp_by_depth = {0: 4, 1: 8, 2: 16}
                     ppw_by_depth = {0: 4, 1: 2, 2: 1}
@@ -847,6 +881,13 @@ class GameTexturePool:
             model_reports.append({
                 "model": model.filename,
                 "resolved_polygons": model_resolved,
+                "locally_resolved_polygons": sum(
+                    1 for _group, polygons in model.polygons_by_group
+                    for polygon in polygons
+                    if getattr(polygon, "textured", True) and
+                       polygon.material_index is not None and
+                       polygon.texture_resolution_scope is not None
+                ),
                 "unresolved_polygons": model_unresolved,
             })
 
@@ -869,7 +910,12 @@ class GameTexturePool:
                 "texture_pool_resource_count": len(self.resources),
                 "texture_pool_image_count": sum(len(r.images) for r in self.resources),
                 "polygon_status_counts": status_counts,
-                "resolved_polygons": status_counts.get("resolved", 0),
+                "resolved_polygons": (
+                    status_counts.get("resolved", 0) +
+                    status_counts.get("local_resolved", 0)
+                ),
+                "locally_resolved_polygons": status_counts.get("local_resolved", 0),
+                "vram_fallback_resolved_polygons": status_counts.get("resolved", 0),
                 "unresolved_polygons": status_counts.get("unresolved", 0),
                 "uv_preserved_polygons": len(polygon_reports),
                 "selected_texture_resource_count": len(session.selected_resources),
