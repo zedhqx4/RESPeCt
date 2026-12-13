@@ -130,8 +130,16 @@ def attach_donor_sources(
 
 def make_donor_aware_resolver(
     donor_sources: list[shared.TextureSource],
+    base_resolver=None,
 ):
-    """Try all 1002-local tiers first; consult donor rooms only as fallback."""
+    """Try all 1002-local tiers first; consult donor rooms only as fallback.
+
+    Capture the unwrapped resolver before installing this function as a
+    temporary replacement. Looking it up through the module at call time
+    would resolve to this wrapper itself and recurse indefinitely.
+    """
+    base_resolver = base_resolver or no_atlas.resolve_room_textures_no_atlas
+
     def resolve(models, texture_sources=None, fallback_texture_sources=None):
         room_sources = texture_sources if texture_sources is not None else []
 
@@ -148,7 +156,7 @@ def make_donor_aware_resolver(
                 fallback_sources.append(source)
                 fallback_keys.add(key)
 
-        unresolved = no_atlas.resolve_room_textures_no_atlas(
+        unresolved = base_resolver(
             models, room_sources, fallback_sources
         )
 
@@ -240,7 +248,7 @@ def export_room_1002(
 
     original_resolver = no_atlas.resolve_room_textures_no_atlas
     no_atlas.resolve_room_textures_no_atlas = make_donor_aware_resolver(
-        donor_sources
+        donor_sources, base_resolver=original_resolver
     )
     try:
         manifest = no_atlas.export_pc_room_no_atlas(
