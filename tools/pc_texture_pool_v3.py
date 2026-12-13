@@ -575,6 +575,11 @@ class GameTexturePool:
                                 > combination_limit
                             ),
                         }
+                        # Keep the audit bounded. The full candidate set is
+                        # used for equivalence/ambiguity decisions above, but
+                        # serializing every candidate for every polygon can
+                        # create multi-gigabyte JSON reports on a full game scan.
+                        audit_candidate_limit = 8
                         result["candidates"] = [
                             {
                                 "pixel_source": pixel_resource.relative_path,
@@ -591,10 +596,17 @@ class GameTexturePool:
                                 "coverage": coverage,
                             }
                             for pixel_resource, palette_resource, built, coverage
-                            in candidates
+                            in candidates[:audit_candidate_limit]
                         ]
+                        result["candidates_omitted"] = max(
+                            0, len(candidates) - audit_candidate_limit
+                        )
                         if candidate_errors:
-                            result["candidate_errors"] = candidate_errors
+                            result["candidate_error_count"] = len(candidate_errors)
+                            result["candidate_errors"] = candidate_errors[:audit_candidate_limit]
+                            result["candidate_errors_omitted"] = max(
+                                0, len(candidate_errors) - audit_candidate_limit
+                            )
 
                         fingerprints = {
                             built.fingerprint
