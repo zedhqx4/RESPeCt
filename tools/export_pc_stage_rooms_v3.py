@@ -356,6 +356,108 @@ def recover_room(catalog: TextureCatalog, state: dict, output_root: Path,
     return event
 
 
+def write_v2_unresolved_reports(output_root: Path, pending_rooms: dict[str, dict]) -> dict:
+    """Write compact, human-readable records of the V2 first-pass failures."""
+    ordered = sorted(pending_rooms.items())
+    room_lines = [
+        "V2 FIRST-PASS UNRESOLVED ROOMS",
+        "==============================",
+        f"Rooms requiring second-pass recovery: {len(ordered)}",
+        "",
+    ]
+    polygon_rows = []
+    total = 0
+    for room_key, state in ordered:
+        room_lines.append(f"{room_key}: {len(state['pending'])} unresolved textured polygon(s)")
+        for record in state["pending"]:
+            total += 1
+            polygon_rows.append({
+                "stage": state["stage"],
+                "room": state["room"],
+                "model": record["model"],
+                "group_index": record["group_index"],
+                "group_kind": record["group_kind"],
+                "polygon_index": record["polygon_index"],
+                "reason": record.get("reason"),
+                "clut_raw": record.get("clut_raw"),
+                "clut_xy": json.dumps(record.get("clut_xy")),
+                "tpage_raw": record.get("tpage_raw"),
+                "tpage_decoded": json.dumps(record.get("tpage_decoded")),
+                "raw_uvs": json.dumps(record.get("raw_uvs")),
+                "page_normalized_uvs": json.dumps(record.get("page_normalized_uvs")),
+            })
+    room_lines.extend(["", f"Total unresolved textured polygons: {total}", ""])
+    (output_root / "V2_UNRESOLVED_ROOMS.txt").write_text(
+        "\n".join(room_lines), encoding="utf-8"
+    )
+    csv_path = output_root / "V2_UNRESOLVED_POLYGONS.csv"
+    fields = [
+        "stage", "room", "model", "group_index", "group_kind", "polygon_index",
+        "reason", "clut_raw", "clut_xy", "tpage_raw", "tpage_decoded",
+        "raw_uvs", "page_normalized_uvs",
+    ]
+    with csv_path.open("w", newline="", encoding="utf-8-sig") as stream:
+        writer = csv.DictWriter(stream, fieldnames=fields)
+        writer.writeheader()
+        writer.writerows(polygon_rows)
+    return {"rooms": len(ordered), "polygons": total, "csv": csv_path.name}
+
+
+def reconstruct_external_vram_catalog(
+    catalog: TextureCatalog, pending_rooms: dict[str, dict], output_root: Path
+) -> list[dict]:
+    """Rebuild original external upload banks after the full V2 inventory exists."""
+    pending_models = [
+        model
+        for state in pending_rooms.values()
+        for model in state["models"]
+    ]
+    bank_reports = []
+    for bank in catalog.external_upload_banks():
+        raw_path = output_root / bank["archive_path"]
+        report = {
+            "source_stage": bank["stage"],
+            "source_room": bank["room"],
+            "source_file": bank["source_file"],
+            "source_kind": bank["source_kind"],
+            "owner": bank["owner"],
+        }
+        try:
+            raw = raw_path.read_bytes()
+            if bank["source_kind"] == "TIM":
+                images = shared.parse_tim_container(raw, scan_fallback=True)
+            elif bank["source_kind"] == "HMD images":
+                images = shared.parse_hmd_images(raw)
+            else:
+                images = []
+
+            atlases, audit = reconstruct_external_vram_bank(
+                bank["owner"], raw, images, pending_models
+            )
+            pages_registered = 0
+            for atlas in atlases:
+                pages_registered += catalog.register_reconstructed_atlas(
+                    bank, atlas, images, audit
+                )
+            report.update({
+                "upload_image_count": len(images),
+                "atlas_page_count": pages_registered,
+                "vram_reconstruction": (
+                    audit.get("models", [{}])[0]
+                    if audit.get("models") else audit
+                ),
+            })
+        except (OSError, ValueError, struct.error, KeyError) as exc:
+            report["error"] = str(exc)
+            report["atlas_page_count"] = 0
+        bank_reports.append(report)
+
+    (output_root / "V3_EXTERNAL_VRAM_BANKS.json").write_text(
+        json.dumps(bank_reports, indent=2), encoding="utf-8"
+    )
+    return bank_reports
+
+
 def main(argv: Optional[list[str]] = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("stage_root", type=Path, help="PC loose asset root")
@@ -388,12 +490,12 @@ def main(argv: Optional[list[str]] = None) -> int:
             raise ValueError(f"Refusing to reuse an existing texture catalog: {catalog_path}")
         catalog = TextureCatalog(catalog_path, args.output)
         pending_rooms: dict[str, dict] = {}
-        reports: dict[str, dict] = {}
         failures = []
-        retry_events = []
         rooms_exported = 0
         stage_counts = {}
 
+        # PASS 1: execute the unchanged V2 exporter for every discovered room.
+        # There is deliberately no retry/recovery call inside this loop.
         for room_order, (stage_dir, room_dir) in enumerate(rooms):
             stage_match = STAGE_RE.fullmatch(stage_dir.name)
             if not stage_match:
@@ -401,7 +503,7 @@ def main(argv: Optional[list[str]] = None) -> int:
             stage = stage_match.group(1).upper()
             room = room_dir.name.upper()
             room_key = f"STAGE{stage}/{room}"
-            print(f"[PC-V3] Running the original V2 exporter: {room_key}")
+            print(f"[PC-V3] V2 first pass: {room_key}")
             try:
                 manifest, captured = export_v2_with_capture(
                     root, stage_dir, room_dir, args.output,
@@ -421,60 +523,85 @@ def main(argv: Optional[list[str]] = None) -> int:
                     owner_to_file, archive_by_file, vram_audit,
                     (Path(f"STAGE{stage}") / room / "manifest.json").as_posix(),
                 )
+                pending = unresolved_polygon_records(models)
                 state = {
                     "stage": stage,
                     "room": room,
                     "manifest": manifest,
                     "models": models,
                     "polygon_sequence": polygon_sequence,
-                    "pending": unresolved_polygon_records(models),
+                    "pending": pending,
                     "recovered": [],
                     "history": [{
                         "scope": "v2_first_pass",
-                        "pending_before_recovery": len(unresolved_polygon_records(models)),
+                        "pending_before_recovery": len(pending),
                         "texture_records_registered": len(registered),
                         "v2_texture_sources": [
-                            {"owner": source.filename, "kind": source.kind,
-                             "images": len(source.images)}
+                            {
+                                "owner": source.filename,
+                                "kind": source.kind,
+                                "images": len(source.images),
+                            }
                             for source in texture_sources
                         ],
                     }],
                 }
-                reports[room_key] = manifest
                 stage_counts[stage] = stage_counts.get(stage, 0) + 1
-                if state["pending"]:
+                if pending:
                     pending_rooms[room_key] = state
-                persist_room_manifest(
-                    room_output, manifest, state["pending"], state["recovered"],
-                    state["history"], None if not state["pending"] else "waiting_for_previous_or_later_textures",
-                )
-
-                # Only unresolved polygons are tested. All successful V2
-                # material assignments remain unchanged.
-                for pending_key, pending_state in list(pending_rooms.items()):
-                    if pending_state["stage"] != stage:
-                        continue
-                    event = recover_room(
-                        catalog, pending_state, args.output, stage, args.face_direction
-                    )
-                    retry_events.append({"pending_room": pending_key, "triggered_after_room": room_key, **event})
-                    reports[pending_key] = pending_state["manifest"]
-                    if not pending_state["pending"]:
-                        pending_rooms.pop(pending_key, None)
-                        print(f"[PC-V3-RESOLVED] {pending_key}: all original unresolved polygons recovered")
             except (OSError, ValueError, struct.error, KeyError, RuntimeError) as exc:
-                failures.append({"stage": f"STAGE{stage}", "room": room, "error": str(exc)})
+                failures.append({
+                    "stage": f"STAGE{stage}", "room": room, "pass": "v2_first_pass",
+                    "error": str(exc),
+                })
                 print(f"[PC-V3-SKIP] {room_key}: {exc}", file=sys.stderr)
 
-        # Final global sweep, after every stage and room has contributed its
-        # V2 atlases and loose source images to the disk catalog.
-        final_events = []
+        # The entire V2 first pass is now complete. Create the compact unresolved
+        # list before any recovery changes are considered.
+        unresolved_report = write_v2_unresolved_reports(args.output, pending_rooms)
+
+        # Every recovery workspace is a copy. V2 OBJ/MTL/PNG/manifest files
+        # remain at their original paths and are never patched by this branch.
+        for pending_key, pending_state in pending_rooms.items():
+            room_output = args.output / f"STAGE{pending_state['stage']}" / pending_state["room"]
+            try:
+                recovery_root, uv_summary = prepare_recovery_copy(
+                    room_output,
+                    pending_state["manifest"],
+                    pending_state["models"],
+                    pending_state["polygon_sequence"],
+                    args.face_direction,
+                )
+                pending_state["recovery_root"] = recovery_root
+                pending_state["history"].append({
+                    "scope": "v3_recovery_copy",
+                    **uv_summary,
+                })
+            except (OSError, ValueError, KeyError, RuntimeError) as exc:
+                pending_state["recovery_setup_error"] = str(exc)
+                failures.append({
+                    "stage": f"STAGE{pending_state['stage']}",
+                    "room": pending_state["room"],
+                    "pass": "prepare_recovery_copy",
+                    "error": str(exc),
+                })
+
+        # Build VRAM pages from each complete external upload bank only after
+        # every V2 room and every resource inventory has been registered.
+        external_vram_reports = reconstruct_external_vram_catalog(
+            catalog, pending_rooms, args.output
+        )
+
+        # PASS 2: visit only rooms/polygons unresolved by V2; all banks are now
+        # available globally. No V2-resolved polygon enters this loop.
+        second_pass_events = []
         for pending_key, pending_state in list(pending_rooms.items()):
+            if not pending_state.get("recovery_root"):
+                continue
             event = recover_room(
                 catalog, pending_state, args.output, None, args.face_direction
             )
-            final_events.append({"pending_room": pending_key, **event})
-            reports[pending_key] = pending_state["manifest"]
+            second_pass_events.append({"pending_room": pending_key, **event})
             if not pending_state["pending"]:
                 pending_rooms.pop(pending_key, None)
 
@@ -484,6 +611,7 @@ def main(argv: Optional[list[str]] = None) -> int:
                 "room": state["room"],
                 "pending_polygon_count": len(state["pending"]),
                 "pending_polygons": state["pending"],
+                "recovery_setup_error": state.get("recovery_setup_error"),
                 "history": state["history"],
             }
             for _key, state in sorted(pending_rooms.items())
@@ -496,22 +624,48 @@ def main(argv: Optional[list[str]] = None) -> int:
             "rooms_exported": rooms_exported,
             "room_failures": failures,
             "first_pass": "exact_call_to_export_pc_stage_rooms_v2.export_pc_room",
-            "first_pass_output_names": "unchanged V2 OBJ, MTL, texture folder and tex_XX(_pal_YY).png naming",
-            "success_policy": "V2 assignments are immutable; only V2-unresolved textured polygons are recovered",
+            "first_pass_output_names": "unchanged V2 OBJ, MTL, textures, and manifest",
+            "pass_order": [
+                "complete_v2_first_pass_for_every_room",
+                "write_v2_unresolved_rooms_and_polygon_reports",
+                "preserve_unresolved_uvs_in_separate_recovery_obj_copies",
+                "reconstruct_each_external_TIM_or_HMD_image_upload_bank_as_VRAM",
+                "run_one_global_second_pass_for_v2_unresolved_polygons_only",
+            ],
+            "success_policy": (
+                "V2 outputs remain immutable; only V2-unresolved textured polygons "
+                "are eligible for second-pass recovery"
+            ),
+            "v2_unresolved_report": unresolved_report,
+            "external_vram_banks": external_vram_reports,
             "recovery_policy": {
                 "resolver": "pc_stage_shared.resolve_polygon_texture from the V2 branch",
-                "catalog": "all V2 reconstructed VRAM pages and every individual loose image entry",
-                "equivalence": "all matching candidates must render identical PNG bytes and produce identical normalized UV coordinates",
-                "loose_texture_policy": "an equivalent loose-image candidate is preferred and remains a loose texture, not converted into an atlas",
-                "final_global_sweep": "all rooms and all stages after first-pass export is complete",
+                "catalog": (
+                    "all V2 loose images, V2 HMD-derived pages, and reconstructed "
+                    "external TIM/HMD-image VRAM pages"
+                ),
+                "equivalence": (
+                    "geometrically matching candidates must render identical RGBA "
+                    "texels inside the polygon UV footprint"
+                ),
+                "loose_texture_policy": (
+                    "a verified original loose image stays loose; split upload regions "
+                    "are represented by a reconstructed TPAGE atlas"
+                ),
+                "uv_policy": (
+                    "unresolved recovery OBJ faces retain TPAGE-local vt coordinates; "
+                    "raw PS1 UVs are also recorded in V2_UNRESOLVED_POLYGONS.csv"
+                ),
+                "v2_output_policy": (
+                    "V2 OBJ, MTL, PNGs, and manifest are never patched by V3"
+                ),
             },
             "texture_catalog": {
                 **catalog_summary,
                 "database_tables": catalog_tables,
             },
             "stage_room_counts": stage_counts,
-            "incremental_recovery_events": retry_events,
-            "final_global_sweep_events": final_events,
+            "second_pass_events": second_pass_events,
             "pending_rooms": pending_report,
             "complete": (
                 not pending_report and not failures
@@ -522,13 +676,20 @@ def main(argv: Optional[list[str]] = None) -> int:
             json.dumps(report, indent=2), encoding="utf-8"
         )
         if failures:
-            print(f"[PC-V3-WARN] {len(failures)} room(s) failed; see pc_stage_scan_report.json", file=sys.stderr)
+            print(
+                f"[PC-V3-WARN] {len(failures)} failure(s); see pc_stage_scan_report.json",
+                file=sys.stderr,
+            )
         if pending_report:
             count = sum(item["pending_polygon_count"] for item in pending_report)
-            print(f"[PC-V3-INCOMPLETE] {count} polygon(s) remain unresolved after the global sweep", file=sys.stderr)
+            print(
+                f"[PC-V3-INCOMPLETE] {count} polygon(s) remain unresolved after pass 2",
+                file=sys.stderr,
+            )
         print(
-            f"[PC-V3] Exported {rooms_exported}/{len(rooms)} room(s); "
-            f"{catalog_summary['unresolved_polygons']} unresolved polygon(s); "
+            f"[PC-V3] V2 rooms: {rooms_exported}/{len(rooms)}; "
+            f"V2 pending rooms: {unresolved_report['rooms']}; "
+            f"V3 remaining polygons: {catalog_summary['unresolved_polygons']}; "
             f"catalog: {catalog_path}"
         )
         return 0 if (

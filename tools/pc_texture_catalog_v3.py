@@ -501,6 +501,137 @@ class TextureCatalog:
         sql += " ORDER BY rowid"
         return list(self.db.execute(sql, args))
 
+
+    def external_upload_banks(self) -> list[dict]:
+        """Return each original external TIM/HMD-image upload bank exactly once."""
+        rows = self.db.execute(
+            """SELECT DISTINCT stage,room,room_order,owner,source_kind,
+                              source_file,archive_path
+                 FROM texture_records
+                WHERE texture_kind='loose'
+                  AND source_kind IN ('TIM','HMD images')
+                ORDER BY room_order,source_file,source_kind,owner"""
+        )
+        return [dict(row) for row in rows]
+
+    def register_reconstructed_atlas(
+        self, bank: dict, source, upload_images: list, audit: dict
+    ) -> int:
+        """Persist a VRAM page rebuilt from one external source bank."""
+        stage, room = bank["stage"], bank["room"]
+        room_order = int(bank["room_order"])
+        owner = source.filename
+        model_report = (audit.get("models") or [{}])[0]
+        upload_order = [
+            {
+                "image_index": int(image.index),
+                "pixels": [int(image.x), int(image.y), int(image.w_words), int(image.h)],
+                "pixels_offset": int(image.pixels_offset),
+                "clut": ([int(image.clut_x), int(image.clut_y),
+                          int(image.clut_w), int(image.clut_h)] if image.has_clut else None),
+                "clut_offset": int(image.clut_offset) if image.has_clut else None,
+            }
+            for image in upload_images
+        ]
+        registered = 0
+
+        for entry in source.images:
+            page_size = int(entry.w_words) * int(entry.h) * 2
+            page = source.raw[entry.pixels_offset:entry.pixels_offset + page_size]
+            if len(page) != page_size:
+                raise ValueError(f"Truncated reconstructed VRAM page {owner}:{entry.index}")
+            palette_size = int(entry.clut_w) * int(entry.clut_h) * 2 if entry.has_clut else 0
+            palette = (
+                source.raw[entry.clut_offset:entry.clut_offset + palette_size]
+                if palette_size else b""
+            )
+            if len(palette) != palette_size:
+                raise ValueError(f"Truncated reconstructed VRAM CLUT {owner}:{entry.index}")
+            payload = page + palette
+            construction = {
+                "method": "V3.reconstruct_hmd_vram_pages_from_external_upload_bank",
+                "source_file": bank["source_file"],
+                "source_kind": bank["source_kind"],
+                "source_stage": stage,
+                "source_room": room,
+                "vram_bank_owner": bank["owner"],
+                "page": {
+                    "x_words": int(entry.x), "y": int(entry.y),
+                    "width_words": int(entry.w_words), "height": int(entry.h),
+                    "bpp": int(entry.bpp),
+                },
+                "clut": {
+                    "present": bool(entry.has_clut),
+                    "x": int(entry.clut_x), "y": int(entry.clut_y),
+                    "width": int(entry.clut_w), "height": int(entry.clut_h),
+                },
+                "upload_order": upload_order,
+                "image_upload_count": model_report.get("image_uploads"),
+                "clut_upload_count": model_report.get("clut_uploads"),
+                "overlap_word_writes": model_report.get("overlap_word_writes"),
+                "resolved_polygons": model_report.get("resolved_polygons"),
+            }
+            png_relative = (
+                Path(f"STAGE{stage}") / room /
+                v2_texture_relative_path(owner, int(entry.index), 0)
+            )
+            values = (
+                stage, room, room_order, "atlas", owner,
+                f"{bank['source_kind']} VRAM page", bank["source_file"],
+                bank["archive_path"], int(entry.index), int(entry.bpp),
+                int(entry.x), int(entry.y), int(entry.w_words), int(entry.h),
+                0, 1 if entry.has_clut else 0, int(entry.clut_x),
+                int(entry.clut_y), int(entry.clut_w), int(entry.clut_h),
+                page_size if entry.has_clut else 0, png_relative.as_posix(),
+                None, payload, json.dumps(construction),
+            )
+            self.db.execute(
+                """INSERT OR IGNORE INTO texture_records(
+                    stage,room,room_order,texture_kind,owner,source_kind,
+                    source_file,archive_path,image_index,bpp,x,y,w_words,height,
+                    pixels_offset,has_clut,clut_x,clut_y,clut_w,clut_h,
+                    clut_offset,png_path,png_sha256,payload,construction_json
+                ) VALUES(""" + ",".join("?" for _ in values) + ")",
+                values,
+            )
+            row = self.db.execute(
+                """SELECT id FROM texture_records
+                    WHERE stage=? AND room=? AND texture_kind='atlas'
+                      AND owner=? AND image_index=?""",
+                (stage, room, owner, int(entry.index)),
+            ).fetchone()
+            texture_id = int(row["id"])
+            self.db.execute("DELETE FROM atlas_uploads WHERE texture_id=?", (texture_id,))
+            for order, image in enumerate(upload_images):
+                self.db.execute(
+                    """INSERT INTO atlas_uploads(
+                        texture_id,source_hmd,upload_order,image_index,pixel_x,pixel_y,
+                        pixel_w_words,pixel_height,pixels_offset,has_clut,clut_x,clut_y,
+                        clut_w,clut_h,clut_offset
+                    ) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+                    (
+                        texture_id, bank["source_file"], order, int(image.index),
+                        int(image.x), int(image.y), int(image.w_words), int(image.h),
+                        int(image.pixels_offset), 1 if image.has_clut else 0,
+                        int(image.clut_x), int(image.clut_y), int(image.clut_w),
+                        int(image.clut_h), int(image.clut_offset),
+                    ),
+                )
+            registered += 1
+
+        self.db.execute(
+            "INSERT INTO catalog_events(stage,room,event,details_json) VALUES(?,?,?,?)",
+            (stage, room, "external_vram_bank_reconstructed", json.dumps({
+                "source_file": bank["source_file"],
+                "source_kind": bank["source_kind"],
+                "upload_image_count": len(upload_images),
+                "atlas_page_count": registered,
+                "audit": audit.get("models", [{}])[0] if audit.get("models") else audit,
+            })),
+        )
+        self.db.commit()
+        return registered
+
     def candidate_rows(self, stage: Optional[str] = None) -> list[sqlite3.Row]:
         sql = "SELECT * FROM texture_records"
         args: tuple = ()
@@ -537,38 +668,67 @@ class TextureCatalog:
             return png.read_bytes()
 
     def find_match(self, polygon, stage: Optional[str] = None) -> dict:
-        """Find all V2-resolver matches; reject any pixel/UV ambiguity."""
+        """Find exact V2-lookup matches without storing thousands of irrelevant misses."""
+        clut_x, clut_y = shared.decode_clut_xy(polygon.clut)
+        _page_x, _page_y, depth = shared.decode_tpage(polygon.tpage)
+        if depth not in (0, 1, 2):
+            return {
+                "status": "unresolved",
+                "reason": f"unsupported_texture_depth_{depth}",
+                "attempts": [],
+                "candidate_count_tested": 0,
+                "lookup_candidate_count": 0,
+            }
+
+        where = []
+        args = []
+        if stage is not None:
+            where.append("stage=?")
+            args.append(stage)
+        if depth in (0, 1):
+            where.extend([
+                "bpp=?",
+                "has_clut=1",
+                "clut_x=?",
+                "clut_y<=?",
+                "(clut_y + clut_h)>?",
+            ])
+            args.extend([4 if depth == 0 else 8, clut_x, clut_y, clut_y])
+        else:
+            where.extend(["bpp=16", "has_clut=0"])
+        sql = "SELECT * FROM texture_records WHERE " + " AND ".join(where)
+        sql += " ORDER BY room_order,id"
+        rows = list(self.db.execute(sql, tuple(args)))
+
         matches = []
         attempts = []
-        for row in self.candidate_rows(stage):
+        lookup_candidate_count = 0
+        for row in rows:
             entry = make_entry(row)
             try:
                 owner, image_index, palette_row, normalized_uvs = shared.resolve_polygon_texture(
                     polygon, [(row["owner"], entry)]
                 )
-            except ValueError as exc:
-                attempts.append({
-                    "texture_id": int(row["id"]),
-                    "owner": row["owner"],
-                    "kind": row["texture_kind"],
-                    "source_file": row["source_file"],
-                    "status": "does_not_match_v2_lookup",
-                    "reason": str(exc),
-                })
+            except ValueError:
+                # Non-matching records are intentionally not duplicated in the
+                # audit. The source inventory is already preserved in the catalog.
                 continue
+
+            lookup_candidate_count += 1
             try:
                 png_bytes = self._candidate_png(row, entry, palette_row)
-            except (OSError, ValueError, IndexError) as exc:
-                attempts.append({"texture_id": int(row["id"]), "owner": row["owner"],
-                                 "status": "candidate_payload_error", "error": str(exc)})
-                continue
-            try:
                 digest = polygon_pixel_signature(png_bytes, entry, polygon)
-            except ValueError as exc:
-                attempts.append({"texture_id": int(row["id"]), "owner": owner,
-                                 "kind": row["texture_kind"], "source_file": row["source_file"],
-                                 "status": "polygon_sample_error", "error": str(exc)})
+            except (OSError, ValueError, IndexError) as exc:
+                attempts.append({
+                    "texture_id": int(row["id"]),
+                    "owner": owner,
+                    "kind": row["texture_kind"],
+                    "source_file": row["source_file"],
+                    "status": "candidate_payload_error",
+                    "error": str(exc),
+                })
                 continue
+
             matches.append({
                 "row": row,
                 "entry": entry,
@@ -579,28 +739,59 @@ class TextureCatalog:
                 "png_bytes": png_bytes,
                 "fingerprint": digest,
             })
-            attempts.append({"texture_id": int(row["id"]), "owner": owner,
-                             "kind": row["texture_kind"], "source_file": row["source_file"],
-                             "status": "matched", "palette_row": palette_row,
-                             "polygon_pixel_fingerprint": digest,
-                             "normalized_uvs": [list(uv) for uv in normalized_uvs]})
+            attempts.append({
+                "texture_id": int(row["id"]),
+                "owner": owner,
+                "kind": row["texture_kind"],
+                "source_file": row["source_file"],
+                "status": "matched",
+                "palette_row": palette_row,
+                "polygon_pixel_fingerprint": digest,
+                "normalized_uvs": [list(uv) for uv in normalized_uvs],
+            })
 
+        audit_counts = {
+            "candidate_count_tested": len(rows),
+            "lookup_candidate_count": lookup_candidate_count,
+            "pixel_match_count": len(matches),
+        }
         if not matches:
-            return {"status": "unresolved", "reason": "no_v2_image_or_page_matches_tpage_clut_uv", "attempts": attempts}
+            reason = (
+                "candidate_payload_error"
+                if attempts else
+                "no_v2_image_or_page_matches_tpage_clut_uv"
+            )
+            return {
+                "status": "unresolved",
+                "reason": reason,
+                "attempts": attempts,
+                **audit_counts,
+            }
 
-        equivalence = {m["fingerprint"] for m in matches}
+        equivalence = {item["fingerprint"] for item in matches}
         if len(equivalence) != 1:
-            return {"status": "unresolved", "reason": "ambiguous_global_texture_candidates", "attempts": attempts}
+            return {
+                "status": "unresolved",
+                "reason": "ambiguous_global_texture_candidates",
+                "attempts": attempts,
+                **audit_counts,
+            }
 
-        # An actual loose image stays a loose image whenever it is an equivalent
-        # match; V3 never turns it into an atlas just because an atlas also fits.
+        # Preserve a genuine standalone texture when its sampled pixels are
+        # equivalent to a reconstructed VRAM page.
         chosen = sorted(matches, key=lambda item: (
             0 if item["row"]["texture_kind"] == "loose" else 1,
-            int(item["row"]["room_order"]), int(item["row"]["id"]),
+            int(item["row"]["room_order"]),
+            int(item["row"]["id"]),
         ))[0]
-        return {"status": "resolved", "match": chosen, "attempts": attempts,
-                "equivalent_candidate_count": len(matches),
-                "equivalence": "all decoded RGBA texels inside the polygon UV footprint match"}
+        return {
+            "status": "resolved",
+            "match": chosen,
+            "attempts": attempts,
+            "equivalent_candidate_count": len(matches),
+            "equivalence": "all decoded RGBA texels inside the polygon UV footprint match",
+            **audit_counts,
+        }
 
     def record_texture_export(self, texture_id: int, target_stage: str,
                               target_room: str, palette_row: int,
@@ -773,8 +964,14 @@ def append_v2_material(mtl_path: Path, owner: str, image_index: int,
     return name
 
 
-def materialize_v2_texture(catalog: TextureCatalog, match: dict,
-                           room_output: Path) -> tuple[Path, str]:
+def materialize_v2_texture(
+    catalog: TextureCatalog,
+    match: dict,
+    room_output: Path,
+    logical_room_root: Optional[Path] = None,
+    output_prefix: Path = Path(),
+) -> tuple[Path, str]:
+    """Materialize under the requested workspace while recording its real room path."""
     row = match["row"]
     owner = row["owner"]
     image_index = int(match["image_index"])
@@ -786,16 +983,20 @@ def materialize_v2_texture(catalog: TextureCatalog, match: dict,
     digest = hashlib.sha256(data).hexdigest()
     if destination.exists():
         if hashlib.sha256(destination.read_bytes()).hexdigest() != digest:
-            raise FileExistsError(f"Refusing to replace existing V2 texture path: {destination}")
+            raise FileExistsError(f"Refusing to replace existing recovery texture path: {destination}")
     else:
         with destination.open("xb") as stream:
             stream.write(data)
+
+    logical_root = logical_room_root or room_output
+    stage = logical_root.parent.name.removeprefix("STAGE")
+    room = logical_root.name
     catalog.record_texture_export(
-        int(row["id"]), room_output.parent.name.removeprefix("STAGE"),
-        room_output.name, palette_row, relative, data, "v3_unresolved_recovery",
+        int(row["id"]), stage, room, palette_row, output_prefix / relative,
+        data, "v3_unresolved_recovery",
     )
     material = append_v2_material(
-        room_output / "geometry" / f"Room_{room_output.name}.mtl",
+        room_output / "geometry" / f"Room_{room}.mtl",
         owner, image_index, palette_row, relative,
     )
-    return relative, material
+    return output_prefix / relative, material
