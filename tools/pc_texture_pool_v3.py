@@ -321,28 +321,67 @@ class GameTexturePool:
         self._index_resources()
 
     def _index_resources(self) -> None:
-        seen: dict[int, set[str]] = {4: set(), 8: set(), 16: set()}
         self._pixel_tile_size = 32
         self._pixel_tiles: dict[
             tuple[int, int], list[tuple[TexturePoolResource, PoolImage]]
         ] = {}
+        self._indexed_resource_ids: set[str] = set()
         for resource in self.resources:
-            for image in resource.images:
-                entry = image.entry
-                if entry.bpp in self._by_bpp:
-                    if resource.resource_id not in seen[entry.bpp]:
-                        self._by_bpp[entry.bpp].append(resource)
-                        seen[entry.bpp].add(resource.resource_id)
-                    first_tile = entry.y // self._pixel_tile_size
-                    last_tile = (entry.y + entry.h - 1) // self._pixel_tile_size
-                    for tile_y in range(first_tile, last_tile + 1):
-                        bucket = self._pixel_tiles.setdefault((entry.bpp, tile_y), [])
-                        bucket.append((resource, image))
-                if entry.has_clut:
-                    key = (entry.clut_x, entry.clut_w)
-                    bucket = self._clut_index.setdefault(key, [])
-                    if resource not in bucket:
-                        bucket.append(resource)
+            self._index_resource(resource)
+
+    def _index_resource(self, resource: TexturePoolResource) -> None:
+        """Add one resource's upload metadata to the active VRAM indexes."""
+        if resource.resource_id in self._indexed_resource_ids:
+            return
+        self._indexed_resource_ids.add(resource.resource_id)
+        indexed_bpp: set[int] = set()
+
+        for image in resource.images:
+            entry = image.entry
+            if entry.bpp in self._by_bpp:
+                if entry.bpp not in indexed_bpp:
+                    self._by_bpp[entry.bpp].append(resource)
+                    indexed_bpp.add(entry.bpp)
+                first_tile = entry.y // self._pixel_tile_size
+                last_tile = (entry.y + entry.h - 1) // self._pixel_tile_size
+                for tile_y in range(first_tile, last_tile + 1):
+                    bucket = self._pixel_tiles.setdefault((entry.bpp, tile_y), [])
+                    bucket.append((resource, image))
+
+            if entry.has_clut:
+                key = (entry.clut_x, entry.clut_w)
+                bucket = self._clut_index.setdefault(key, [])
+                if not any(
+                    existing.resource_id == resource.resource_id
+                    for existing in bucket
+                ):
+                    bucket.append(resource)
+
+    def add_resources(
+        self,
+        resources: list[TexturePoolResource],
+    ) -> list[TexturePoolResource]:
+        """Establish additional room uploads in this stage's active VRAM pool.
+
+        Resources are added only after their owning room has completed its
+        first export successfully. Existing indexes and the bounded payload
+        cache remain live, so pending rooms can be retried against the larger
+        cumulative VRAM state without rebuilding the whole stage index.
+        """
+        added = []
+        for resource in resources:
+            if resource.resource_id in self._indexed_resource_ids:
+                continue
+            self.resources.append(resource)
+            self._index_resource(resource)
+            added.append(resource)
+
+        if added:
+            self.resources.sort(key=lambda item: item.resource_id)
+            self.files_with_resources = len({
+                resource.relative_path for resource in self.resources
+            })
+        return added
 
     @classmethod
     def build(
