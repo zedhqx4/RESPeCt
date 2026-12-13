@@ -9,8 +9,10 @@ on:
       - tools/pc_stage_shared.py
       - tools/pc_vram_recovery_v3.py
       - tools/export_pc_stage_rooms_v3_no_atlas.py
+      - tools/export_pc_stage_room_1002.py
       - tools/tests/pc_stage_exporter_v2_test.py
       - tools/tests/pc_stage_exporter_v3_no_atlas_test.py
+      - tools/tests/pc_stage_room_1002_test.py
       - .github/workflows/pc-stage-exporter-v3-no-atlas-test.yml
   workflow_dispatch:
 
@@ -24,14 +26,18 @@ jobs:
         uses: actions/setup-python@v5
         with:
           python-version: "3.11"
-      - name: Compile V2 and no-atlas exporter
+      - name: Compile V2, no-atlas and room 1002 exporters
         run: |
           python -m py_compile tools/export_pc_stage_rooms_v2.py
           python -m py_compile tools/pc_stage_shared.py
           python -m py_compile tools/pc_vram_recovery_v3.py
           python -m py_compile tools/export_pc_stage_rooms_v3_no_atlas.py
+          python -m py_compile tools/export_pc_stage_room_1002.py
           python -m py_compile tools/tests/pc_stage_exporter_v3_no_atlas_test.py
+          python -m py_compile tools/tests/pc_stage_room_1002_test.py
       - name: Run unchanged V2 regression tests
         run: python tools/tests/pc_stage_exporter_v2_test.py
       - name: Run no-atlas UV repeat tests
         run: python tools/tests/pc_stage_exporter_v3_no_atlas_test.py
+      - name: Run room 1002 donor catalog tests
+        run: python tools/tests/pc_stage_room_1002_test.py
