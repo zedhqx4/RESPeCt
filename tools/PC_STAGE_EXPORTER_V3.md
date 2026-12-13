@@ -18,16 +18,16 @@ To use a different path root containing the stage tree, pass `--resource-root` e
 py tools\export_pc_stage_rooms_v3.py "H:\Games\Resident Evil Survivor\PCDELETE\PSX_DATA\stage" --resource-root "H:\Games\Resident Evil Survivor\PCDELETE\PSX_DATA" --output "H:\Games\Resident Evil Survivor\extract\stage_export_pc_v3"
 ```
 
-## Resolution order: V2 local first, shared VRAM second
+## Resolution and atlas export: same material pipeline as V2
 
-V3 first runs the same local resolver used by V2, without resetting or replacing its assignments. The local order is:
-1. Images embedded in the geometry HMD itself.
-2. TIM images discovered in files in that room.
-3. HMD-image sidecars in that room.
+V3 keeps V2's texture-export pipeline instead of treating a successful local image match as the final OBJ material:
 
-Only polygons that remain unresolved after those local tiers are passed to the stage-shared VRAM fallback. A local material keeps its original owner, image index, palette row and image-relative UV mapping. The fallback never re-evaluates or overwrites it. For fallback-resolved polygons, the stage pool supplies the synthesized VRAM page and CLUT.
+1. Run V2's local resolver in its original order and record its results in the audit: geometry HMD images, room TIM resources, then room HMD sidecars.
+2. Clear those temporary image-relative assignments, exactly as V2 does before its texture-pool pass.
+3. Run the stage VRAM pool over **every textured polygon**, including polygons that matched locally. The pool reconstructs the required VRAM page and CLUT and assigns the generated 256×256 page atlas as the final material.
+4. Pass only the synthesized VRAM page/CLUT textures from the pool to the OBJ/MTL writer. Local source images are not substituted for the V2-style atlas output.
 
-Both local resource sources and synthesized fallback textures are passed to the OBJ/MTL writer so neither class of material loses its source pixels.
+The local resolver's result remains available as diagnostic evidence in `existing_scoped_resolution`; it does not bypass atlas construction. If the pool cannot build a complete, unambiguous page and palette, the polygon remains pending with a diagnostic placeholder. The later-room backtracking pass retries that same atlas construction after more VRAM uploads have been established.
 
 ## Texture architecture: one shared VRAM pool per stage
 
@@ -45,7 +45,7 @@ The default path root is `PCDELETE`, but each scan is restricted to one director
 
 Pixel data and palette data are indexed independently. Pixel data may be assembled from several resource files within the same stage, while the exact CLUT may come from another file in that same stage. V3 preserves the upload order of image records within each source file. When two different files overlap the same requested VRAM words, identical bytes are safe to merge; differing bytes are reported as a conflict because the runtime load order is not encoded in the extracted metadata. Palette candidates are then compared by their actual CLUT bytes. Every contributing pixel source and the selected palette source are recorded in the audit and material provenance.
 
-For each polygon that the local V2 resolver did not resolve:
+For every textured polygon, just like V2's pool pass:
 1. Preserve its original UV coordinates.
 2. Decode TPAGE and CLUT.
 3. Find every pixel upload intersecting the polygon's UV word bounds, within the current `STAGExx` directory.
@@ -62,9 +62,9 @@ A texture resource may therefore be reused by different HMDs and rooms within th
 A full-stage run does not expose every room's texture banks to the first room immediately. It uses this sequence independently inside each `STAGExx`:
 
 1. Start with banks stored directly under the stage directory (stage-wide banks).
-2. Export the next room. Its V2 local resolution runs first; the active VRAM fallback can use only stage-wide banks and banks from rooms that completed before it.
+2. Export the next room. Its V2 local resolution is recorded for audit, then the VRAM atlas pool processes every textured polygon using stage-wide banks and banks from rooms that completed before it.
 3. If geometry parsing/export succeeds, admit that room's texture banks into the active stage VRAM pool. A room may still have unresolved texture polygons; those polygons are deferred rather than treated as a fatal geometry/export failure.
-4. Retry the pending list against the enlarged pool. This includes the room that just completed (now that its own banks are established) and any older rooms still pending. Only unresolved polygons are eligible for fallback; any local V2 material remains untouched.
+4. Retry the pending list against the enlarged pool. This includes the room that just completed (now that its own banks are established) and any older rooms still pending. Each retry rebuilds the VRAM page/CLUT atlas for the pending polygons.
 5. Keep a room pending if some polygons still fail. Every successfully exported room that adds new texture banks can trigger another retry.
 
 Each pending polygon is recorded by model/HMD, primitive-group index and kind, polygon index, TPAGE, CLUT, original UVs and unresolved reason. The room manifest retains the latest pending list and a retry history showing which later room contributed the new VRAM information, how many polygons were resolved, and how many remain.
@@ -74,7 +74,7 @@ The retry ceiling is **20 retries per pending room** by default. Override it wit
 A deliberate `--room XXXX` diagnostic is a special case: because no other rooms are being processed, that one room gets one pass against the complete stage index. It cannot perform sequential look-back. To test cross-room backtracking, run the stage without `--room` (or use `--stage XX` to limit the run to one stage while processing all its rooms).
 ## UV preservation
 
-Original UVs are never discarded just because a texture lookup failed. Locally resolved polygons keep the image-relative UV mapping produced by V2. Only the VRAM fallback path uses normalized coordinates in the 256×256 UV address space:
+Original UVs are never discarded just because a texture lookup failed. The local V2 result is diagnostic only; final OBJ materials use the VRAM page/CLUT atlas and normalized coordinates in the 256×256 UV address space:
 - `u = U / 256`
 - `v = 1 - V / 256`
 
@@ -93,7 +93,7 @@ The audit records both raw UVs and exported normalized UVs for every textured po
 - Only selected page/CLUT variants and diagnostic placeholders are written as PNGs.
 - Original source payloads are loaded only for viable candidates and reused through a bounded 64 MiB LRU cache; all other payloads are discarded after metadata indexing.
 - HMD geometry remains in its own room and HMD OBJ object; the shared stage pool supplies texture data only.
-- The V2 local resolver is the first production pass. The stage-shared pool is a fallback-only pass for unresolved polygons.
+- The V2 local resolver is recorded first as an audit baseline, then its assignments are cleared; the VRAM pool constructs final page/CLUT atlases for every textured polygon.
 
 ## Reports
 
@@ -110,7 +110,7 @@ Each room contains:
 - raw room HMDs and all other room resources;
 - `manifest.json` and `texture_resolution_audit.json`.
 
-The room audit records the V2 local result separately. The `stage_shared_vram_pool` section then marks locally resolved polygons as `local_resolved` and reports VRAM fallback candidates only for the unresolved remainder. Each room's `manifest.json` also contains `textures.pending_polygons` and a `texture_backtracking` retry ledger:
+The room audit records the V2 local result separately. The `stage_shared_vram_pool` section records the page/CLUT atlas resolution attempted for every textured polygon. Each room's `manifest.json` also contains `textures.pending_polygons` and a `texture_backtracking` retry ledger:
 - raw and normalized UVs;
 - TPAGE, CLUT and requested VRAM region;
 - contributing pixel uploads from rooms in the same stage and their coverage;
@@ -124,4 +124,4 @@ The room audit records the V2 local result separately. The `stage_shared_vram_po
 py tools\tests\pc_stage_exporter_v3_test.py
 ```
 
-Synthetic tests cover V2 local-first preservation, stage VRAM fallback for unresolved polygons, retrying a previously unresolved polygon after a later room contributes the missing uploads, stage/room resource partitioning, exact pending-polygon tracking, cross-room same-stage resource lookup, reconstruction from multiple image blocks in one resource, pixel data and CLUT data coming from different resources, bounded lazy payload reuse, equivalent candidates, conflicting candidates, and diagnostic UV preservation in OBJ.
+Synthetic tests cover the V2 local resolver as an audit baseline, clearing its temporary assignments before generating page/CLUT atlases for every polygon, retrying an unresolved atlas after a later room contributes the missing uploads, stage/room resource partitioning, exact pending-polygon tracking, cross-room same-stage resource lookup, reconstruction from multiple image blocks in one resource, pixel data and CLUT data coming from different resources, bounded lazy payload reuse, equivalent candidates, conflicting candidates, and diagnostic UV preservation in OBJ.
