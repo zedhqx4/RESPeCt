@@ -859,7 +859,8 @@ def write_mtl(path: Path, material_names: set[tuple[str, int]],
 
 def export_room(room: str, stage: str, models: list[HmdModel], output_root: Path,
                 rotation_x: int = 180, face_direction: str = "inward",
-                texture_sources: Optional[list[TextureSource]] = None) -> dict:
+                texture_sources: Optional[list[TextureSource]] = None,
+                emit_polygon_markers: bool = False) -> dict:
     if face_direction not in ("inward", "outward"):
         raise ValueError("face_direction must be 'inward' or 'outward'")
     inward = face_direction == "inward"
@@ -964,7 +965,7 @@ def export_room(room: str, stage: str, models: list[HmdModel], output_root: Path
     diagnostic_materials: OrderedDict[str, dict] = OrderedDict()
     needs_non_textured_material = False
 
-    for model in models:
+    for model_index, model in enumerate(models):
         model_name = Path(model.filename).stem
         textured_lines += [f"o {model_name}"]
         geometry_lines += [f"o {model_name}"]
@@ -987,7 +988,7 @@ def export_room(room: str, stage: str, models: list[HmdModel], output_root: Path
         textured_lines.append("")
         geometry_lines.append("")
 
-        for group, polygons in model.polygons_by_group:
+        for group_index, (group, polygons) in enumerate(model.polygons_by_group):
             by_material: OrderedDict[tuple, list[tuple[int, Polygon]]] = OrderedDict()
             for polygon_index, poly in enumerate(polygons):
                 owner = poly.material_owner or model.filename
@@ -1058,6 +1059,10 @@ def export_room(room: str, stage: str, models: list[HmdModel], output_root: Path
                             local_vt.append(vt_index)
                             vt_index += 1
                         total_uv += len(local_vt)
+                    if emit_polygon_markers:
+                        textured_lines.append(
+                            f"# RESPECT_POLYGON {model_index} {group_index} {_polygon_index}"
+                        )
                     if len(poly.vertex_indices) == 4:
                         total_quads += 1
                         tri_specs = quad_triangles(poly, inward)
