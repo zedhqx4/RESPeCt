@@ -27,26 +27,29 @@ was unresolved.
 
 ## Recovery order
 
-1. After V2 has completed and written a room, register every individual loose
-   image entry from its geometry HMDs and room TIM/HMD sidecar resources, plus
-   every reconstructed `VRAM page` source created by V2.
-2. Try only unresolved polygons against the accumulated texture catalog for
-   that stage. The matching test calls V2's own
-   `pc_stage_shared.resolve_polygon_texture()` for each individual image/page
-   record, so TPAGE, CLUT and the complete polygon UV coordinates must fit.
-3. Once all selected rooms/stages have completed their V2 first pass, make one
-   final pass for all remaining polygons against the entire catalog from all
-   processed stages.
-4. Compare decoded RGBA pixels only over the polygon's UV footprint. If all
-   matching candidates render the same texels for that face, select one. If
-   they disagree or cannot be proven equivalent, leave that polygon unresolved.
-5. When an equivalent loose image exists, keep it as a loose image. Do not
-   convert it to an atlas. A V2 atlas remains an atlas only when the selected
-   source is an atlas.
-6. Export any recovered image using V2's owner-derived texture folder, image
-   index filename, palette-row suffix and material name. Patch only the
-   unresolved face's material and UV records; keep successful V2 face/material
-   assignments intact.
+1. Complete the unchanged V2 export for every discovered room. No retry or
+   recovery runs inside the room-export loop.
+2. Write `V2_UNRESOLVED_ROOMS.txt` and
+   `V2_UNRESOLVED_POLYGONS.csv`. The latter records raw PS1 UV bytes, page-
+   normalized UVs, CLUT, TPAGE, model and polygon identity.
+3. Create a separate `v3_recovery/` workspace only for rooms with unresolved
+   textured polygons. The original V2 OBJ, MTL, PNGs and manifest are not
+   patched.
+4. Rebuild external TIM/HMD-image upload banks as VRAM in source order. A
+   complete PS1 TPAGE is 256x256 texels; its physical VRAM word width depends
+   on 4/8/16-bpp packing (64/128/256 words). Split image/CLUT blocks can thus
+   contribute to the same page.
+5. Run one global second pass over only the polygons recorded as unresolved
+   by V2. Already-resolved V2 polygons never enter this pass.
+6. Preserve repeatable UVs. A UV coordinate outside the candidate image's
+   normalized 0..1 tile is not rejected; normalized UVs remain unbounded and
+   pixel-equivalence sampling uses repeat addressing (modulo image width and
+   height). The PS1 polygon's raw U/V bytes remain in the unresolved report.
+7. Compare decoded RGBA pixels over the polygon UV footprint. If matching
+   candidates disagree, keep the polygon unresolved rather than guessing.
+8. Keep verified loose textures loose; reconstructed multi-upload VRAM pages
+   stay atlases. Recovered materials and PNGs are written only under the
+   separate recovery workspace.
 
 A run is complete only when all discovered rooms export and the final catalog
 contains zero unresolved textured polygons. Otherwise V3 returns exit code 2
@@ -60,8 +63,9 @@ The canonical table is `pc_texture_catalog.sqlite3`. It contains:
 - `texture_records`: one record per loose source image or V2-reconstructed page,
   including source file, owner, image index, VRAM rectangle, BPP, CLUT, payload
   reference and image hash.
-- `atlas_uploads`: ordered HMD image/CLUT upload records used to reconstruct
-  each V2 atlas, including original byte offsets and overlap order.
+- `atlas_uploads`: ordered HMD/TIM image and CLUT upload records used to
+  reconstruct each V2 or V3 external-bank atlas, including byte offsets and
+  upload order.
 - `texture_exports`: V2 first-pass and V3-recovered PNG paths and hashes for
   each room/palette row.
 - `polygon_results`: the V2 first-pass decision for every polygon, selected

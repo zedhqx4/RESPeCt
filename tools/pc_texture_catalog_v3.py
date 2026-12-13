@@ -126,6 +126,76 @@ def polygon_uv_texel_samples(polygon) -> tuple[tuple[int, int], ...]:
     return tuple(sorted(samples, key=lambda pair: (pair[1], pair[0])))
 
 
+def resolve_polygon_texture_wrapped(
+    polygon, images: list[tuple[str, object]]
+) -> tuple[str, int, int, tuple[tuple[float, float], ...]]:
+    """Resolve CLUT/TPAGE candidates while preserving repeatable out-of-range UVs.
+
+    The UVs are offsets relative to the TPAGE origin. Their mapping into a
+    candidate image may be negative or exceed one normalized tile. That is not
+    a lookup failure: the target renderer repeats the image, and pixel
+    equivalence sampling below wraps with modulo image dimensions.
+    """
+    clut_x, clut_y = shared.decode_clut_xy(polygon.clut)
+    page_x, page_y, depth = shared.decode_tpage(polygon.tpage)
+    pixels_per_word = {0: 4, 1: 2, 2: 1}.get(depth)
+    palette_width = {0: 16, 1: 256}.get(depth)
+    if pixels_per_word is None:
+        raise ValueError(
+            f"Unsupported PS1 texture depth {depth} (TPAGE=0x{polygon.tpage:04X})"
+        )
+    if not polygon.uvs:
+        raise ValueError("Polygon has no UV coordinates")
+
+    candidates = []
+    for owner, entry in images:
+        if palette_width is None:
+            if entry.has_clut:
+                continue
+            palette_row = 0
+        else:
+            if (not entry.has_clut or entry.clut_w != palette_width or
+                    entry.clut_x != clut_x or
+                    not (entry.clut_y <= clut_y < entry.clut_y + entry.clut_h)):
+                continue
+            palette_row = clut_y - entry.clut_y
+
+        coords = []
+        for u, v in polygon.uvs:
+            word_x = page_x + (int(u) // pixels_per_word)
+            # Keep these coordinates unbounded. Values outside [0,1] are
+            # intentional repeat coordinates, not malformed UVs.
+            local_x = (
+                (word_x - int(entry.x)) * pixels_per_word
+                + (int(u) % pixels_per_word)
+            )
+            local_y = page_y + int(v) - int(entry.y)
+            coords.append((
+                local_x / float(entry.width),
+                1.0 - local_y / float(entry.h),
+            ))
+        candidates.append((
+            owner, int(entry.index), palette_row, tuple(coords), entry
+        ))
+
+    if len(candidates) == 1:
+        owner, index, palette_row, normalized_uvs, _entry = candidates[0]
+        return owner, index, palette_row, normalized_uvs
+    if not candidates:
+        raise ValueError(
+            f"No image matches CLUT ({clut_x},{clut_y}), "
+            f"TPAGE=0x{polygon.tpage:04X}"
+        )
+    raise shared.AmbiguousTextureMatch(
+        f"Ambiguous wrapped texture match for CLUT ({clut_x},{clut_y}), "
+        f"TPAGE=0x{polygon.tpage:04X}: " +
+        "; ".join(
+            f"{owner}[{index}] size={entry.width}x{entry.h}"
+            for owner, index, _row, _uv, entry in candidates
+        )
+    )
+
+
 def polygon_pixel_signature(png_bytes: bytes, entry, polygon) -> str:
     """Hash only texels sampled by this polygon, not unused portions of a texture."""
     width, height, rgba = decode_v2_rgba_png(png_bytes)
@@ -140,11 +210,10 @@ def polygon_pixel_signature(png_bytes: bytes, entry, polygon) -> str:
     for u, v in samples:
         local_x = (page_x - int(entry.x)) * pixels_per_word + u
         local_y = page_y + v - int(entry.y)
-        if not (0 <= local_x < width and 0 <= local_y < height):
-            raise ValueError(
-                f"Candidate PNG does not cover polygon texel ({u},{v}) "
-                f"mapped to ({local_x},{local_y})"
-            )
+        # Preserve unbounded normalized UVs in the OBJ, but sample the
+        # candidate with repeat addressing when comparing the texel pattern.
+        local_x %= width
+        local_y %= height
         offset = (local_y * width + local_x) * 4
         sampled.extend(rgba[offset:offset + 4])
     return hashlib.sha256(bytes(sampled)).hexdigest()
@@ -509,7 +578,7 @@ class TextureCatalog:
                               source_file,archive_path
                  FROM texture_records
                 WHERE texture_kind='loose'
-                  AND source_kind IN ('TIM','HMD images')
+                  AND source_kind IN ('TIM','HMD images','geometry_hmd')
                 ORDER BY room_order,source_file,source_kind,owner"""
         )
         return [dict(row) for row in rows]
@@ -633,10 +702,13 @@ class TextureCatalog:
         return registered
 
     def candidate_rows(self, stage: Optional[str] = None) -> list[sqlite3.Row]:
-        sql = "SELECT * FROM texture_records"
+        sql = (
+            "SELECT * FROM texture_records "
+            "WHERE NOT (texture_kind='atlas' AND source_kind='VRAM page')"
+        )
         args: tuple = ()
         if stage is not None:
-            sql += " WHERE stage=?"
+            sql += " AND stage=?"
             args = (stage,)
         sql += " ORDER BY room_order,id"
         return list(self.db.execute(sql, args))
@@ -706,7 +778,7 @@ class TextureCatalog:
         for row in rows:
             entry = make_entry(row)
             try:
-                owner, image_index, palette_row, normalized_uvs = shared.resolve_polygon_texture(
+                owner, image_index, palette_row, normalized_uvs = resolve_polygon_texture_wrapped(
                     polygon, [(row["owner"], entry)]
                 )
             except ValueError:

@@ -464,5 +464,146 @@ class UnresolvedUvPreservationTests(unittest.TestCase):
             )
 
 
+
+
+class WrappedUvTests(unittest.TestCase):
+    def test_out_of_range_normalized_uvs_are_kept_and_sampled_with_repeat(self):
+        pixel_bytes = 2 * 8 * 2
+        raw = bytearray(pixel_bytes + 16 * 2)
+        raw[:pixel_bytes] = b"\\x11" * pixel_bytes
+        raw[pixel_bytes:] = struct.pack("<16H", *([0x001F] * 16))
+        entry = shared.ImageEntry(
+            0, 0, 0, 2, 8, 0,
+            32, 480, 16, 1, pixel_bytes, True, 4,
+        )
+        polygon = shared.Polygon(
+            "FT3", (0, 1, 2),
+            ((0, 0), (20, 0), (0, 8)),
+            (480 << 6) | 2, 0,
+        )
+
+        owner, index, palette_row, normalized = catalog_mod.resolve_polygon_texture_wrapped(
+            polygon, [("repeat_tile", entry)]
+        )
+        self.assertEqual((owner, index, palette_row), ("repeat_tile", 0, 0))
+        self.assertAlmostEqual(normalized[1][0], 2.5)
+        self.assertEqual(normalized[1][1], 1.0)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            png = Path(tmp) / "repeat.png"
+            shared.export_image(bytes(raw), entry, 0, png)
+            # Sampling succeeds even though the polygon extends past the
+            # image's 0..1 tile; sample coordinates repeat modulo 8x8.
+            digest = catalog_mod.polygon_pixel_signature(
+                png.read_bytes(), entry, polygon
+            )
+        self.assertEqual(len(digest), 64)
+
+    def test_8bpp_and_16bpp_tpages_use_full_256_texel_uv_domain(self):
+        cases = [
+            (1, 8, 128, True, 256),
+            (2, 16, 256, False, 0),
+        ]
+        for depth, bpp, page_words, has_clut, clut_width in cases:
+            with self.subTest(depth=depth):
+                pixel_bytes = page_words * 256 * 2
+                clut_bytes = clut_width * 2 if has_clut else 0
+                raw = bytearray(pixel_bytes + clut_bytes)
+                raw[:pixel_bytes] = b"\\x01" * pixel_bytes
+                if has_clut:
+                    raw[pixel_bytes:] = struct.pack(
+                        "<256H", *([0x001F] * 256)
+                    )
+                clut_x = 512 if has_clut else 0
+                clut_y = 480 if has_clut else 0
+                image = shared.ImageEntry(
+                    0, 0, 0, page_words, 256, 0,
+                    clut_x, clut_y, clut_width, 1 if has_clut else 0,
+                    pixel_bytes if has_clut else 0, has_clut, bpp,
+                )
+                polygon = shared.Polygon(
+                    "FT3", (0, 1, 2),
+                    ((200, 10), (220, 10), (200, 40)),
+                    ((clut_y << 6) | (clut_x // 16)) if has_clut else 0,
+                    depth << 7,
+                )
+                group = shared.PrimitiveGroup("FT3", 0x49, 1, 0, 20, 0)
+                model = shared.HmdModel(
+                    f"STAGE10/100{depth}/target.HMD", bytes(raw), [],
+                    [group], [], [(0, 0, 0), (1, 0, 0), (0, 1, 0)],
+                    [], [(group, [polygon])],
+                )
+                pages, audit = recovery_mod.reconstruct_external_vram_bank(
+                    f"external-{bpp}bpp.TIM", bytes(raw), [image], [model]
+                )
+                self.assertEqual(audit["summary"]["resolved_polygons"], 1)
+                self.assertEqual(len(pages), 1)
+                page = pages[0].images[0]
+                self.assertEqual(page.w_words, page_words)
+                self.assertEqual(page.width, 256)
+                self.assertEqual(page.bpp, bpp)
+                result = next(item for item in audit["polygons"] if item["status"] == "resolved")
+                self.assertAlmostEqual(result["normalized_uvs"][0][0], 200 / 256)
+
+
+
+
+class ExistingUvIndexStabilityTests(unittest.TestCase):
+    def test_inserting_pending_uvs_keeps_successful_faces_on_same_texel_values(self):
+        resolved = shared.Polygon(
+            "FT3", (0, 1, 2), ((0, 0), (8, 0), (0, 8)),
+            (480 << 6) | 2, 0,
+        )
+        resolved.material_owner = "V2_TEXTURE"
+        resolved.material_index = 0
+        resolved.normalized_uvs = ((0.1, 0.9), (0.2, 0.9), (0.1, 0.8))
+        pending = shared.Polygon(
+            "FT3", (3, 4, 5), ((10, 20), (40, 20), (10, 70)),
+            (480 << 6) | 2, 0,
+        )
+        group = shared.PrimitiveGroup("FT3", 0x49, 2, 0, 20, 0)
+        model = shared.HmdModel(
+            "STAGE10/1002/uvs.HMD", bytes(512), [], [group], [],
+            [(i, 0, 0) for i in range(6)], [],
+            [(group, [resolved, pending])],
+        )
+        sequence = v3.build_polygon_export_sequence([model])
+
+        with tempfile.TemporaryDirectory() as tmp:
+            obj = Path(tmp) / "uv-index.obj"
+            obj.write_text(
+                "\\n".join([
+                    "o uvs",
+                    "v 0 0 0", "v 1 0 0", "v 0 1 0",
+                    "v 2 0 0", "v 3 0 0", "v 2 1 0",
+                    "vt 0.10000000 0.90000000",
+                    "vt 0.20000000 0.90000000",
+                    "vt 0.10000000 0.80000000",
+                    "g original_success", "usemtl V2_TEXTURE",
+                    "f 1/1 2/2 3/3",
+                    "g original_pending", "usemtl DIAG_MISSING",
+                    "f 4 5 6",
+                ]) + "\\n",
+                encoding="utf-8",
+            )
+            original_uvs = [
+                (0.1, 0.9), (0.2, 0.9), (0.1, 0.8)
+            ]
+            summary = recovery_mod.preserve_unresolved_uvs_in_obj(
+                obj, [model], sequence, "inward"
+            )
+            lines = obj.read_text(encoding="utf-8").splitlines()
+            vt_values = [
+                tuple(float(value) for value in line.split()[1:3])
+                for line in lines if line.startswith("vt ")
+            ]
+            faces = [line for line in lines if line.startswith("f ")]
+
+            self.assertEqual(summary["unresolved_polygons_with_uvs"], 1)
+            self.assertEqual(len(vt_values), 6)
+            self.assertEqual(vt_values[3:], original_uvs)
+            self.assertEqual(faces[0], "f 1/4 2/5 3/6")
+            self.assertEqual(faces[1], "f 4/1 6/3 5/2")
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

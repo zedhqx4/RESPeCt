@@ -426,7 +426,7 @@ def reconstruct_external_vram_catalog(
             raw = raw_path.read_bytes()
             if bank["source_kind"] == "TIM":
                 images = shared.parse_tim_container(raw, scan_fallback=True)
-            elif bank["source_kind"] == "HMD images":
+            elif bank["source_kind"] in ("HMD images", "geometry_hmd"):
                 images = shared.parse_hmd_images(raw)
             else:
                 images = []
@@ -586,8 +586,9 @@ def main(argv: Optional[list[str]] = None) -> int:
                     "error": str(exc),
                 })
 
-        # Build VRAM pages from each complete external upload bank only after
-        # every V2 room and every resource inventory has been registered.
+        # Build corrected full-width VRAM pages from every complete upload
+        # bank (external TIM/HMD sidecars and geometry-HMD embedded images)
+        # only after every V2 room and resource inventory has been registered.
         external_vram_reports = reconstruct_external_vram_catalog(
             catalog, pending_rooms, args.output
         )
