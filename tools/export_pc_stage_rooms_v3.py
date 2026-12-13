@@ -1007,12 +1007,43 @@ def main(argv: Optional[list[str]] = None) -> int:
                     f"{len(active_pool.resources)} active bank(s)"
                 )
 
+                # Register the current room's unresolved polygons only after
+                # its first successful export and after its own VRAM banks are
+                # admitted. This gives it one immediate retry against that newly
+                # established VRAM, then future rooms can trigger further retries.
+                current_pending = manifest["textures"].get("pending_polygons", [])
+                current_history = [{
+                    "event": "initial_export",
+                    "pending_polygon_count": len(current_pending),
+                }]
+                current_stop_reason = (
+                    "all_textures_resolved" if not current_pending else None
+                )
+                persist_backtracking_manifest(
+                    args.output, manifest, stage_dir.name, room,
+                    0, args.max_retries, current_history, current_stop_reason,
+                )
+                if current_pending:
+                    pending_rooms[room_key] = {
+                        "stage_dir": stage_dir,
+                        "room_dir": room_dir,
+                        "manifest": manifest,
+                        "attempts": 0,
+                        "pending_polygons": current_pending,
+                        "history": current_history,
+                        "stopped_reason": None,
+                    }
+
                 # Each newly completed room that contributes VRAM triggers a
                 # look-back pass over all still-pending earlier rooms.
                 if new_resources and pending_rooms:
                     for pending_key in list(pending_rooms):
                         state = pending_rooms.get(pending_key)
                         if state is None:
+                            continue
+                        # Never retry across stage boundaries: each STAGExx has
+                        # its own independent VRAM timeline and resource pool.
+                        if state["stage_dir"].resolve() != stage_dir.resolve():
                             continue
                         if state["attempts"] >= args.max_retries:
                             state["stopped_reason"] = "retry_limit_reached"
@@ -1116,30 +1147,6 @@ def main(argv: Optional[list[str]] = None) -> int:
                                 f"{after} polygon texture(s) still pending"
                             )
 
-                # Register this room only after older pending rooms have had
-                # their retry triggered by its newly established VRAM.
-                current_pending = manifest["textures"].get("pending_polygons", [])
-                current_history = [{
-                    "event": "initial_export",
-                    "pending_polygon_count": len(current_pending),
-                }]
-                current_stop_reason = (
-                    "all_textures_resolved" if not current_pending else None
-                )
-                persist_backtracking_manifest(
-                    args.output, manifest, stage_dir.name, room,
-                    0, args.max_retries, current_history, current_stop_reason,
-                )
-                if current_pending:
-                    pending_rooms[room_key] = {
-                        "stage_dir": stage_dir,
-                        "room_dir": room_dir,
-                        "manifest": manifest,
-                        "attempts": 0,
-                        "pending_polygons": current_pending,
-                        "history": current_history,
-                        "stopped_reason": None,
-                    }
 
             # No further room can contribute VRAM to pending entries in this
             # stage. Retain the unresolved polygon ledger and explain why the
