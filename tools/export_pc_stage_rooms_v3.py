@@ -866,6 +866,21 @@ def main(argv: Optional[list[str]] = None) -> int:
         )
         args.output.mkdir(parents=True, exist_ok=True)
 
+        # A prior room directory is immutable. This exporter does not silently
+        # replace completed geometry, atlas PNGs, or partial output from a prior run.
+        existing_outputs = [
+            args.output / stage_dir.name / room_dir.name.upper()
+            for stage_dir, room_dir in rooms
+            if (args.output / stage_dir.name / room_dir.name.upper()).is_dir()
+            and any((args.output / stage_dir.name / room_dir.name.upper()).iterdir())
+        ]
+        if existing_outputs:
+            raise ValueError(
+                "Refusing to rewrite existing V3 room output(s): "
+                + ", ".join(str(path) for path in existing_outputs[:8])
+                + ". Choose a new --output directory to start a fresh export."
+            )
+
         rooms_by_stage: dict[Path, list[tuple[Path, Path]]] = {}
         for stage_dir, room_dir in rooms:
             rooms_by_stage.setdefault(stage_dir.resolve(), []).append((stage_dir, room_dir))

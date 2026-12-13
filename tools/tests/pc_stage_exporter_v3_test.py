@@ -60,7 +60,8 @@ def make_resource(model, path, images=None):
 def fake_png(path):
     path.write_bytes(
         b"\x89PNG\r\n\x1a\n" + bytes(8)
-        + struct.pack(">II", 256, 256) + bytes(8)
+        + struct.pack(">II", 256, 256)
+        + path.name.encode("utf-8")[:8].ljust(8, b"\\x00")
     )
 
 

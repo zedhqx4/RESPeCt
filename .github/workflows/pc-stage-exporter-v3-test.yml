@@ -4,9 +4,11 @@ on:
   push:
     branches:
       - feature/pc-stage-exporter-v3
+      - fix/pc-v3-v2-atlas-reuse-write-once
     paths:
       - tools/export_pc_stage_rooms_v3.py
       - tools/pc_texture_pool_v3.py
+      - tools/pc_atlas_reuse_v3.py
       - tools/tests/pc_stage_exporter_v3_test.py
       - tools/pc_stage_shared.py
       - .github/workflows/pc-stage-exporter-v3-test.yml
@@ -25,6 +27,7 @@ jobs:
       - name: Compile V3 exporter and tests
         run: |
           python -m py_compile tools/export_pc_stage_rooms_v3.py
+          python -m py_compile tools/pc_atlas_reuse_v3.py
           python -m py_compile tools/tests/pc_stage_exporter_v3_test.py
       - name: Run V3 diagnostic tests
         run: python tools/tests/pc_stage_exporter_v3_test.py
