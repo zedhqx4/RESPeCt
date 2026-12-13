@@ -39,20 +39,20 @@ The index stores only:
 - pixel/CLUT upload rectangles and offsets;
 - pixel depth, palette dimensions and palette coordinates.
 
-It does not create PNGs, export all images, or expand every source into a full VRAM page during indexing. Each source file is inspected one at a time to parse resource metadata; its original payload is discarded after indexing. The source file is read again only when one of its upload rectangles intersects the requested UV region or its CLUT matches the requested palette.
+It does not create PNGs, export all images, or expand every source into a full VRAM page during indexing. Each source file is inspected one at a time to parse resource metadata; its original payload is discarded after indexing. The source file is read again only when one of its upload rectangles intersects the requested 256×256 VRAM page or its CLUT matches the requested palette.
 
-The default path root is `PCDELETE`, but each scan is restricted to one directory such as `PSX_DATA/stage/STAGE10`. Thus rooms `1000`, `1001`, `1002`, `1003`, `1004`, and the other rooms in `STAGE10` can contribute uploads to the same VRAM context. Other directories such as `STAGE02` or `STAGE0D` are isolated and are not candidates for `STAGE10`. V3 composes only the requested UV region; it does not merge whole files into a giant atlas. Files outside the stage directory (such as a possible common-resource folder) are not included yet; add them only if the actual game data demonstrates they participate in the stage's VRAM setup.
+The default path root is `PCDELETE`, but each scan is restricted to one directory such as `PSX_DATA/stage/STAGE10`. Thus rooms `1000`, `1001`, `1002`, `1003`, `1004`, and the other rooms in `STAGE10` can contribute uploads to the same VRAM context. Other directories such as `STAGE02` or `STAGE0D` are isolated and are not candidates for `STAGE10`. V3 composes the complete 256×256 VRAM page from uploads in the stage; it does not merge whole files or the entire 1024×512 VRAM into one giant atlas. Files outside the stage directory (such as a possible common-resource folder) are not included yet; add them only if the actual game data demonstrates they participate in the stage's VRAM setup.
 
-Pixel data and palette data are indexed independently. Pixel data may be assembled from several resource files within the same stage, while the exact CLUT may come from another file in that same stage. V3 preserves the upload order of image records within each source file. When two different files overlap the same requested VRAM words, identical bytes are safe to merge; differing bytes are reported as a conflict because the runtime load order is not encoded in the extracted metadata. Palette candidates are then compared by their actual CLUT bytes. Every contributing pixel source and the selected palette source are recorded in the audit and material provenance.
+Pixel data and palette data are indexed independently. Pixel data may be assembled from several resource files within the same stage, while the exact CLUT may come from another file in that same stage. V3 preserves the upload order of image records within each source file. When two different files overlap VRAM words used by a polygon, identical bytes are safe to merge; differing bytes are reported as a conflict because the runtime load order is not encoded in the extracted metadata. Palette candidates are then compared by their actual CLUT bytes. Every contributing pixel source and the selected palette source are recorded in the audit and material provenance.
 
 For every textured polygon, just like V2's pool pass:
 1. Preserve its original UV coordinates.
 2. Decode TPAGE and CLUT.
-3. Find every pixel upload intersecting the polygon's UV word bounds, within the current `STAGExx` directory.
-4. Compose the requested VRAM region from those uploads. Disjoint fragments can come from different rooms in the same stage; identical overlaps are equivalent.
-5. If uploads from different files disagree on overlapping words, record a conflict rather than guessing their runtime order.
+3. Find every pixel upload intersecting the complete 256×256 TPAGE window, within the current `STAGExx` directory.
+4. Compose the complete VRAM page atlas from those uploads, retaining regions outside this polygon's UV bounds. Disjoint fragments can come from different rooms in the same stage; identical overlaps are equivalent.
+5. Check coverage and conflicting bytes inside the polygon's UV word bounds. Differing overlaps there remain unresolved rather than guessing their runtime order.
 6. Find the exact CLUT independently and compare all readable palette candidates by their bytes.
-7. Select only a fully covered, non-conflicting pixel region with an unambiguous palette.
+7. Assign the full page atlas only when the polygon's UV region is fully covered, non-conflicting and paired with an unambiguous palette.
 8. If coverage is missing or conflicting, export a conspicuous diagnostic magenta material **with the polygon's UVs still present in OBJ**.
 
 A texture resource may therefore be reused by different HMDs and rooms within the same stage without a manually maintained room-to-room sharing table. There is no hard-coded `1002 -> 1001` exception.
