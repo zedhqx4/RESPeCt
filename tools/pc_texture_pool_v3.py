@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Lazy, game-wide texture resource index for the PC stage-room V3 exporter.
+"""Lazy, stage-scoped shared VRAM texture index for the PC stage-room V3 exporter.
 
 The index stores metadata and source locations only. Raw image payloads are
 re-read only for a resource that can satisfy a polygon's TPAGE, UV and CLUT.
@@ -650,7 +650,7 @@ class GameTexturePool:
                                     pixel_conflict_polygon_count += 1
                                 elif pixel_coverage["missing_words"]:
                                     result["reason"] = (
-                                        "no_gamewide_vram_uploads_cover_uv_region"
+                                        "no_stage_vram_uploads_cover_uv_region"
                                     )
                                     missing_pixel_polygon_count += 1
                                 else:
@@ -747,7 +747,7 @@ class GameTexturePool:
                                         result["reason"] = (
                                             "no_game_resource_contains_requested_clut"
                                             if palette_width else
-                                            "no_complete_game_pool_candidate"
+                                            "no_complete_stage_pool_candidate"
                                         )
                                     elif result["candidate_search"]["search_truncated"]:
                                         result["reason"] = (
@@ -787,7 +787,7 @@ class GameTexturePool:
                                         polygon.material_index = material_index
                                         polygon.palette_row = 0
                                         polygon.texture_resolution_scope = (
-                                            "game_wide_shared_vram_composite"
+                                            "stage_shared_vram_composite"
                                         )
                                         polygon.texture_resolution_error = None
                                         selected_pixel_sources = [
@@ -851,7 +851,7 @@ class GameTexturePool:
             })
 
         return session, {
-            "mode": "game_wide_shared_vram_composite",
+            "mode": "stage_shared_vram_composite",
             "uv_policy": (
                 "all original UVs retained; normalized against 256x256 UV address space; "
                 "no clamp or discard"
@@ -1147,7 +1147,7 @@ def _build_palette(
     palette = bytearray()
     if palette_width:
         if palette_resource is None:
-            raise ValueError("No game-wide resource contains the requested CLUT")
+            raise ValueError("No stage resource contains the requested CLUT")
         palette_raw = (
             pixel_raw
             if palette_resource.resource_id == pixel_resource.resource_id
