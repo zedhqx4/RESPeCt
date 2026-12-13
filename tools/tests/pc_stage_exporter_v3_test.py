@@ -142,9 +142,10 @@ class GameTexturePoolTests(unittest.TestCase):
 
         self.assertEqual(
             audit["polygons"][0]["status"],
-            "unresolved",
+            "partial",
         )
-        self.assertTrue(local_poly.material_owner.startswith("GAMEPOOL_UNRESOLVED_"))
+        self.assertTrue(local_poly.material_owner.startswith("GAMEPOOL_COMPOSITE_"))
+        self.assertTrue(audit["polygons"][0]["atlas_written"])
         self.assertIsNotNone(local_poly.texture_resolution_error)
         self.assertEqual(
             audit["polygons"][1]["status"],
@@ -460,15 +461,16 @@ class GameTexturePoolTests(unittest.TestCase):
         result = audit["polygons"][0]
         polygon = target.polygons_by_group[0][1][0]
 
-        self.assertEqual(result["status"], "unresolved")
+        self.assertEqual(result["status"], "partial")
         self.assertEqual(result["candidate_count"], 0)
         self.assertEqual(result["reason"], "ambiguous_game_pool_pixel_uploads_conflict")
         self.assertGreater(result["pixel_composition"]["conflicting_words"], 0)
+        self.assertTrue(result["atlas_written"])
         self.assertEqual(polygon.texture_resolution_scope,
-                         "game_pool_uv_preserved_placeholder")
+                         "stage_shared_vram_composite_partial")
         self.assertEqual(polygon.texture_resolution_error,
                          "ambiguous_game_pool_pixel_uploads_conflict")
-        self.assertEqual(session.placeholder_count, 1)
+        self.assertEqual(session.placeholder_count, 0)
 
     def test_missing_texture_still_exports_original_uvs_and_obj_vt(self):
         target = make_split_vram_model("target.HMD")
@@ -477,8 +479,11 @@ class GameTexturePoolTests(unittest.TestCase):
         session, audit = pool.resolve_models([target])
         polygon = target.polygons_by_group[0][1][0]
 
-        self.assertEqual(audit["polygons"][0]["status"], "unresolved")
+        self.assertEqual(audit["polygons"][0]["status"], "partial")
         self.assertTrue(audit["polygons"][0]["uv_preserved"])
+        self.assertTrue(audit["polygons"][0]["atlas_written"])
+        self.assertEqual(audit["summary"]["generated_atlas_count"], 1)
+        self.assertEqual(audit["summary"]["pending_atlas_count"], 1)
         self.assertEqual(
             polygon.normalized_uvs,
             (
@@ -492,9 +497,19 @@ class GameTexturePoolTests(unittest.TestCase):
         self.assertEqual(session.placeholder_count, 1)
 
         with tempfile.TemporaryDirectory() as temp_dir:
-            shared.export_room(
+            export_manifest = shared.export_room(
                 "1002", "10", [target], Path(temp_dir),
                 texture_sources=session.texture_sources(),
+            )
+            pngs = sorted(
+                (Path(temp_dir) / "STAGE10" / "1002" / "textures").rglob("tex_*.png")
+            )
+            self.assertEqual(export_manifest["textures"]["exported_texture_files"], 1)
+            self.assertEqual(len(pngs), 1)
+            self.assertEqual(pngs[0].read_bytes()[:8], b"\\x89PNG\\r\\n\\x1a\\n")
+            self.assertEqual(
+                struct.unpack(">II", pngs[0].read_bytes()[16:24]),
+                (256, 256),
             )
             obj_path = (
                 Path(temp_dir) / "STAGE10" / "1002" /
@@ -572,11 +587,15 @@ class GameTexturePoolTests(unittest.TestCase):
         _first_session, first_audit = pool.resolve_models([target])
         polygon = target.polygons_by_group[0][1][0]
 
-        self.assertEqual(first_audit["polygons"][0]["status"], "unresolved")
+        self.assertEqual(first_audit["polygons"][0]["status"], "partial")
+        self.assertTrue(first_audit["polygons"][0]["atlas_written"])
+        self.assertEqual(first_audit["summary"]["generated_atlas_count"], 1)
+        self.assertEqual(first_audit["summary"]["pending_atlas_count"], 1)
         self.assertEqual(
             polygon.texture_resolution_scope,
-            "game_pool_uv_preserved_placeholder",
+            "stage_shared_vram_composite_partial",
         )
+        self.assertTrue(polygon.material_owner.startswith("GAMEPOOL_COMPOSITE_"))
         self.assertIsNotNone(polygon.texture_resolution_error)
 
         added = pool.add_resources([later_room])
@@ -666,6 +685,16 @@ class GameTexturePoolTests(unittest.TestCase):
             records[0]["raw_uvs"],
             [[1, 2], [3, 4], [5, 6], [7, 8]],
         )
+
+    def test_pending_atlas_ledger_tracks_generated_incomplete_atlases_only(self):
+        records = pc.pending_atlas_records({
+            "atlases": [
+                {"atlas_id": "partial-page", "generated": True, "status": "pending"},
+                {"atlas_id": "complete-page", "generated": True, "status": "complete"},
+                {"atlas_id": "not-written", "generated": False, "status": "pending"},
+            ]
+        })
+        self.assertEqual([item["atlas_id"] for item in records], ["partial-page"])
 
     def test_pool_summary_is_metadata_only_until_a_polygon_matches(self):
         donor = make_split_vram_model("donor.HMD")
