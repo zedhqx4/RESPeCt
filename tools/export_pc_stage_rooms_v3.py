@@ -1029,7 +1029,7 @@ def main(argv: Optional[list[str]] = None) -> int:
             stage_retry_attempts = 0
             stage_resolved_after_backtracking = 0
 
-            for _stage_dir, room_dir in stage_rooms:
+            for room_index, (_stage_dir, room_dir) in enumerate(stage_rooms):
                 room = room_dir.name.upper()
                 room_key = f"{stage_dir.name}/{room}"
 
@@ -1119,142 +1119,146 @@ def main(argv: Optional[list[str]] = None) -> int:
                             "stopped_reason": None,
                         }
 
-                # Once room N has been examined, give every older incomplete
-                # room one pass with the now-expanded active pool. Do this after
-                # every subsequent room, even when this room supplied no novel
-                # bank: the ledger, not a premature texture failure, controls it.
-                for pending_key in list(pending_rooms):
-                    if pending_key == room_key:
-                        continue
-                    state = pending_rooms.get(pending_key)
-                    if state is None:
-                        continue
-                    if state["stage_dir"].resolve() != stage_dir.resolve():
-                        continue
-                    if state["attempts"] >= args.max_retries:
-                        state["stopped_reason"] = "retry_limit_reached"
-                        continue
+                # Warm up with rooms 1, 2 and 3 first. After room 3's atlas
+                # pass, look back over rooms 1 and 2. From then on, revisit
+                # pending rooms after every later room. For a stage with only
+                # two rooms, perform the final look-back after room 2.
+                should_look_back = (
+                    room_index >= 2 or room_index == len(stage_rooms) - 1
+                )
+                if should_look_back:
+                        for pending_key in list(pending_rooms):
+                        if pending_key == room_key:
+                            continue
+                        state = pending_rooms.get(pending_key)
+                        if state is None:
+                            continue
+                        if state["stage_dir"].resolve() != stage_dir.resolve():
+                            continue
+                        if state["attempts"] >= args.max_retries:
+                            state["stopped_reason"] = "retry_limit_reached"
+                            continue
 
-                    pending_stage_dir = state["stage_dir"]
-                    pending_room_dir = state["room_dir"]
-                    pending_stage = pending_stage_dir.name
-                    pending_room = pending_room_dir.name.upper()
-                    before_atlases = len(state["pending_atlases"])
-                    before_polygons = len(state["pending_polygons"])
-                    state["attempts"] += 1
-                    attempt_number = state["attempts"]
-                    stage_retry_attempts += 1
-                    print(
-                        f"[PC-V3-RETRY] {pending_stage}/{pending_room}: "
-                        f"attempt {attempt_number}/{args.max_retries} after "
-                        f"{stage_dir.name}/{room}; {before_atlases} incomplete "
-                        f"atlas(es), {before_polygons} polygon reference(s)"
-                    )
-
-                    try:
-                        retry_manifest = export_pc_room(
-                            root, pending_stage_dir, pending_room_dir,
-                            args.output, active_pool,
-                            args.rotation_x, args.face_direction,
+                        pending_stage_dir = state["stage_dir"]
+                        pending_room_dir = state["room_dir"]
+                        pending_stage = pending_stage_dir.name
+                        pending_room = pending_room_dir.name.upper()
+                        before_atlases = len(state["pending_atlases"])
+                        before_polygons = len(state["pending_polygons"])
+                        state["attempts"] += 1
+                        attempt_number = state["attempts"]
+                        stage_retry_attempts += 1
+                        print(
+                            f"[PC-V3-RETRY] {pending_stage}/{pending_room}: "
+                            f"attempt {attempt_number}/{args.max_retries} after "
+                            f"{stage_dir.name}/{room}; {before_atlases} incomplete "
+                            f"atlas(es), {before_polygons} polygon reference(s)"
                         )
-                    except (OSError, ValueError, struct.error) as exc:
+
+                        try:
+                            retry_manifest = export_pc_room(
+                                root, pending_stage_dir, pending_room_dir,
+                                args.output, active_pool,
+                                args.rotation_x, args.face_direction,
+                            )
+                        except (OSError, ValueError, struct.error) as exc:
+                            state["history"].append({
+                                "attempt": attempt_number,
+                                "triggered_after_room": room_key,
+                                "status": "retry_failed",
+                                "pending_atlas_count": before_atlases,
+                                "pending_polygon_count": before_polygons,
+                                "error": str(exc),
+                            })
+                            state["stopped_reason"] = None
+                            retry_failures.append({
+                                "stage": pending_stage,
+                                "room": pending_room,
+                                "attempt": attempt_number,
+                                "triggered_after_room": room_key,
+                                "error": str(exc),
+                            })
+                            persist_backtracking_manifest(
+                                args.output, state["manifest"],
+                                pending_stage, pending_room,
+                                state["attempts"], args.max_retries,
+                                state["history"], state["stopped_reason"],
+                            )
+                            continue
+
+                        after_atlases = retry_manifest["textures"].get(
+                            "pending_atlases", []
+                        )
+                        after_polygons = retry_manifest["textures"].get(
+                            "pending_polygons", []
+                        )
+                        after = len(after_atlases)
+                        state["pending_atlases"] = after_atlases
+                        state["pending_polygons"] = after_polygons
+                        state["manifest"] = retry_manifest
+                        atlas_registry_by_room[pending_key] = (
+                            retry_manifest["textures"].get("atlas_registry", [])
+                        )
+                        completed_this_attempt = max(0, before_atlases - after)
                         state["history"].append({
                             "attempt": attempt_number,
                             "triggered_after_room": room_key,
-                            "status": "retry_failed",
-                            "pending_atlas_count": before_atlases,
-                            "pending_polygon_count": before_polygons,
-                            "error": str(exc),
+                            "status": "all_atlases_complete" if after == 0 else "still_pending",
+                            "pending_atlases_before": before_atlases,
+                            "pending_atlases_after": after,
+                            "atlases_completed_this_attempt": completed_this_attempt,
+                            "pending_polygons_before": before_polygons,
+                            "pending_polygons_after": len(after_polygons),
+                            "generated_atlas_count": retry_manifest["textures"].get(
+                                "generated_atlas_count", 0
+                            ),
+                            "complete_atlas_count": retry_manifest["textures"].get(
+                                "complete_atlas_count", 0
+                            ),
+                            "atlas_ids_written": [
+                                atlas.get("atlas_id")
+                                for atlas in retry_manifest["textures"].get("atlas_registry", [])
+                            ],
+                            "atlas_statuses": atlas_status_records(retry_manifest),
+                            "new_vram_banks": len(new_resources),
                         })
-                        state["stopped_reason"] = None
-                        retry_failures.append({
+                        reports_by_room[pending_key] = retry_manifest
+                        stopped_reason = (
+                            "all_atlases_complete" if after == 0 else
+                            "retry_limit_reached"
+                            if state["attempts"] >= args.max_retries else None
+                        )
+                        state["stopped_reason"] = stopped_reason
+                        persist_backtracking_manifest(
+                            args.output, retry_manifest,
+                            pending_stage, pending_room,
+                            state["attempts"], args.max_retries,
+                            state["history"], stopped_reason,
+                        )
+                        retry_events.append({
                             "stage": pending_stage,
                             "room": pending_room,
                             "attempt": attempt_number,
                             "triggered_after_room": room_key,
-                            "error": str(exc),
+                            "pending_atlases_before": before_atlases,
+                            "pending_atlases_after": after,
+                            "atlases_completed": completed_this_attempt,
+                            "pending_polygons_after": len(after_polygons),
                         })
-                        persist_backtracking_manifest(
-                            args.output, state["manifest"],
-                            pending_stage, pending_room,
-                            state["attempts"], args.max_retries,
-                            state["history"], state["stopped_reason"],
-                        )
-                        continue
 
-                    after_atlases = retry_manifest["textures"].get(
-                        "pending_atlases", []
-                    )
-                    after_polygons = retry_manifest["textures"].get(
-                        "pending_polygons", []
-                    )
-                    after = len(after_atlases)
-                    state["pending_atlases"] = after_atlases
-                    state["pending_polygons"] = after_polygons
-                    state["manifest"] = retry_manifest
-                    atlas_registry_by_room[pending_key] = (
-                        retry_manifest["textures"].get("atlas_registry", [])
-                    )
-                    completed_this_attempt = max(0, before_atlases - after)
-                    state["history"].append({
-                        "attempt": attempt_number,
-                        "triggered_after_room": room_key,
-                        "status": "all_atlases_complete" if after == 0 else "still_pending",
-                        "pending_atlases_before": before_atlases,
-                        "pending_atlases_after": after,
-                        "atlases_completed_this_attempt": completed_this_attempt,
-                        "pending_polygons_before": before_polygons,
-                        "pending_polygons_after": len(after_polygons),
-                        "generated_atlas_count": retry_manifest["textures"].get(
-                            "generated_atlas_count", 0
-                        ),
-                        "complete_atlas_count": retry_manifest["textures"].get(
-                            "complete_atlas_count", 0
-                        ),
-                        "atlas_ids_written": [
-                            atlas.get("atlas_id")
-                            for atlas in retry_manifest["textures"].get("atlas_registry", [])
-                        ],
-                        "atlas_statuses": atlas_status_records(retry_manifest),
-                        "new_vram_banks": len(new_resources),
-                    })
-                    reports_by_room[pending_key] = retry_manifest
-                    stopped_reason = (
-                        "all_atlases_complete" if after == 0 else
-                        "retry_limit_reached"
-                        if state["attempts"] >= args.max_retries else None
-                    )
-                    state["stopped_reason"] = stopped_reason
-                    persist_backtracking_manifest(
-                        args.output, retry_manifest,
-                        pending_stage, pending_room,
-                        state["attempts"], args.max_retries,
-                        state["history"], stopped_reason,
-                    )
-                    retry_events.append({
-                        "stage": pending_stage,
-                        "room": pending_room,
-                        "attempt": attempt_number,
-                        "triggered_after_room": room_key,
-                        "pending_atlases_before": before_atlases,
-                        "pending_atlases_after": after,
-                        "atlases_completed": completed_this_attempt,
-                        "pending_polygons_after": len(after_polygons),
-                    })
-
-                    if after == 0:
-                        pending_rooms.pop(pending_key, None)
-                        resolved_after_backtracking.append(pending_key)
-                        stage_resolved_after_backtracking += 1
-                        print(
-                            f"[PC-V3-RETRY-OK] {pending_stage}/{pending_room}: "
-                            f"all previously generated atlases are complete"
-                        )
-                    else:
-                        print(
-                            f"[PC-V3-RETRY-PENDING] {pending_stage}/{pending_room}: "
-                            f"{after} incomplete atlas(es) still pending"
-                        )
+                        if after == 0:
+                            pending_rooms.pop(pending_key, None)
+                            resolved_after_backtracking.append(pending_key)
+                            stage_resolved_after_backtracking += 1
+                            print(
+                                f"[PC-V3-RETRY-OK] {pending_stage}/{pending_room}: "
+                                f"all previously generated atlases are complete"
+                            )
+                        else:
+                            print(
+                                f"[PC-V3-RETRY-PENDING] {pending_stage}/{pending_room}: "
+                                f"{after} incomplete atlas(es) still pending"
+                            )
 
 
             # No further room can contribute VRAM to pending entries in this
