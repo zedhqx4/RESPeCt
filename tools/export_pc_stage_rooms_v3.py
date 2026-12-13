@@ -486,7 +486,7 @@ def export_pc_room(
     for result in pool_audit["polygons"]:
         key = (result["model"], result["group_index"], result["polygon_index"])
         if key in audit_by_key:
-            audit_by_key[key]["game_pool_resolution"] = result
+            audit_by_key[key]["stage_vram_fallback"] = result
 
     # Keep local source bytes available for locally resolved materials, and
     # append the synthesized VRAM pages selected by the fallback pool.
@@ -631,9 +631,12 @@ def export_pc_room(
                 for polygon in polygons
                 if getattr(polygon, "textured", True) and
                    polygon.material_index is not None and
-                   polygon.texture_resolution_scope is not None
+                   polygon.texture_resolution_scope in (
+                       "model_hmd", "room_tim", "room_hmd_sidecar", "fallback"
+                   )
             ),
             "local_unresolved_polygon_count": len(legacy_unresolved),
+            "stage_vram_fallback_resolved_polygon_count": pool_audit["summary"]["vram_fallback_resolved_polygons"],
             "unresolved_polygon_count": len(unresolved),
             "uv_preserved_polygon_count": pool_audit["summary"]["uv_preserved_polygons"],
             "diagnostic_placeholder_count": pool_session.placeholder_count,
