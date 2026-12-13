@@ -112,6 +112,46 @@ def pool_resource_from_model(model, relative_path):
 
 
 class GameTexturePoolTests(unittest.TestCase):
+
+    def test_local_v2_resolution_is_preserved_and_vram_pool_is_fallback_only(self):
+        local_target = make_model("local_target.HMD", [make_image()])
+        fallback_target = make_split_vram_model("fallback_target.HMD")
+        fallback_target.images = []
+
+        local_unresolved = shared.resolve_room_textures([local_target], [])
+        local_poly = local_target.polygons_by_group[0][1][0]
+        fallback_poly = fallback_target.polygons_by_group[0][1][0]
+
+        self.assertEqual(local_unresolved, [])
+        self.assertEqual(local_poly.material_owner, "local_target.HMD")
+        self.assertEqual(local_poly.texture_resolution_scope, "model_hmd")
+        local_owner_before = local_poly.material_owner
+        local_index_before = local_poly.material_index
+        local_uv_before = local_poly.normalized_uvs
+
+        donor = make_split_vram_model("stage10_donor.HMD")
+        resource = pool_resource_from_model(
+            donor, "STAGE10/1001/1001_A.HMD"
+        )
+        pool = pool_v2.GameTexturePool.from_resources([resource])
+        _session, audit = pool.resolve_models([local_target, fallback_target])
+
+        self.assertEqual(local_poly.material_owner, local_owner_before)
+        self.assertEqual(local_poly.material_index, local_index_before)
+        self.assertEqual(local_poly.normalized_uvs, local_uv_before)
+        self.assertEqual(local_poly.texture_resolution_scope, "model_hmd")
+        self.assertEqual(audit["polygons"][0]["status"], "local_resolved")
+        self.assertEqual(audit["summary"]["locally_resolved_polygons"], 1)
+
+        self.assertEqual(audit["polygons"][1]["status"], "resolved")
+        self.assertEqual(
+            fallback_poly.texture_resolution_scope,
+            "stage_shared_vram_composite",
+        )
+        self.assertTrue(fallback_poly.material_owner.startswith("GAMEPOOL_COMPOSITE_"))
+        self.assertEqual(audit["summary"]["vram_fallback_resolved_polygons"], 1)
+        self.assertEqual(audit["summary"]["unresolved_polygons"], 0)
+
     def test_global_pool_finds_texture_in_another_room_and_stitches_image_blocks(self):
         donor = make_split_vram_model("1001_HMD.HMD")
         target = make_split_vram_model("1002_HMD.HMD")
