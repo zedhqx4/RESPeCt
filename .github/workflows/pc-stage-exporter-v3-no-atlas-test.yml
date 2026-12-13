@@ -1,0 +1,37 @@
+name: PC no-atlas exporter self-test
+
+on:
+  push:
+    branches:
+      - work/pc-stage-exporter-v3-vram-recovery
+    paths:
+      - tools/export_pc_stage_rooms_v2.py
+      - tools/pc_stage_shared.py
+      - tools/pc_vram_recovery_v3.py
+      - tools/export_pc_stage_rooms_v3_no_atlas.py
+      - tools/tests/pc_stage_exporter_v2_test.py
+      - tools/tests/pc_stage_exporter_v3_no_atlas_test.py
+      - .github/workflows/pc-stage-exporter-v3-no-atlas-test.yml
+  workflow_dispatch:
+
+jobs:
+  self-test:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+      - name: Compile V2 and no-atlas exporter
+        run: |
+          python -m py_compile tools/export_pc_stage_rooms_v2.py
+          python -m py_compile tools/pc_stage_shared.py
+          python -m py_compile tools/pc_vram_recovery_v3.py
+          python -m py_compile tools/export_pc_stage_rooms_v3_no_atlas.py
+          python -m py_compile tools/tests/pc_stage_exporter_v3_no_atlas_test.py
+      - name: Run unchanged V2 regression tests
+        run: python tools/tests/pc_stage_exporter_v2_test.py
+      - name: Run no-atlas UV repeat tests
+        run: python tools/tests/pc_stage_exporter_v3_no_atlas_test.py
