@@ -1,0 +1,95 @@
+name: Assemble exact V2-based PC V3 source
+
+on:
+  push:
+    branches:
+      - feature/pc-stage-exporter-v3-exact-v2
+    paths:
+      - ".v3_staging/parts/**"
+      - ".github/workflows/v3-assemble-source.yml"
+
+permissions:
+  contents: write
+
+jobs:
+  assemble-and-validate:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check out branch
+        uses: actions/checkout@v4
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+      - name: Reassemble verified source archive
+        run: |
+          python - <<'PY'
+          import base64
+          import hashlib
+          import io
+          import lzma
+          import tarfile
+          from pathlib import Path
+
+          root = Path(".")
+          parts_dir = root / ".v3_staging" / "parts"
+          expected_parts = [f"{i:02d}.b64" for i in range(6)]
+          parts = sorted(p.name for p in parts_dir.glob("*.b64"))
+          if parts != expected_parts:
+              raise SystemExit(f"Unexpected archive fragments: {parts}")
+
+          encoded = "".join((parts_dir / name).read_text(encoding="ascii").strip()
+                            for name in expected_parts)
+          compressed = base64.b64decode(encoded, validate=True)
+          expected_sha256 = "a3220c407d440ca6c15c74b9f85d1aaf8caea8a15b5b7f9787c7f5f5c73d46b6"
+          actual_sha256 = hashlib.sha256(compressed).hexdigest()
+          if actual_sha256 != expected_sha256:
+              raise SystemExit(
+                  f"Source archive checksum mismatch: {actual_sha256} != {expected_sha256}"
+              )
+
+          archive_bytes = lzma.decompress(compressed)
+          allowed = {
+              "tools/export_pc_stage_rooms_v3.py",
+              "tools/pc_texture_catalog_v3.py",
+              "tools/tests/pc_stage_exporter_v3_test.py",
+              "tools/PC_STAGE_EXPORTER_V3.md",
+              ".github/workflows/pc-stage-exporter-v3-test.yml",
+          }
+          with tarfile.open(fileobj=io.BytesIO(archive_bytes), mode="r:") as archive:
+              members = [m for m in archive.getmembers() if m.isfile()]
+              names = {m.name for m in members}
+              if names != allowed:
+                  raise SystemExit(f"Unexpected source archive contents: {sorted(names)}")
+              for member in members:
+                  destination = (root / member.name).resolve()
+                  if root.resolve() not in destination.parents:
+                      raise SystemExit(f"Unsafe archive path: {member.name}")
+                  destination.parent.mkdir(parents=True, exist_ok=True)
+                  source = archive.extractfile(member)
+                  if source is None:
+                      raise SystemExit(f"Cannot read archive member: {member.name}")
+                  destination.write_bytes(source.read())
+
+          print(f"Verified and restored {len(allowed)} files; archive SHA-256 {actual_sha256}")
+          PY
+      - name: Compile original V2 and V3
+        run: |
+          python -m py_compile tools/export_pc_stage_rooms_v2.py
+          python -m py_compile tools/pc_stage_shared.py
+          python -m py_compile tools/export_pc_stage_rooms_v3.py
+          python -m py_compile tools/pc_texture_catalog_v3.py
+          python -m py_compile tools/tests/pc_stage_exporter_v3_test.py
+      - name: Run original V2 regression tests unchanged
+        run: python tools/tests/pc_stage_exporter_v2_test.py
+      - name: Run V3 catalog and recovery tests
+        run: python tools/tests/pc_stage_exporter_v3_test.py
+      - name: Commit validated V3 source
+        run: |
+          rm -rf .v3_staging
+          rm -f .github/workflows/v3-assemble-source.yml
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add -A
+          git commit -m "Add exact V2-based PC stage exporter V3"
+          git push origin "HEAD:${GITHUB_REF_NAME}"
