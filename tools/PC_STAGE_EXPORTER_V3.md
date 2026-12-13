@@ -28,21 +28,21 @@ The index stores only:
 - pixel/CLUT upload rectangles and offsets;
 - pixel depth, palette dimensions and palette coordinates.
 
-It does not create PNGs, export all images, or expand every source into a full VRAM page during indexing. Each source file is inspected one at a time to parse resource metadata; its original payload is discarded after indexing. The source file is read again only if its metadata can satisfy a polygon's requested TPAGE, UV bounds and CLUT.
+It does not create PNGs, export all images, or expand every source into a full VRAM page during indexing. Each source file is inspected one at a time to parse resource metadata; its original payload is discarded after indexing. The source file is read again only when one of its upload rectangles intersects the requested UV region or its CLUT matches the requested palette.
 
-The default resource root is `PCDELETE`, so the index also sees game resources outside `PSX_DATA/stage` (for example common/resource folders) when they exist. Each indexed file/image bank remains an independent candidate resource. The pool is global for lookup, **not one giant VRAM assembled by mixing every file together**. This distinction is important because different assets can reuse the same VRAM coordinates for different pictures.
+The default resource root is `PCDELETE`, so the index sees resources from all stages plus common/resource folders outside `PSX_DATA/stage`. Texture uploads from those files use the same PS1 VRAM coordinate space. For one polygon, V3 gathers all pixel uploads intersecting its requested TPAGE/UV region and can compose the required region from non-overlapping fragments in different files and stages. It does not merge whole files into a single atlas. Only the small part of each upload that intersects the requested region is applied.
 
-Pixel data and palette data are indexed independently. A polygon may find the complete pixel region in one resource and the exact CLUT in another resource. V3 tests those source pairs as separate candidates, reconstructs the page using the pixel source and the palette using the CLUT source, then compares the sampled pixels plus palette. It records both paths in the audit and material provenance. It does not assume that pixels and CLUT must be embedded in the same HMD or TIM file.
+Pixel data and palette data are indexed independently. Pixel data may be assembled from several resource files, while the exact CLUT may come from another file. V3 preserves the upload order of image records within each source file. When two different files overlap the same requested VRAM words, identical bytes are safe to merge; differing bytes are reported as a conflict because the runtime load order is not encoded in the extracted metadata. Palette candidates are then compared by their actual CLUT bytes. Every contributing pixel source and the selected palette source are recorded in the audit and material provenance.
 
 For each textured polygon:
 1. Preserve its original UV coordinates.
 2. Decode TPAGE and CLUT.
-3. Find resource banks whose metadata can collectively cover the polygon's UV word bounds and required CLUT.
-4. Read only those candidate resource payloads and reconstruct the required page from their image uploads.
-5. Compare candidates using the sampled pixel region plus palette data.
-6. Select a candidate only when it is unique, or when multiple candidates are byte-identical over the region sampled by that polygon.
-7. If candidates disagree, record an ambiguity instead of guessing.
-8. If no complete match exists, export a conspicuous diagnostic magenta material **with the polygon's UVs still present in OBJ**.
+3. Find every pixel upload intersecting the polygon's UV word bounds, across the complete game resource root.
+4. Compose the requested VRAM region from those uploads. Disjoint fragments can come from different rooms or stages; identical overlaps are equivalent.
+5. If uploads from different files disagree on overlapping words, record a conflict rather than guessing their runtime order.
+6. Find the exact CLUT independently and compare all readable palette candidates by their bytes.
+7. Select only a fully covered, non-conflicting pixel region with an unambiguous palette.
+8. If coverage is missing or conflicting, export a conspicuous diagnostic magenta material **with the polygon's UVs still present in OBJ**.
 
 A texture resource may therefore be reused by different HMDs, different rooms or different stages without a manually maintained room-to-room sharing table. There is no hard-coded `1002 -> 1001` exception.
 
@@ -58,11 +58,11 @@ The audit records both raw UVs and exported normalized UVs for every textured po
 
 ## Candidate conflicts and safety
 
-- Resource files are independent candidate banks. Identical VRAM coordinates in unrelated files are never merged automatically.
-- Pixel-source and CLUT-source combinations are evaluated separately; both source paths are preserved.
-- Two combinations that contain different pixels or palette values for the same polygon region produce `ambiguous_game_pool_candidates_differ`.
-- Multiple candidates with identical sampled pixels and palette are equivalent for that polygon; one stable source is selected.
-- Partial banks that do not cover the complete UV bounds and CLUT are not accepted as a valid texture.
+- Resource files remain independent sources, but their pixel uploads can contribute to one shared VRAM region.
+- Non-overlapping uploads can be combined across rooms and stages.
+- Identical overlapping words are accepted; different overlapping words produce `ambiguous_game_pool_pixel_uploads_conflict` because no reliable cross-file load order is known.
+- Pixel uploads and CLUT sources are resolved separately; all contributing pixel paths and the chosen palette path are preserved.
+- Missing pixel words or a missing/ambiguous CLUT are not accepted as a valid texture.
 - Only selected page/CLUT variants and diagnostic placeholders are written as PNGs.
 - Original source payloads are loaded only for viable candidates and reused through a bounded 64 MiB LRU cache; all other payloads are discarded after metadata indexing.
 - HMD geometry remains in its own room and HMD OBJ object; the game-wide pool supplies texture data only.
@@ -85,8 +85,9 @@ Each room contains:
 The room audit's `game_wide_lazy_pool` section reports, per polygon:
 - raw and normalized UVs;
 - TPAGE, CLUT and requested VRAM region;
-- candidate resources and their sampled-data fingerprints;
-- selected source, equivalent candidates, ambiguity or missing-resource reason;
+- contributing pixel uploads from any stage and their coverage;
+- pixel overlap conflicts, palette candidates and sampled-data fingerprints;
+- selected pixel-source set, selected palette source, ambiguity or missing-resource reason;
 - whether UVs were preserved in the OBJ.
 
 ## Tests
