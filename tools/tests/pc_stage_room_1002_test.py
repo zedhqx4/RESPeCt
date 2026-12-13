@@ -44,14 +44,14 @@ class DonorCatalogTests(unittest.TestCase):
         self.assertEqual(len(first), 3)
         self.assertEqual(second, [])
 
-    def test_wrapped_resolver_forwards_local_then_donor_catalog(self):
+    def test_donors_are_fallback_only_during_resolution(self):
         local = [make_source("LOCAL_1002", "TIM")]
         donors = [make_source("DONOR_1000", "TIM")]
         seen = {}
 
         def fake_resolver(models, sources, fallback):
             seen["sources"] = [source.filename for source in sources]
-            seen["fallback"] = fallback
+            seen["fallback"] = [source.filename for source in fallback]
             return ["sentinel"]
 
         resolver = room_1002.make_donor_aware_resolver(donors)
@@ -60,11 +60,18 @@ class DonorCatalogTests(unittest.TestCase):
             "resolve_room_textures_no_atlas",
             side_effect=fake_resolver,
         ):
-            result = resolver([], local, ["fallback"])
+            result = resolver([], local, ["EXISTING_FALLBACK"])
 
         self.assertEqual(result, ["sentinel"])
-        self.assertEqual(seen["sources"], ["LOCAL_1002", "DONOR_1000"])
-        self.assertEqual(seen["fallback"], ["fallback"])
+        self.assertEqual(seen["sources"], ["LOCAL_1002"])
+        self.assertEqual(
+            seen["fallback"], ["EXISTING_FALLBACK", "DONOR_1000"]
+        )
+        # The writer still receives the donor image sources after resolution.
+        self.assertEqual(
+            [source.filename for source in local],
+            ["LOCAL_1002", "DONOR_1000"],
+        )
 
     def test_donor_rooms_are_scanned_in_the_fixed_order(self):
         with tempfile.TemporaryDirectory() as temp:
