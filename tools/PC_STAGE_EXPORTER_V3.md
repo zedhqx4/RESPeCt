@@ -18,16 +18,20 @@ To use a different path root containing the stage tree, pass `--resource-root` e
 py tools\export_pc_stage_rooms_v3.py "H:\Games\Resident Evil Survivor\PCDELETE\PSX_DATA\stage" --resource-root "H:\Games\Resident Evil Survivor\PCDELETE\PSX_DATA" --output "H:\Games\Resident Evil Survivor\extract\stage_export_pc_v3"
 ```
 
-## Resolution and atlas export: same material pipeline as V2
+## Resolution and atlas export: atlas first, same VRAM-page output as V2
 
-V3 keeps V2's texture-export pipeline instead of treating a successful local image match as the final OBJ material:
+V3 runs V2's local resolver in its original order and records the result for the audit: geometry HMD images, room TIM resources, then room HMD sidecars. As in V2, those temporary image-relative assignments are cleared before the VRAM atlas pass. Every textured polygon then goes through the stage VRAM pool, including polygons that matched locally.
 
-1. Run V2's local resolver in its original order and record its results in the audit: geometry HMD images, room TIM resources, then room HMD sidecars.
-2. Clear those temporary image-relative assignments, exactly as V2 does before its texture-pool pass.
-3. Run the stage VRAM pool over **every textured polygon**, including polygons that matched locally. The pool reconstructs the required VRAM page and CLUT and assigns the generated 256×256 page atlas as the final material.
-4. Pass only the synthesized VRAM page/CLUT textures from the pool to the OBJ/MTL writer. Local source images are not substituted for the V2-style atlas output.
+**Atlas creation is not conditional on successful texture resolution.** For each referenced TPAGE/CLUT combination, V3 builds and writes the full 256×256 page atlas from all available same-stage uploads immediately:
 
-The local resolver's result remains available as diagnostic evidence in `existing_scoped_resolution`; it does not bypass atlas construction. If the pool cannot build a complete, unambiguous page and palette, the polygon remains pending with a diagnostic placeholder. The later-room backtracking pass retries that same atlas construction after more VRAM uploads have been established.
+- Available pixel fragments are composed into their VRAM coordinates. Missing words stay empty; they do not prevent the PNG from being written.
+- If the CLUT is available, it is included. If it is still missing, a diagnostic magenta palette is written so the page still has a material and PNG.
+- If competing uploads overlap, the atlas is still written using deterministic first-writer composition, but it remains marked incomplete rather than being treated as a verified texture.
+- Invalid TPAGE/UV cases still get a UV-preserving diagnostic page.
+
+The OBJ/MTL writer receives the generated atlas textures, not the original local images as substitute materials. A polygon with an incomplete atlas still has a real atlas material and UVs, so Blender can display the currently recovered pieces. The audit keeps the missing/conflicting pieces as pending work.
+
+Each atlas has two independent states: `generated` and `complete`. A partially populated atlas is **generated=true, status=pending**. It is never omitted just because one word, one pixel upload, or its CLUT is missing.
 
 ## Texture architecture: one shared VRAM pool per stage
 
@@ -57,21 +61,23 @@ For every textured polygon, just like V2's pool pass:
 
 A texture resource may therefore be reused by different HMDs and rooms within the same stage without a manually maintained room-to-room sharing table. There is no hard-coded `1002 -> 1001` exception.
 
-## Sequential VRAM establishment and backtracking
+## Sequential VRAM establishment and atlas backtracking
 
-A full-stage run does not expose every room's texture banks to the first room immediately. It uses this sequence independently inside each `STAGExx`:
+Each `STAGExx` has an isolated VRAM timeline. A full-stage run follows this sequence:
 
-1. Start with banks stored directly under the stage directory (stage-wide banks).
-2. Export the next room. Its V2 local resolution is recorded for audit, then the VRAM atlas pool processes every textured polygon using stage-wide banks and banks from rooms that completed before it.
-3. If geometry parsing/export succeeds, admit that room's texture banks into the active stage VRAM pool. A room may still have unresolved texture polygons; those polygons are deferred rather than treated as a fatal geometry/export failure.
-4. Retry the pending list against the enlarged pool. This includes the room that just completed (now that its own banks are established) and any older rooms still pending. Each retry rebuilds the VRAM page/CLUT atlas for the pending polygons.
-5. Keep a room pending if some polygons still fail. Every successfully exported room that adds new texture banks can trigger another retry.
+1. Start with resources stored directly under the stage directory.
+2. Enter the next room and add that room's own texture uploads to the active pool **before** its atlas pass.
+3. Run the local V2 lookup for audit, then generate and write every atlas referenced by the room. Complete atlases are marked complete; partial atlases are written and marked pending. Missing textures are not a reason to skip atlas creation or abandon the room.
+4. Once the current room's atlas pass is finished, revisit earlier rooms whose atlas registry still contains pending entries. Rebuild and overwrite those atlases with the larger active VRAM pool. The order is oldest pending room first.
+5. If an atlas is still missing any required piece, keep it registered and revisit it after the next room. Continue until all its atlases are complete, the retry limit is reached, or there are no more rooms to inspect.
 
-Each pending polygon is recorded by model/HMD, primitive-group index and kind, polygon index, TPAGE, CLUT, original UVs and unresolved reason. The room manifest retains the latest pending list and a retry history showing which later room contributed the new VRAM information, how many polygons were resolved, and how many remain.
+For example, rooms 1 and 2 are exported first, each with their atlases written even if partial. Room 3 is then exported and its atlases written. After room 3's pass, V3 revisits rooms 1 and 2. If either still has pending atlas pieces, it stays on the ledger and gets another pass after room 4. This continues through the stage.
 
-The retry ceiling is **20 retries per pending room** by default. Override it with `--max-retries N`. The loop also stops naturally when there are no more rooms that can contribute new VRAM. A room that fails geometry parsing or export is not admitted to the active VRAM pool.
+The ledger tracks **atlases**, not only failed polygons. Each record includes a stable atlas ID derived from decoded TPAGE page/depth and CLUT coordinates, whether it was generated, whether it is complete, the missing/conflicting reasons, contributing pixel sources, palette source, and the polygons that reference it. Every pass is saved in the room history with the atlas IDs written and counts before/after.
 
-A deliberate `--room XXXX` diagnostic is a special case: because no other rooms are being processed, that one room gets one pass against the complete stage index. It cannot perform sequential look-back. To test cross-room backtracking, run the stage without `--room` (or use `--stage XX` to limit the run to one stage while processing all its rooms).
+The retry ceiling is **20 look-back passes per room** by default. Override it with `--max-retries N`. The look-back also ends when there are no more rooms in that stage. A geometry/export failure is recorded separately; its room is not mistaken for a successfully exported room, and the already indexed stage resources remain available for older pending rooms.
+
+A deliberate `--room XXXX` diagnostic is a special case: because no sequence of rooms is being traversed, that room gets one pass against the complete stage index. For cross-room backtracking, run the stage without `--room` (or use `--stage XX` to process every room in one stage).
 ## UV preservation
 
 Original UVs are never discarded just because a texture lookup failed. The local V2 result is diagnostic only; final OBJ materials use the VRAM page/CLUT atlas and normalized coordinates in the 256×256 UV address space:
@@ -89,8 +95,8 @@ The audit records both raw UVs and exported normalized UVs for every textured po
 - Resources from different `STAGExx` directories are isolated in separate pools.
 - Identical overlapping words are accepted; different overlapping words produce `ambiguous_game_pool_pixel_uploads_conflict` because no reliable cross-file load order is known.
 - Pixel uploads and CLUT sources are resolved separately; all contributing pixel paths and the chosen palette path are preserved.
-- Missing pixel words or a missing/ambiguous CLUT are not accepted as a valid texture.
-- Only selected page/CLUT variants and diagnostic placeholders are written as PNGs.
+- Missing pixel words, conflicting overlaps, or a missing/ambiguous CLUT leave the generated atlas marked pending; they do not suppress the PNG.
+- Every referenced page/CLUT atlas is written, including a page with only partial pixel coverage or a diagnostic palette.
 - Original source payloads are loaded only for viable candidates and reused through a bounded 64 MiB LRU cache; all other payloads are discarded after metadata indexing.
 - HMD geometry remains in its own room and HMD OBJ object; the shared stage pool supplies texture data only.
 - The V2 local resolver is recorded first as an audit baseline, then its assignments are cleared; the VRAM pool constructs final page/CLUT atlases for every textured polygon.
@@ -100,8 +106,9 @@ The audit records both raw UVs and exported normalized UVs for every textured po
 The top-level `pc_stage_scan_report.json` records:
 - rooms discovered, exported and failed;
 - the full per-stage metadata index and the room-by-room VRAM contributions;
-- the number of pending rooms and polygon textures left unresolved;
-- every retry, its triggering room, and the number of polygons resolved during that attempt;
+- generated, complete and pending atlas counts, globally and per room;
+- every pending atlas ID and the polygon references and reasons that keep it incomplete;
+- every look-back pass, its triggering room, the atlas IDs rewritten, and the number of atlases completed during that attempt;
 - retry failures and rooms that stopped because they reached the retry limit or ran out of later rooms.
 
 Each room contains:
