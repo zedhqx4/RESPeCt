@@ -219,6 +219,22 @@ class GameTexturePoolTests(unittest.TestCase):
             b"\x33\x33",
         )
 
+        # Exercise the actual OBJ/MTL/PNG writer, not only the in-memory page.
+        with tempfile.TemporaryDirectory() as temp_dir:
+            manifest = shared.export_room(
+                "1002", "10", [target], Path(temp_dir),
+                texture_sources=session.texture_sources(),
+            )
+            texture_root = (
+                Path(temp_dir) / "STAGE10" / "1002" / "textures"
+            )
+            atlas_pngs = sorted(texture_root.rglob("tex_*.png"))
+            self.assertEqual(manifest["textures"]["exported_texture_files"], 1)
+            self.assertEqual(len(atlas_pngs), 1)
+            png_data = atlas_pngs[0].read_bytes()
+            self.assertEqual(png_data[:8], b"\x89PNG\r\n\x1a\n")
+            self.assertEqual(struct.unpack(">II", png_data[16:24]), (256, 256))
+
 
     def test_vram_atlas_keeps_page_uploads_outside_current_polygon_uvs(self):
         donor = make_split_vram_model("donor_with_extra_atlas_region.HMD")
