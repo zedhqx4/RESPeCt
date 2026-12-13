@@ -154,16 +154,16 @@ class GameTexturePoolTests(unittest.TestCase):
         )
 
 
-    def test_shared_vram_composes_upload_fragments_across_stages(self):
+    def test_shared_vram_composes_upload_fragments_across_rooms_in_same_stage(self):
         donor = make_split_vram_model("shared_source.HMD")
         target = make_split_vram_model("target.HMD")
         target.images = []
 
         stage_a = pool_resource_from_model(
-            donor, "STAGE00/0006/0006_A.HMD"
+            donor, "STAGE10/1001/1001_A.HMD"
         )
         stage_b = pool_resource_from_model(
-            donor, "STAGE12/1203/1203_B.HMD"
+            donor, "STAGE10/1003/1003_B.HMD"
         )
         stage_a.images = [image for image in stage_a.images if image.index == 0]
         stage_b.images = [image for image in stage_b.images if image.index in (1, 2)]
@@ -175,7 +175,7 @@ class GameTexturePoolTests(unittest.TestCase):
         self.assertEqual(result["status"], "resolved")
         self.assertEqual(
             result["selected_pixel_sources"],
-            ["STAGE00/0006/0006_A.HMD", "STAGE12/1203/1203_B.HMD"],
+            ["STAGE10/1001/1001_A.HMD", "STAGE10/1003/1003_B.HMD"],
         )
         self.assertEqual(audit["summary"]["stitched_from_multiple_resources"], 1)
         self.assertEqual(result["pixel_composition"]["missing_words"], 0)
@@ -298,7 +298,7 @@ class GameTexturePoolTests(unittest.TestCase):
         first_model = make_split_vram_model("first.HMD")
         second_model = make_split_vram_model("second.HMD")
         first = pool_resource_from_model(first_model, "STAGE10/1001/first.HMD")
-        second = pool_resource_from_model(second_model, "STAGE02/0200/second.HMD")
+        second = pool_resource_from_model(second_model, "STAGE10/1003/second.HMD")
         target = make_split_vram_model("target.HMD")
         target.images = []
 
@@ -318,7 +318,7 @@ class GameTexturePoolTests(unittest.TestCase):
             "second.HMD", (0x1111, 0x2222, 0x7777)
         )
         first = pool_resource_from_model(first_model, "STAGE10/1001/first.HMD")
-        second = pool_resource_from_model(second_model, "STAGE02/0200/second.HMD")
+        second = pool_resource_from_model(second_model, "STAGE10/1003/second.HMD")
         target = make_split_vram_model("target.HMD")
         target.images = []
 
@@ -378,9 +378,33 @@ class GameTexturePoolTests(unittest.TestCase):
             self.assertTrue(all("/" in token for line in faces
                                 for token in line.split()[1:]))
 
+
+    def test_build_scans_only_the_requested_stage_directory(self):
+        with tempfile.TemporaryDirectory() as temp_dir:
+            resource_root = Path(temp_dir)
+            stage_root = resource_root / "PSX_DATA" / "stage"
+            stage10 = stage_root / "STAGE10"
+            stage02 = stage_root / "STAGE02"
+            (stage10 / "1001").mkdir(parents=True)
+            (stage02 / "0200").mkdir(parents=True)
+            (stage10 / "1001" / "only_stage10.bin").write_bytes(b"not a texture")
+            (stage02 / "0200" / "must_not_be_indexed.bin").write_bytes(
+                b"not a texture either"
+            )
+
+            pool = pool_v2.GameTexturePool.build(
+                resource_root, scan_root=stage10
+            )
+            summary = pool.summary()
+
+            self.assertEqual(pool.resource_root, resource_root.resolve())
+            self.assertEqual(pool.scan_root, stage10.resolve())
+            self.assertEqual(summary["scanned_file_count"], 1)
+            self.assertEqual(summary["resource_bank_count"], 0)
+
     def test_pool_summary_is_metadata_only_until_a_polygon_matches(self):
         donor = make_split_vram_model("donor.HMD")
-        resource = pool_resource_from_model(donor, "STAGE00/0006/0006_A.HMD")
+        resource = pool_resource_from_model(donor, "STAGE10/1001/1001_A.HMD")
         pool = pool_v2.GameTexturePool.from_resources([resource])
 
         summary = pool.summary()
