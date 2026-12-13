@@ -63,9 +63,9 @@ A full-stage run does not expose every room's texture banks to the first room im
 
 1. Start with banks stored directly under the stage directory (stage-wide banks).
 2. Export the next room. Its V2 local resolution runs first; the active VRAM fallback can use only stage-wide banks and banks from rooms that completed before it.
-3. If geometry parsing/export succeeds, admit that room's texture banks into the active stage VRAM pool. A room may still have unresolved texture polygons; those polygons are deferred rather than treated as a fatal room failure.
-4. Retry every earlier room that still has unresolved polygon textures, using the newly enlarged VRAM pool. Only unresolved polygons are eligible for fallback; any local V2 material remains untouched.
-5. Keep the room pending if some polygons still fail. Every successful later room that adds new texture banks can trigger another retry.
+3. If geometry parsing/export succeeds, admit that room's texture banks into the active stage VRAM pool. A room may still have unresolved texture polygons; those polygons are deferred rather than treated as a fatal geometry/export failure.
+4. Retry the pending list against the enlarged pool. This includes the room that just completed (now that its own banks are established) and any older rooms still pending. Only unresolved polygons are eligible for fallback; any local V2 material remains untouched.
+5. Keep a room pending if some polygons still fail. Every successfully exported room that adds new texture banks can trigger another retry.
 
 Each pending polygon is recorded by model/HMD, primitive-group index and kind, polygon index, TPAGE, CLUT, original UVs and unresolved reason. The room manifest retains the latest pending list and a retry history showing which later room contributed the new VRAM information, how many polygons were resolved, and how many remain.
 
