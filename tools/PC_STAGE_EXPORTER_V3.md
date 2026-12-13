@@ -10,7 +10,7 @@ The input directory is the PC stage tree. When its parent is `PSX_DATA`, the def
 py tools\export_pc_stage_rooms_v3.py "H:\Games\Resident Evil Survivor\PCDELETE\PSX_DATA\stage" --output "H:\Games\Resident Evil Survivor\extract\stage_export_pc_v3"
 ```
 
-No `--stage` or `--room` filter means every discovered stage and room is exported. One metadata index is built per `STAGExx`; the active VRAM pool then grows as rooms complete successfully. Each room's own texture banks become available to earlier pending rooms only after that room has completed its first export.
+No `--stage` or `--room` filter means every discovered stage and room is exported. One metadata index is built per `STAGExx`; the active VRAM pool grows in room order. A room's own texture banks are admitted before that room's first atlas pass, so its local resources are available immediately.
 
 To use a different path root containing the stage tree, pass `--resource-root` explicitly. The metadata scan itself remains restricted to each `STAGExx` directory:
 
@@ -113,17 +113,18 @@ The top-level `pc_stage_scan_report.json` records:
 
 Each room contains:
 - combined geometry and textured OBJ/MTL;
-- only the texture PNGs referenced by polygons in that room, plus diagnostic placeholders;
+- the generated 256×256 page/CLUT atlas PNGs referenced by polygons in that room, including partially populated atlases;
 - raw room HMDs and all other room resources;
 - `manifest.json` and `texture_resolution_audit.json`.
 
-The room audit records the V2 local result separately. The `stage_shared_vram_pool` section records the page/CLUT atlas resolution attempted for every textured polygon. Each room's `manifest.json` also contains `textures.pending_polygons` and a `texture_backtracking` retry ledger:
+The room audit records the V2 local result separately. The `stage_shared_vram_pool` section records every generated page/CLUT atlas and the polygons that reference it. Each room's `manifest.json` contains `textures.atlas_registry`, `textures.pending_atlases`, `textures.pending_polygons` and a `texture_backtracking` ledger:
 - raw and normalized UVs;
 - TPAGE, CLUT and requested VRAM region;
 - contributing pixel uploads from rooms in the same stage and their coverage;
 - pixel overlap conflicts, palette candidates and sampled-data fingerprints;
 - selected pixel-source set, selected palette source, ambiguity or missing-resource reason;
-- whether UVs were preserved in the OBJ.
+- whether UVs were preserved in the OBJ;
+- for every export pass, the atlas IDs written and each atlas's generated/complete/pending state.
 
 ## Tests
 
