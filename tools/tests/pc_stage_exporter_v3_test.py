@@ -387,10 +387,20 @@ class GameTexturePoolTests(unittest.TestCase):
             stage02 = stage_root / "STAGE02"
             (stage10 / "1001").mkdir(parents=True)
             (stage02 / "0200").mkdir(parents=True)
-            (stage10 / "1001" / "only_stage10.bin").write_bytes(b"not a texture")
-            (stage02 / "0200" / "must_not_be_indexed.bin").write_bytes(
-                b"not a texture either"
-            )
+            def make_tim() -> bytes:
+                clut = (
+                    struct.pack("<IHHHH", 12 + 16 * 2, 320, 481, 16, 1)
+                    + bytes(16 * 2)
+                )
+                pixel_bytes = 8 * 16 * 2
+                image = (
+                    struct.pack("<IHHHH", 12 + pixel_bytes, 0, 0, 8, 16)
+                    + bytes(pixel_bytes)
+                )
+                return struct.pack("<II", 0x10, 0x08) + clut + image
+
+            (stage10 / "1001" / "only_stage10.TIM").write_bytes(make_tim())
+            (stage02 / "0200" / "must_not_be_indexed.TIM").write_bytes(make_tim())
 
             pool = pool_v2.GameTexturePool.build(
                 resource_root, scan_root=stage10
@@ -400,7 +410,12 @@ class GameTexturePoolTests(unittest.TestCase):
             self.assertEqual(pool.resource_root, resource_root.resolve())
             self.assertEqual(pool.scan_root, stage10.resolve())
             self.assertEqual(summary["scanned_file_count"], 1)
-            self.assertEqual(summary["resource_bank_count"], 0)
+            self.assertEqual(summary["resource_bank_count"], 1)
+            self.assertEqual(summary["image_record_count"], 1)
+            self.assertEqual(
+                pool.resources[0].relative_path,
+                "PSX_DATA/stage/STAGE10/1001/only_stage10.TIM",
+            )
 
     def test_pool_summary_is_metadata_only_until_a_polygon_matches(self):
         donor = make_split_vram_model("donor.HMD")
