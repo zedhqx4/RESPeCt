@@ -198,18 +198,18 @@ class ReuseTests(unittest.TestCase):
             geometry.mkdir(parents=True)
             obj_path = geometry / "Room_1002_textured.obj"
             obj_path.write_text(
-                "mtllib Room_1002.mtl\\n"
-                "o target\\n"
-                "g faces\\n"
-                "usemtl DIAGNOSTIC\\n"
-                "v 0 0 0\\n"
-                "vt 0 0\\n"
-                "# RESPECT_POLYGON 0 0 0\\n"
-                "f 1/1 2/1 3/1\\n",
+                "mtllib Room_1002.mtl\n"
+                "o target\n"
+                "g faces\n"
+                "usemtl DIAGNOSTIC\n"
+                "v 0 0 0\n"
+                "vt 0 0\n"
+                "# RESPECT_POLYGON 0 0 0\n"
+                "f 1/1 2/1 3/1\n",
                 encoding="utf-8",
             )
             mtl_path = geometry / "Room_1002.mtl"
-            mtl_path.write_text("newmtl DIAGNOSTIC\\nKd 1 0 1\\n", encoding="utf-8")
+            mtl_path.write_text("newmtl DIAGNOSTIC\nKd 1 0 1\n", encoding="utf-8")
             pending = [{
                 "model": "pending.HMD",
                 "group_index": 0,
