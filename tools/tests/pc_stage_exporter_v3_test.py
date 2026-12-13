@@ -113,7 +113,7 @@ def pool_resource_from_model(model, relative_path):
 
 class GameTexturePoolTests(unittest.TestCase):
 
-    def test_local_v2_resolution_is_preserved_and_vram_pool_is_fallback_only(self):
+    def test_v2_local_lookup_is_audit_only_and_vram_pool_processes_every_polygon(self):
         local_target = make_model("local_target.HMD", [make_image()])
         fallback_target = make_split_vram_model("fallback_target.HMD")
         fallback_target.images = []
@@ -125,37 +125,58 @@ class GameTexturePoolTests(unittest.TestCase):
         self.assertEqual(local_unresolved, [])
         self.assertEqual(local_poly.material_owner, "local_target.HMD")
         self.assertEqual(local_poly.texture_resolution_scope, "model_hmd")
-        local_owner_before = local_poly.material_owner
-        local_index_before = local_poly.material_index
-        local_uv_before = local_poly.normalized_uvs
+
+        # This is the same clear-and-rebuild step V2 uses before making
+        # VRAM-space atlas pages. The local match remains in the audit, not
+        # as the final OBJ material.
+        pc.clear_local_texture_assignments([local_target])
+        self.assertIsNone(local_poly.material_owner)
+        self.assertIsNone(local_poly.material_index)
 
         donor = make_split_vram_model("stage10_donor.HMD")
         resource = pool_resource_from_model(
             donor, "STAGE10/1001/1001_A.HMD"
         )
         pool = pool_v2.GameTexturePool.from_resources([resource])
-        _session, audit = pool.resolve_models([local_target, fallback_target])
+        session, audit = pool.resolve_models([local_target, fallback_target])
 
-        self.assertEqual(local_poly.material_owner, local_owner_before)
-        self.assertEqual(local_poly.material_index, local_index_before)
-        self.assertEqual(local_poly.normalized_uvs, local_uv_before)
-        self.assertEqual(local_poly.texture_resolution_scope, "model_hmd")
-        self.assertEqual(audit["polygons"][0]["status"], "local_resolved")
-        self.assertEqual(audit["summary"]["locally_resolved_polygons"], 1)
-
-        self.assertEqual(audit["polygons"][1]["status"], "resolved")
+        self.assertEqual(
+            audit["polygons"][0]["status"],
+            "unresolved",
+        )
+        self.assertTrue(local_poly.material_owner.startswith("GAMEPOOL_UNRESOLVED_"))
+        self.assertIsNotNone(local_poly.texture_resolution_error)
+        self.assertEqual(
+            audit["polygons"][1]["status"],
+            "resolved",
+        )
         self.assertEqual(
             fallback_poly.texture_resolution_scope,
             "stage_shared_vram_composite",
         )
         self.assertTrue(fallback_poly.material_owner.startswith("GAMEPOOL_COMPOSITE_"))
-        self.assertEqual(audit["summary"]["vram_fallback_resolved_polygons"], 1)
-        self.assertEqual(audit["summary"]["unresolved_polygons"], 0)
+        self.assertEqual(audit["summary"]["vram_atlas_resolved_polygons"], 1)
+        self.assertEqual(audit["summary"]["unresolved_polygons"], 1)
+
+        # A pool output is a VRAM page atlas, not the original local HMD image.
+        atlas_source = next(
+            source for source in session.texture_sources()
+            if source.filename == fallback_poly.material_owner
+        )
+        self.assertEqual(atlas_source.images[fallback_poly.material_index].width, 256)
+        self.assertEqual(atlas_source.images[fallback_poly.material_index].h, 256)
 
     def test_global_pool_finds_texture_in_another_room_and_stitches_image_blocks(self):
         donor = make_split_vram_model("1001_HMD.HMD")
         target = make_split_vram_model("1002_HMD.HMD")
         target.images = []
+        polygon = target.polygons_by_group[0][1][0]
+        # Existing local-style material data must not bypass the V2 atlas pass.
+        polygon.material_owner = "LOCAL_ROOM_IMAGE"
+        polygon.material_index = 99
+        polygon.normalized_uvs = ((0.1, 0.1), (0.2, 0.1), (0.1, 0.2), (0.2, 0.2))
+        polygon.texture_resolution_scope = "model_hmd"
+        polygon.texture_resolution_error = None
 
         resource = pool_resource_from_model(
             donor, "stage/STAGE10/1001/1001_A.HMD"
@@ -163,17 +184,22 @@ class GameTexturePoolTests(unittest.TestCase):
         pool = pool_v2.GameTexturePool.from_resources([resource])
         session, audit = pool.resolve_models([target])
 
-        polygon = target.polygons_by_group[0][1][0]
         result = audit["polygons"][0]
         self.assertEqual(result["status"], "resolved")
         self.assertEqual(result["selected_pixel_source"], resource.relative_path)
         self.assertEqual(result["candidate_count"], 1)
         self.assertEqual(polygon.texture_resolution_scope, "stage_shared_vram_composite")
         self.assertTrue(polygon.material_owner.startswith("GAMEPOOL_COMPOSITE_"))
+        self.assertNotEqual(polygon.material_owner, "LOCAL_ROOM_IMAGE")
         self.assertEqual(audit["summary"]["uv_preserved_polygons"], 1)
 
-        source = session.texture_sources()[0]
-        entry = source.images[0]
+        source = next(
+            item for item in session.texture_sources()
+            if item.filename == polygon.material_owner
+        )
+        entry = source.images[polygon.material_index]
+        self.assertEqual(entry.width, 256)
+        self.assertEqual(entry.h, 256)
         data = source.raw
         # The page is 256 texels wide = 64 words at 4bpp.
         self.assertEqual(entry.width, 256)
