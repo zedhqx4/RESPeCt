@@ -99,10 +99,10 @@ def partition_stage_texture_resources(
 ) -> tuple[list[texture_pool_v3.TexturePoolResource], dict[str, list[texture_pool_v3.TexturePoolResource]]]:
     """Separate stage-wide banks from resources owned by individual rooms.
 
-    The complete stage is indexed once, but a sequential export only makes a
-    room's banks available to older pending rooms after that room completes
-    successfully. Files directly under STAGExx (or under non-room subfolders)
-    are treated as stage-wide banks and are available from the beginning.
+    The complete stage is indexed once. In sequential mode, the active pool
+    receives each room's banks immediately before that room's atlas pass.
+    Files directly under STAGExx (or under non-room subfolders) are treated as
+    stage-wide banks and are available from the beginning.
     """
     stage_relative = stage_dir.resolve().relative_to(
         texture_pool.resource_root
@@ -136,6 +136,15 @@ def partition_stage_texture_resources(
             stage_shared.append(resource)
 
     return stage_shared, room_resources
+
+
+def should_backtrack_after_room(room_index: int, total_room_count: int) -> bool:
+    """Delay the first look-back until room 3; then revisit after each room.
+
+    A two-room stage gets one final look-back after room 2 because there is no
+    third room to establish additional VRAM.
+    """
+    return room_index >= 2 or room_index == total_room_count - 1
 
 
 def pending_texture_records(pool_audit: dict) -> list[dict]:
@@ -1123,10 +1132,7 @@ def main(argv: Optional[list[str]] = None) -> int:
                 # pass, look back over rooms 1 and 2. From then on, revisit
                 # pending rooms after every later room. For a stage with only
                 # two rooms, perform the final look-back after room 2.
-                should_look_back = (
-                    room_index >= 2 or room_index == len(stage_rooms) - 1
-                )
-                if should_look_back:
+                if should_backtrack_after_room(room_index, len(stage_rooms)):
                     for pending_key in list(pending_rooms):
                         if pending_key == room_key:
                             continue
