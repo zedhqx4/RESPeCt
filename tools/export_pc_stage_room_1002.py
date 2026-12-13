@@ -197,8 +197,12 @@ def build_recovery_summary(
         "texture_source_scope": "1002 local resources plus rooms 1000, 1001 and 1003",
         "resolution_priority": (
             "1002 geometry-HMD images; 1002 local TIM images; 1002 local HMD "
-            "sidecars; finally donor HMD/TIM images in the fixed room order "
-            "1000, 1001, 1003"
+            "sidecars; finally donor HMD/TIM images from rooms 1000, 1001, 1003"
+        ),
+        "donor_candidate_selection": (
+            "among CLUT/BPP-compatible donor images, prefer the candidate covering "
+            "the most UV corners; fixed room/file order breaks ties; zero UV "
+            "coverage does not reject a compatible image"
         ),
         "uv_policy": (
             "UV bounds do not reject a CLUT/BPP-compatible image; coordinates "
