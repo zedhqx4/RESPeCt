@@ -556,10 +556,11 @@ class GameTexturePool:
         stitched_polygon_count = 0
         pixel_conflict_polygon_count = 0
         missing_pixel_polygon_count = 0
+        atlas_registry: dict[str, dict] = {}
 
         for model in models:
             model_resolved = 0
-            model_unresolved = 0
+            model_pending = 0
             for group_index, (group, polygons) in enumerate(model.polygons_by_group):
                 for polygon_index, polygon in enumerate(polygons):
                     if not getattr(polygon, "textured", True):
@@ -578,6 +579,12 @@ class GameTexturePool:
                     )
                     polygon.normalized_uvs = normalized_uvs
 
+                    atlas_key = (page_x, page_y, depth, palette_x, palette_y)
+                    atlas_id = (
+                        f"TPAGE_{polygon.tpage:04X}_"
+                        f"PAGE_{page_x:03d}_{page_y:03d}_D{depth}_"
+                        f"CLUT_{palette_x:03d}_{palette_y:03d}"
+                    )
                     result = {
                         "model": model.filename,
                         "group_index": group_index,
@@ -589,29 +596,42 @@ class GameTexturePool:
                         "tpage_decoded": {
                             "page_x": page_x, "page_y": page_y, "depth": depth,
                         },
+                        "atlas_id": atlas_id,
+                        "atlas_key": {
+                            "page_x": page_x,
+                            "page_y": page_y,
+                            "depth": depth,
+                            "clut_x": palette_x,
+                            "clut_y": palette_y,
+                        },
                         "raw_uvs": [list(uv) for uv in polygon.uvs],
                         "normalized_uvs": [list(uv) for uv in normalized_uvs],
                         "uv_preserved": True,
-                        "status": "unresolved",
+                        "status": "partial",
+                        "atlas_written": False,
+                        "atlas_status": "pending",
                         "candidate_count": 0,
                         "candidates": [],
+                        "reasons": [],
                         "reason": None,
                     }
 
+                    partial_reasons: list[str] = []
                     invalid_uvs = [
                         list(uv) for uv in polygon.uvs
                         if not (0 <= uv[0] <= 255 and 0 <= uv[1] <= 255)
                     ]
+
                     if depth not in bpp_by_depth:
-                        result["reason"] = f"unsupported_texture_depth_{depth}"
+                        partial_reasons.append(f"unsupported_texture_depth_{depth}")
                     elif (page_x + page_word_width > 1024 or
                           page_y + 256 > 512):
-                        result["reason"] = "tpage_window_outside_vram"
+                        partial_reasons.append("tpage_window_outside_vram")
                     elif invalid_uvs:
-                        result["reason"] = "uv_values_outside_unsigned_byte_range"
+                        partial_reasons.append("uv_values_outside_unsigned_byte_range")
                         result["out_of_range_uvs"] = invalid_uvs
                     elif not polygon.uvs:
-                        result["reason"] = "polygon_has_no_uvs"
+                        partial_reasons.append("polygon_has_no_uvs")
                     else:
                         word_coords = [
                             (page_x + (u // ppw), page_y + v)
@@ -621,12 +641,11 @@ class GameTexturePool:
                         max_word_x = max(x for x, _y in word_coords)
                         min_y = min(y for _x, y in word_coords)
                         max_y = max(y for _x, y in word_coords)
+                        required_words = (
+                            (max_word_x - min_word_x + 1) *
+                            (max_y - min_y + 1)
+                        )
 
-                        # A V2 texture is a complete 256x256 VRAM page,
-                        # not a crop of the current polygon's UV rectangle.
-                        # Index every upload intersecting that page so the
-                        # generated atlas remains valid for other polygons
-                        # that use different UV regions of the same page.
                         pixel_uploads = self.pixel_uploads_for_region(
                             depth,
                             page_x,
@@ -646,42 +665,57 @@ class GameTexturePool:
                             "intersecting_resource_count": len(pixel_resources),
                             "intersecting_image_count": len(pixel_uploads),
                             "composition_policy": (
-                                "merge disjoint uploads; identical overlaps are equivalent; "
-                                "different overlapping bytes are unresolved without load order"
+                                "merge disjoint uploads; write available page data even "
+                                "when requested UV words remain missing; conflicting "
+                                "overlaps use a stable first-writer atlas and remain pending"
                             ),
                         }
 
+                        page_data = bytes(page_word_width * 256 * 2)
+                        sampled_pixels = bytes(required_words * 2)
+                        pixel_coverage = {
+                            "required_words": required_words,
+                            "covered_words": 0,
+                            "missing_words": required_words,
+                            "conflicting_words": 0,
+                            "conflict_sample": None,
+                        }
+                        contributors: list[TexturePoolResource] = []
+
                         if not pixel_uploads:
-                            result["reason"] = (
+                            partial_reasons.append(
                                 "no_game_resource_intersects_uv_pixel_region"
                             )
                             missing_pixel_polygon_count += 1
                         else:
                             try:
-                                page_data, sampled_pixels, pixel_coverage, contributors = (
-                                    _build_composite_page(
-                                        pixel_uploads,
-                                        self.payload_cache,
-                                        page_x, page_y, depth,
-                                        min_word_x, max_word_x, min_y, max_y,
-                                    )
+                                (
+                                    page_data,
+                                    sampled_pixels,
+                                    pixel_coverage,
+                                    contributors,
+                                ) = _build_composite_page(
+                                    pixel_uploads,
+                                    self.payload_cache,
+                                    page_x, page_y, depth,
+                                    min_word_x, max_word_x, min_y, max_y,
                                 )
                             except (OSError, ValueError, IndexError) as exc:
-                                result["reason"] = "game_pool_pixel_payload_error"
                                 result["pixel_payload_error"] = str(exc)
+                                partial_reasons.append("game_pool_pixel_payload_error")
+                                pixel_conflict_polygon_count += 0
                                 contributors = []
-                                page_data = b""
-                                sampled_pixels = b""
+                                page_data = bytes(page_word_width * 256 * 2)
+                                sampled_pixels = bytes(required_words * 2)
                                 pixel_coverage = {
-                                    "required_words": (max_word_x - min_word_x + 1) *
-                                                      (max_y - min_y + 1),
+                                    "required_words": required_words,
                                     "covered_words": 0,
-                                    "missing_words": 0,
+                                    "missing_words": required_words,
                                     "conflicting_words": 0,
                                     "conflict_sample": None,
                                 }
 
-                            if result["reason"] is None:
+                            if result.get("pixel_payload_error") is None:
                                 result["pixel_composition"] = pixel_coverage
                                 result["pixel_sources"] = [
                                     resource.relative_path
@@ -690,188 +724,207 @@ class GameTexturePool:
                                 result["pixel_sources_omitted"] = max(
                                     0, len(contributors) - 8
                                 )
-
                                 if pixel_coverage["conflicting_words"]:
-                                    result["reason"] = (
+                                    partial_reasons.append(
                                         "ambiguous_game_pool_pixel_uploads_conflict"
                                     )
                                     pixel_conflict_polygon_count += 1
-                                elif pixel_coverage["missing_words"]:
-                                    result["reason"] = (
+                                if pixel_coverage["missing_words"]:
+                                    partial_reasons.append(
                                         "no_stage_vram_uploads_cover_uv_region"
                                     )
                                     missing_pixel_polygon_count += 1
-                                else:
-                                    palette_resources = (
-                                        self.palette_resources(
-                                            palette_x, palette_y, palette_width
-                                        )
-                                        if palette_width else [None]
-                                    )
-                                    combination_limit = 4096
-                                    palette_candidates = []
-                                    candidate_errors = []
-                                    for palette_resource in palette_resources[
-                                        :combination_limit
-                                    ]:
-                                        try:
-                                            palette_data = (
-                                                _build_palette(
-                                                    palette_resource,
-                                                    self.payload_cache,
-                                                    palette_x,
-                                                    palette_y,
-                                                    palette_width,
-                                                )
-                                                if palette_resource is not None else b""
-                                            )
-                                        except (OSError, ValueError, IndexError) as exc:
-                                            candidate_errors.append({
-                                                "palette_source": (
-                                                    palette_resource.relative_path
-                                                    if palette_resource else None
-                                                ),
-                                                "error": str(exc),
-                                            })
-                                            continue
-                                        fingerprint = hashlib.sha256(
-                                            sampled_pixels + palette_data
-                                        ).hexdigest()
-                                        palette_candidates.append((
-                                            palette_resource, palette_data, fingerprint
-                                        ))
 
-                                    result["candidate_count"] = len(palette_candidates)
-                                    result["candidate_search"] = {
-                                        "pixel_resource_count": len(pixel_resources),
-                                        "pixel_upload_count": len(pixel_uploads),
-                                        "palette_resource_count": len(palette_resources),
-                                        "combinations_checked": min(
-                                            len(palette_resources), combination_limit
-                                        ),
-                                        "combination_limit": combination_limit,
-                                        "search_truncated": (
-                                            len(palette_resources) > combination_limit
-                                        ),
-                                    }
-                                    result["candidates"] = [
-                                        {
-                                            "pixel_sources": [
-                                                resource.relative_path
-                                                for resource in contributors[:8]
-                                            ],
-                                            "pixel_sources_omitted": max(
-                                                0, len(contributors) - 8
-                                            ),
-                                            "palette_source": (
-                                                palette_resource.relative_path
-                                                if palette_resource else None
-                                            ),
-                                            "palette_resource_id": (
-                                                palette_resource.resource_id
-                                                if palette_resource else None
-                                            ),
-                                            "fingerprint": fingerprint,
-                                        }
-                                        for palette_resource, _palette_data, fingerprint
-                                        in palette_candidates[:8]
-                                    ]
-                                    result["candidates_omitted"] = max(
-                                        0, len(palette_candidates) - 8
-                                    )
-                                    if candidate_errors:
-                                        result["candidate_error_count"] = len(candidate_errors)
-                                        result["candidate_errors"] = candidate_errors[:8]
-                                        result["candidate_errors_omitted"] = max(
-                                            0, len(candidate_errors) - 8
-                                        )
-
-                                    fingerprints = {
-                                        fingerprint
-                                        for _resource, _data, fingerprint
-                                        in palette_candidates
-                                    }
-                                    if not palette_candidates:
-                                        result["reason"] = (
-                                            "no_game_resource_contains_requested_clut"
-                                            if palette_width else
-                                            "no_complete_stage_pool_candidate"
-                                        )
-                                    elif result["candidate_search"]["search_truncated"]:
-                                        result["reason"] = (
-                                            "game_pool_candidate_search_limit_reached"
-                                        )
-                                    elif len(fingerprints) > 1:
-                                        result["reason"] = (
-                                            "ambiguous_game_pool_palette_candidates_differ"
-                                        )
-                                    else:
-                                        palette_resource, palette_data, fingerprint = sorted(
-                                            palette_candidates,
-                                            key=lambda item: (
-                                                item[0].resource_id if item[0] else ""
-                                            ),
-                                        )[0]
-                                        built = BuiltPage(
-                                            page_data,
-                                            palette_data,
-                                            fingerprint,
-                                            page_x,
-                                            page_y,
-                                            page_word_width,
-                                            depth,
-                                            bpp_by_depth[depth],
-                                            palette_x,
-                                            palette_y,
-                                            palette_width,
-                                        )
-                                        owner, material_index = session.add_page(
-                                            contributors,
-                                            palette_resource,
-                                            (page_x, page_y, depth, palette_x, palette_y),
-                                            built,
-                                        )
-                                        polygon.material_owner = owner
-                                        polygon.material_index = material_index
-                                        polygon.palette_row = 0
-                                        polygon.texture_resolution_scope = (
-                                            "stage_shared_vram_composite"
-                                        )
-                                        polygon.texture_resolution_error = None
-                                        selected_pixel_sources = [
-                                            resource.relative_path
-                                            for resource in contributors
-                                        ]
-                                        result.update({
-                                            "status": "resolved",
-                                            "selected_pixel_sources": selected_pixel_sources,
-                                            "selected_pixel_source": (
-                                                selected_pixel_sources[0]
-                                                if len(selected_pixel_sources) == 1 else None
-                                            ),
-                                            "selected_palette_source": (
-                                                palette_resource.relative_path
-                                                if palette_resource else None
-                                            ),
-                                            "selected_palette_resource_id": (
-                                                palette_resource.resource_id
-                                                if palette_resource else None
-                                            ),
-                                            "equivalent_candidate_count": len(
-                                                palette_candidates
-                                            ),
-                                            "reason": None,
-                                        })
-                                        if len(contributors) > 1:
-                                            stitched_polygon_count += 1
-
-                    if polygon.material_index is None:
-                        diagnostic_key = (
-                            page_x, page_y, depth, palette_x, palette_y
+                        # Resolve the palette independently from page coverage.
+                        # A missing or ambiguous CLUT must not prevent writing
+                        # the page atlas: a diagnostic palette is used until a
+                        # later room provides a usable CLUT.
+                        palette_resources = (
+                            self.palette_resources(
+                                palette_x, palette_y, palette_width
+                            )
+                            if palette_width else [None]
                         )
+                        combination_limit = 4096
+                        palette_candidates = []
+                        candidate_errors = []
+                        for palette_resource in palette_resources[:combination_limit]:
+                            try:
+                                palette_data = (
+                                    _build_palette(
+                                        palette_resource,
+                                        self.payload_cache,
+                                        palette_x,
+                                        palette_y,
+                                        palette_width,
+                                    )
+                                    if palette_resource is not None else b""
+                                )
+                            except (OSError, ValueError, IndexError) as exc:
+                                candidate_errors.append({
+                                    "palette_source": (
+                                        palette_resource.relative_path
+                                        if palette_resource else None
+                                    ),
+                                    "error": str(exc),
+                                })
+                                continue
+                            fingerprint = hashlib.sha256(
+                                sampled_pixels + palette_data
+                            ).hexdigest()
+                            palette_candidates.append((
+                                palette_resource, palette_data, fingerprint
+                            ))
+
+                        result["candidate_count"] = len(palette_candidates)
+                        result["candidate_search"] = {
+                            "pixel_resource_count": len(pixel_resources),
+                            "pixel_upload_count": len(pixel_uploads),
+                            "palette_resource_count": len(palette_resources),
+                            "combinations_checked": min(
+                                len(palette_resources), combination_limit
+                            ),
+                            "combination_limit": combination_limit,
+                            "search_truncated": (
+                                len(palette_resources) > combination_limit
+                            ),
+                        }
+                        result["candidates"] = [
+                            {
+                                "pixel_sources": [
+                                    resource.relative_path
+                                    for resource in contributors[:8]
+                                ],
+                                "pixel_sources_omitted": max(
+                                    0, len(contributors) - 8
+                                ),
+                                "palette_source": (
+                                    palette_resource.relative_path
+                                    if palette_resource else None
+                                ),
+                                "palette_resource_id": (
+                                    palette_resource.resource_id
+                                    if palette_resource else None
+                                ),
+                                "fingerprint": fingerprint,
+                            }
+                            for palette_resource, _palette_data, fingerprint
+                            in palette_candidates[:8]
+                        ]
+                        result["candidates_omitted"] = max(
+                            0, len(palette_candidates) - 8
+                        )
+                        if candidate_errors:
+                            result["candidate_error_count"] = len(candidate_errors)
+                            result["candidate_errors"] = candidate_errors[:8]
+                            result["candidate_errors_omitted"] = max(
+                                0, len(candidate_errors) - 8
+                            )
+
+                        fingerprints = {
+                            fingerprint
+                            for _resource, _data, fingerprint in palette_candidates
+                        }
+                        if not palette_candidates and palette_width:
+                            partial_reasons.append(
+                                "no_game_resource_contains_requested_clut"
+                            )
+                        if result["candidate_search"]["search_truncated"]:
+                            partial_reasons.append(
+                                "game_pool_candidate_search_limit_reached"
+                            )
+                        if len(fingerprints) > 1:
+                            partial_reasons.append(
+                                "ambiguous_game_pool_palette_candidates_differ"
+                            )
+
+                        if palette_candidates:
+                            palette_resource, palette_data, fingerprint = sorted(
+                                palette_candidates,
+                                key=lambda item: (
+                                    item[0].resource_id if item[0] else ""
+                                ),
+                            )[0]
+                        else:
+                            palette_resource = None
+                            if palette_width:
+                                palette = bytearray(palette_width * 2)
+                                if palette_width > 1:
+                                    palette[2:4] = b"\x1f\x7c"
+                                palette_data = bytes(palette)
+                            else:
+                                palette_data = b""
+                            fingerprint = hashlib.sha256(
+                                sampled_pixels + palette_data
+                            ).hexdigest()
+
+                        built = BuiltPage(
+                            page_data,
+                            palette_data,
+                            fingerprint,
+                            page_x,
+                            page_y,
+                            page_word_width,
+                            depth,
+                            bpp_by_depth[depth],
+                            palette_x,
+                            palette_y,
+                            palette_width,
+                        )
+                        owner, material_index = session.add_page(
+                            contributors,
+                            palette_resource,
+                            atlas_key,
+                            built,
+                        )
+                        polygon.material_owner = owner
+                        polygon.material_index = material_index
+                        polygon.palette_row = 0
+                        polygon.texture_resolution_scope = (
+                            "stage_shared_vram_composite_partial"
+                            if partial_reasons else
+                            "stage_shared_vram_composite"
+                        )
+                        polygon.texture_resolution_error = (
+                            sorted(set(partial_reasons))[0]
+                            if partial_reasons else None
+                        )
+                        result.update({
+                            "status": "partial" if partial_reasons else "resolved",
+                            "atlas_written": True,
+                            "atlas_status": (
+                                "pending" if partial_reasons else "complete"
+                            ),
+                            "selected_pixel_sources": [
+                                resource.relative_path for resource in contributors
+                            ],
+                            "selected_pixel_source": (
+                                contributors[0].relative_path
+                                if len(contributors) == 1 else None
+                            ),
+                            "selected_palette_source": (
+                                palette_resource.relative_path
+                                if palette_resource else None
+                            ),
+                            "selected_palette_resource_id": (
+                                palette_resource.resource_id
+                                if palette_resource else None
+                            ),
+                            "reason": (
+                                sorted(set(partial_reasons))[0]
+                                if partial_reasons else None
+                            ),
+                            "reasons": sorted(set(partial_reasons)),
+                        })
+                        if len(contributors) > 1:
+                            stitched_polygon_count += 1
+
+                    # Invalid TPAGE/UV cases still receive and export a complete
+                    # diagnostic page so the OBJ keeps its UV coordinates. They
+                    # remain registered as a generated-but-pending atlas.
+                    if polygon.material_index is None:
                         owner, material_index = session.add_placeholder(
-                            model.filename, diagnostic_key,
-                            page_x, page_y, depth,
+                            model.filename, atlas_key, page_x, page_y, depth
                         )
                         polygon.material_owner = owner
                         polygon.material_index = material_index
@@ -879,40 +932,97 @@ class GameTexturePool:
                         polygon.texture_resolution_scope = (
                             "game_pool_uv_preserved_placeholder"
                         )
-                        polygon.texture_resolution_error = (
-                            result["reason"] or "unresolved"
-                        )
-                        result["diagnostic_material"] = owner
-                        model_unresolved += 1
-                    else:
+                        reasons = sorted(set(partial_reasons or ["unresolved"]))
+                        polygon.texture_resolution_error = reasons[0]
+                        result.update({
+                            "status": "partial",
+                            "atlas_written": True,
+                            "atlas_status": "pending",
+                            "reason": reasons[0],
+                            "reasons": reasons,
+                            "diagnostic_material": owner,
+                        })
+
+                    if result["status"] == "resolved":
                         model_resolved += 1
+                    else:
+                        model_pending += 1
 
                     status_counts[result["status"]] = (
                         status_counts.get(result["status"], 0) + 1
                     )
                     polygon_reports.append(result)
 
+                    atlas_state = atlas_registry.setdefault(atlas_id, {
+                        "atlas_id": atlas_id,
+                        "atlas_key": result["atlas_key"],
+                        "generated": True,
+                        "status": "complete",
+                        "polygon_count": 0,
+                        "polygons": [],
+                        "reasons": [],
+                        "pixel_sources": [],
+                        "palette_sources": [],
+                    })
+                    atlas_state["polygon_count"] += 1
+                    atlas_state["polygons"].append({
+                        "model": model.filename,
+                        "group_index": group_index,
+                        "group_kind": group.kind,
+                        "polygon_index": polygon_index,
+                        "status": result["status"],
+                    })
+                    if result["status"] != "resolved":
+                        atlas_state["status"] = "pending"
+                        atlas_state["reasons"] = sorted(set(
+                            atlas_state["reasons"] + result.get("reasons", [
+                                result.get("reason") or "unresolved"
+                            ])
+                        ))
+                    atlas_state["pixel_sources"] = sorted(set(
+                        atlas_state["pixel_sources"] +
+                        result.get("selected_pixel_sources", [])
+                    ))
+                    selected_palette_source = result.get("selected_palette_source")
+                    if selected_palette_source:
+                        atlas_state["palette_sources"] = sorted(set(
+                            atlas_state["palette_sources"] + [selected_palette_source]
+                        ))
+
             model_reports.append({
                 "model": model.filename,
                 "resolved_polygons": model_resolved,
                 "vram_atlas_resolved_polygons": model_resolved,
-                "unresolved_polygons": model_unresolved,
+                "pending_polygons": model_pending,
+                "unresolved_polygons": model_pending,
             })
 
+        atlas_records = sorted(
+            atlas_registry.values(),
+            key=lambda item: item["atlas_id"],
+        )
+        complete_atlas_count = sum(
+            1 for atlas in atlas_records if atlas["status"] == "complete"
+        )
+        pending_atlas_count = len(atlas_records) - complete_atlas_count
+        unresolved_polygon_count = (
+            status_counts.get("partial", 0) + status_counts.get("unresolved", 0)
+        )
+
         return session, {
-            "mode": "stage_shared_vram_composite",
+            "mode": "stage_shared_vram_atlas_first",
             "uv_policy": (
                 "all original UVs retained; normalized against 256x256 UV address space; "
                 "no clamp or discard"
             ),
             "resource_policy": (
-                "global VRAM coordinates; non-overlapping upload fragments from multiple "
-                "files may be composed; identical overlaps are equivalent; differing "
-                "overlaps remain ambiguous without runtime upload order"
+                "merge available same-stage uploads into a full 256x256 page; always write "
+                "the atlas when a polygon references it, leave unavailable words empty, "
+                "and keep incomplete or conflicting regions pending for later refresh"
             ),
             "payload_policy": (
                 "source bytes are read only for image uploads intersecting the requested "
-                "UV region and palette candidates; payloads use a bounded LRU cache"
+                "TPAGE page and palette candidates; payloads use a bounded LRU cache"
             ),
             "summary": {
                 "texture_pool_resource_count": len(self.resources),
@@ -920,8 +1030,12 @@ class GameTexturePool:
                 "polygon_status_counts": status_counts,
                 "resolved_polygons": status_counts.get("resolved", 0),
                 "vram_atlas_resolved_polygons": status_counts.get("resolved", 0),
-                "unresolved_polygons": status_counts.get("unresolved", 0),
+                "partial_atlas_polygons": status_counts.get("partial", 0),
+                "unresolved_polygons": unresolved_polygon_count,
                 "uv_preserved_polygons": len(polygon_reports),
+                "generated_atlas_count": len(atlas_records),
+                "complete_atlas_count": complete_atlas_count,
+                "pending_atlas_count": pending_atlas_count,
                 "selected_texture_resource_count": len(session.selected_resources),
                 "diagnostic_placeholder_count": session.placeholder_count,
                 "stitched_from_multiple_resources": stitched_polygon_count,
@@ -936,6 +1050,11 @@ class GameTexturePool:
                 },
             },
             "models": model_reports,
+            "atlases": atlas_records,
+            "pending_atlases": [
+                atlas for atlas in atlas_records
+                if atlas["status"] != "complete"
+            ],
             "polygons": polygon_reports,
         }
 
