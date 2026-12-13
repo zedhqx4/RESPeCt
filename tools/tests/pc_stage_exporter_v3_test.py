@@ -182,5 +182,81 @@ class ReuseTests(unittest.TestCase):
                 )
 
 
+    def test_pending_room_copies_existing_atlas_and_recovers_only_pending_polygon(self):
+        target = make_model("pending.HMD")
+        donor = make_model("donor.HMD")
+        resource = make_resource(donor, "STAGE10/1001/donor.HMD")
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            donor_png = root / "donor.png"
+            candidate = self.candidate(donor_png, "donor-page", 481, resource)
+            donor_before = donor_png.read_bytes()
+
+            room_root = root / "STAGE10" / "1002"
+            geometry = room_root / "geometry"
+            geometry.mkdir(parents=True)
+            obj_path = geometry / "Room_1002_textured.obj"
+            obj_path.write_text(
+                "mtllib Room_1002.mtl\\n"
+                "o target\\n"
+                "g faces\\n"
+                "usemtl DIAGNOSTIC\\n"
+                "v 0 0 0\\n"
+                "vt 0 0\\n"
+                "# RESPECT_POLYGON 0 0 0\\n"
+                "f 1/1 2/1 3/1\\n",
+                encoding="utf-8",
+            )
+            mtl_path = geometry / "Room_1002.mtl"
+            mtl_path.write_text("newmtl DIAGNOSTIC\\nKd 1 0 1\\n", encoding="utf-8")
+            pending = [{
+                "model": "pending.HMD",
+                "group_index": 0,
+                "group_kind": "GT4",
+                "polygon_index": 0,
+                "reason": "no_game_resource_covers_uv_bounds_and_clut",
+            }]
+            manifest = {
+                "files": {
+                    "textured_obj": "geometry/Room_1002_textured.obj",
+                    "mtl": "geometry/Room_1002.mtl",
+                },
+                "textures": {"pending_polygons": pending},
+            }
+            state = {
+                "stage": "10",
+                "room": "1002",
+                "manifest": manifest,
+                "runtime": {"models": [target]},
+                "pending_polygons": pending,
+                "recovered_polygons": [],
+                "copied_atlas_ids": [],
+                "atlas_reuse_events": [],
+            }
+
+            outcome = reuse.recover_pending_room(state, [candidate], root)
+            recovered_png = (
+                room_root / "textures" / "RECOVERED_ATLASES" / "donor-page.png"
+            )
+            updated_obj = obj_path.read_text(encoding="utf-8")
+            updated_mtl = mtl_path.read_text(encoding="utf-8")
+
+            self.assertEqual(outcome["pending_after"], 0)
+            self.assertEqual(state["pending_polygons"], [])
+            self.assertTrue(recovered_png.is_file())
+            self.assertEqual(recovered_png.read_bytes(), donor_before)
+            self.assertEqual(donor_png.read_bytes(), donor_before)
+            self.assertIn("usemtl PCV3_ATLAS_donor-page", updated_obj)
+            self.assertIn("map_Kd ../textures/RECOVERED_ATLASES/donor-page.png", updated_mtl)
+            self.assertEqual(
+                [x for x in updated_obj.splitlines() if x.startswith(("v ", "vt ", "f "))],
+                [
+                    "v 0 0 0",
+                    "vt 0 0",
+                    "f 1/1 2/1 3/1",
+                ],
+            )
+
 if __name__ == "__main__":
     unittest.main()

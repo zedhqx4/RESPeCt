@@ -40,3 +40,7 @@ Use --stage 10 or --room 1002 to filter processing.
 
 V1/V2 scripts and the V2 texture-pool module are untouched. Marker emission is
 an optional shared-writer argument and stays disabled for V1/V2 callers.
+
+The exporter refuses to run over any non-empty output directory for a room.
+Use a new --output path for a fresh extraction; existing room output is treated
+as immutable so a retry cannot silently rewrite already-exported atlas files.
