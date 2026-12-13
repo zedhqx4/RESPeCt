@@ -128,7 +128,7 @@ class GameTexturePoolTests(unittest.TestCase):
         self.assertEqual(result["status"], "resolved")
         self.assertEqual(result["selected_pixel_source"], resource.relative_path)
         self.assertEqual(result["candidate_count"], 1)
-        self.assertEqual(polygon.texture_resolution_scope, "game_wide_shared_vram_composite")
+        self.assertEqual(polygon.texture_resolution_scope, "stage_shared_vram_composite")
         self.assertTrue(polygon.material_owner.startswith("GAMEPOOL_COMPOSITE_"))
         self.assertEqual(audit["summary"]["uv_preserved_polygons"], 1)
 
@@ -268,7 +268,7 @@ class GameTexturePoolTests(unittest.TestCase):
             "COMMON/PALETTE.HMD",
         )
         self.assertEqual(polygon.texture_resolution_scope,
-                         "game_wide_shared_vram_composite")
+                         "stage_shared_vram_composite")
         self.assertEqual(pixel_resource.load_count, 1)
         self.assertEqual(palette_resource.load_count, 1)
         self.assertEqual(
