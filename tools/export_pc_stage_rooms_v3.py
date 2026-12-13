@@ -374,6 +374,26 @@ def build_global_texture_audit(
     }
 
 
+def clear_local_texture_assignments(
+    models: list[shared.HmdModel],
+) -> None:
+    """Match V2: keep the scoped lookup as an audit, then rebuild VRAM pages.
+
+    The local resolver is useful as a diagnostic baseline, but V2 does not
+    export its image-relative assignments. It clears them before the pool
+    resolves every textured polygon into a full 256x256 VRAM page/CLUT atlas.
+    """
+    for model in models:
+        for _group, polygons in model.polygons_by_group:
+            for polygon in polygons:
+                polygon.material_owner = None
+                polygon.material_index = None
+                polygon.palette_row = 0
+                polygon.normalized_uvs = ()
+                polygon.texture_resolution_error = None
+                polygon.texture_resolution_scope = None
+
+
 def attach_scoped_resolution_to_audit(
     audit: dict,
     models: list[shared.HmdModel],
@@ -571,6 +591,10 @@ def export_pc_room(
     )
     attach_scoped_resolution_to_audit(global_texture_audit, mesh_models)
 
+    # Match V2 exactly: the local lookup is recorded for audit purposes,
+    # then its image-relative assignments are cleared. Every textured polygon
+    # must pass through the VRAM pool so it receives a 256x256 page/CLUT atlas.
+    clear_local_texture_assignments(mesh_models)
     pool_session, pool_audit = texture_pool.resolve_models(mesh_models)
     audit_by_key = {
         (record["model"], record["group_index"], record["polygon_index"]): record
@@ -581,9 +605,9 @@ def export_pc_room(
         if key in audit_by_key:
             audit_by_key[key]["stage_vram_fallback"] = result
 
-    # Keep local source bytes available for locally resolved materials, and
-    # append the synthesized VRAM pages selected by the fallback pool.
-    all_texture_sources = local_texture_sources + pool_session.texture_sources()
+    # V2 exports only the VRAM pages/CLUT atlases built by its pool.
+    # Do not pass local image sources through as substitute materials.
+    all_texture_sources = pool_session.texture_sources()
     unresolved = [
         polygon
         for model in mesh_models
@@ -718,18 +742,9 @@ def export_pc_room(
         ],
         "textures": {
             **manifest["textures"],
-            "local_resolved_polygon_count": sum(
-                1 for model in mesh_models
-                for _group, polygons in model.polygons_by_group
-                for polygon in polygons
-                if getattr(polygon, "textured", True) and
-                   polygon.material_index is not None and
-                   polygon.texture_resolution_scope in (
-                       "model_hmd", "room_tim", "room_hmd_sidecar", "fallback"
-                   )
-            ),
+            "local_resolved_polygon_count": global_texture_audit["summary"]["existing_scoped_resolved"],
             "local_unresolved_polygon_count": len(legacy_unresolved),
-            "stage_vram_fallback_resolved_polygon_count": pool_audit["summary"]["vram_fallback_resolved_polygons"],
+            "stage_vram_fallback_resolved_polygon_count": pool_audit["summary"]["vram_atlas_resolved_polygons"],
             "unresolved_polygon_count": len(unresolved),
             "uv_preserved_polygon_count": pool_audit["summary"]["uv_preserved_polygons"],
             "diagnostic_placeholder_count": pool_session.placeholder_count,
