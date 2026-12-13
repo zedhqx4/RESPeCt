@@ -950,25 +950,35 @@ def main(argv: Optional[list[str]] = None) -> int:
                             root, stage_dir, room_dir, args.output,
                             stage_pool, args.rotation_x, args.face_direction,
                         )
-                        pending = manifest["textures"].get("pending_polygons", [])
+                        pending_atlases = manifest["textures"].get("pending_atlases", [])
+                        pending_polygons = manifest["textures"].get("pending_polygons", [])
                         history = [{
                             "event": "single_room_full_stage_pool_pass",
-                            "pending_polygon_count": len(pending),
+                            "generated_atlas_count": manifest["textures"].get("generated_atlas_count", 0),
+                            "complete_atlas_count": manifest["textures"].get("complete_atlas_count", 0),
+                            "pending_atlas_count": len(pending_atlases),
+                            "pending_polygon_count": len(pending_polygons),
+                            "atlas_ids_written": [
+                                atlas.get("atlas_id")
+                                for atlas in manifest["textures"].get("atlas_registry", [])
+                            ],
                         }]
                         persist_backtracking_manifest(
                             args.output, manifest, stage_dir.name,
                             room_dir.name.upper(), 0, args.max_retries,
                             history,
                             "single_room_diagnostic_no_other_rooms_selected"
-                            if pending else "all_textures_resolved",
+                            if pending_atlases else "all_atlases_complete",
                         )
                         reports_by_room[room_key] = manifest
-                        if pending:
+                        if pending_atlases:
                             pending_rooms[room_key] = {
                                 "stage_dir": stage_dir,
                                 "room_dir": room_dir,
+                                "manifest": manifest,
                                 "attempts": 0,
-                                "pending_polygons": pending,
+                                "pending_atlases": pending_atlases,
+                                "pending_polygons": pending_polygons,
                                 "history": history,
                                 "stopped_reason": (
                                     "single_room_diagnostic_no_other_rooms_selected"
@@ -1001,14 +1011,34 @@ def main(argv: Optional[list[str]] = None) -> int:
             stage_retry_attempts = 0
             stage_resolved_after_backtracking = 0
 
+            atlas_registry_by_room = {}
+
             for _stage_dir, room_dir in stage_rooms:
                 room = room_dir.name.upper()
                 room_key = f"{stage_dir.name}/{room}"
+
+                # Admit the current room's own uploads BEFORE building its
+                # atlases. Room N is processed with stage banks + rooms 1..N.
+                # This avoids exporting a room without texture data already
+                # present in its own files.
+                new_resources = active_pool.add_resources(
+                    room_resource_map.get(room, [])
+                )
+                room_vram_contributions.append({
+                    "stage": stage_dir.name,
+                    "room": room,
+                    "texture_banks_added": len(new_resources),
+                    "active_texture_banks": len(active_pool.resources),
+                })
+                print(
+                    f"[PC-V3-VRAM] {stage_dir.name}/{room}: "
+                    f"{len(new_resources)} new texture bank(s) admitted before atlas build; "
+                    f"{len(active_pool.resources)} active bank(s)"
+                )
+
                 try:
-                    # V2's local resolver always runs first inside export_pc_room.
-                    # The active pool contains only stage-wide banks and rooms
-                    # that have already completed; the current room is admitted
-                    # only after this first export succeeds.
+                    # Always write every atlas referenced by this room. Missing
+                    # pixels or CLUTs make an atlas pending, never suppress it.
                     manifest = export_pc_room(
                         root, stage_dir, room_dir, args.output,
                         active_pool, args.rotation_x, args.face_direction,
@@ -1023,167 +1053,190 @@ def main(argv: Optional[list[str]] = None) -> int:
                         f"[PC-SKIP] {stage_dir.name}/{room}: {exc}",
                         file=sys.stderr,
                     )
-                    continue
+                    # Even a room whose geometry export failed may have
+                    # introduced VRAM banks useful to earlier pending rooms.
+                    manifest = None
 
-                reports_by_room[room_key] = manifest
+                if manifest is not None:
+                    reports_by_room[room_key] = manifest
+                    atlas_registry_by_room[room_key] = (
+                        manifest["textures"].get("atlas_registry", [])
+                    )
+                    current_pending_atlases = manifest["textures"].get(
+                        "pending_atlases", []
+                    )
+                    current_pending_polygons = manifest["textures"].get(
+                        "pending_polygons", []
+                    )
+                    current_history = [{
+                        "event": "initial_atlas_export",
+                        "generated_atlas_count": manifest["textures"].get(
+                            "generated_atlas_count", 0
+                        ),
+                        "complete_atlas_count": manifest["textures"].get(
+                            "complete_atlas_count", 0
+                        ),
+                        "pending_atlas_count": len(current_pending_atlases),
+                        "pending_polygon_count": len(current_pending_polygons),
+                        "atlas_ids_written": [
+                            atlas.get("atlas_id")
+                            for atlas in manifest["textures"].get("atlas_registry", [])
+                        ],
+                    }]
+                    current_stop_reason = (
+                        "all_atlases_complete" if not current_pending_atlases else None
+                    )
+                    persist_backtracking_manifest(
+                        args.output, manifest, stage_dir.name, room,
+                        0, args.max_retries, current_history, current_stop_reason,
+                    )
+                    if current_pending_atlases:
+                        pending_rooms[room_key] = {
+                            "stage_dir": stage_dir,
+                            "room_dir": room_dir,
+                            "manifest": manifest,
+                            "attempts": 0,
+                            "pending_atlases": current_pending_atlases,
+                            "pending_polygons": current_pending_polygons,
+                            "history": current_history,
+                            "stopped_reason": None,
+                        }
 
-                # A room that exported geometry successfully contributes its
-                # own texture uploads even when some of its polygons remain
-                # pending. Texture misses are deferred, not fatal room errors.
-                new_resources = active_pool.add_resources(
-                    room_resource_map.get(room, [])
-                )
-                room_vram_contributions.append({
-                    "stage": stage_dir.name,
-                    "room": room,
-                    "texture_banks_added": len(new_resources),
-                    "active_texture_banks": len(active_pool.resources),
-                })
-                print(
-                    f"[PC-V3-VRAM] {stage_dir.name}/{room}: "
-                    f"{len(new_resources)} new texture bank(s) established; "
-                    f"{len(active_pool.resources)} active bank(s)"
-                )
+                # Once room N has been examined, give every older incomplete
+                # room one pass with the now-expanded active pool. Do this after
+                # every subsequent room, even when this room supplied no novel
+                # bank: the ledger, not a premature texture failure, controls it.
+                for pending_key in list(pending_rooms):
+                    if pending_key == room_key:
+                        continue
+                    state = pending_rooms.get(pending_key)
+                    if state is None:
+                        continue
+                    if state["stage_dir"].resolve() != stage_dir.resolve():
+                        continue
+                    if state["attempts"] >= args.max_retries:
+                        state["stopped_reason"] = "retry_limit_reached"
+                        continue
 
-                # Register the current room's unresolved polygons only after
-                # its first successful export and after its own VRAM banks are
-                # admitted. This gives it one immediate retry against that newly
-                # established VRAM, then future rooms can trigger further retries.
-                current_pending = manifest["textures"].get("pending_polygons", [])
-                current_history = [{
-                    "event": "initial_export",
-                    "pending_polygon_count": len(current_pending),
-                }]
-                current_stop_reason = (
-                    "all_textures_resolved" if not current_pending else None
-                )
-                persist_backtracking_manifest(
-                    args.output, manifest, stage_dir.name, room,
-                    0, args.max_retries, current_history, current_stop_reason,
-                )
-                if current_pending:
-                    pending_rooms[room_key] = {
-                        "stage_dir": stage_dir,
-                        "room_dir": room_dir,
-                        "manifest": manifest,
-                        "attempts": 0,
-                        "pending_polygons": current_pending,
-                        "history": current_history,
-                        "stopped_reason": None,
-                    }
+                    pending_stage_dir = state["stage_dir"]
+                    pending_room_dir = state["room_dir"]
+                    pending_stage = pending_stage_dir.name
+                    pending_room = pending_room_dir.name.upper()
+                    before_atlases = len(state["pending_atlases"])
+                    before_polygons = len(state["pending_polygons"])
+                    state["attempts"] += 1
+                    attempt_number = state["attempts"]
+                    stage_retry_attempts += 1
+                    print(
+                        f"[PC-V3-RETRY] {pending_stage}/{pending_room}: "
+                        f"attempt {attempt_number}/{args.max_retries} after "
+                        f"{stage_dir.name}/{room}; {before_atlases} incomplete "
+                        f"atlas(es), {before_polygons} polygon reference(s)"
+                    )
 
-                # Each newly completed room that contributes VRAM triggers a
-                # look-back pass over all still-pending earlier rooms.
-                if new_resources and pending_rooms:
-                    for pending_key in list(pending_rooms):
-                        state = pending_rooms.get(pending_key)
-                        if state is None:
-                            continue
-                        # Never retry across stage boundaries: each STAGExx has
-                        # its own independent VRAM timeline and resource pool.
-                        if state["stage_dir"].resolve() != stage_dir.resolve():
-                            continue
-                        if state["attempts"] >= args.max_retries:
-                            state["stopped_reason"] = "retry_limit_reached"
-                            continue
-
-                        pending_stage_dir = state["stage_dir"]
-                        pending_room_dir = state["room_dir"]
-                        pending_stage = pending_stage_dir.name
-                        pending_room = pending_room_dir.name.upper()
-                        before = len(state["pending_polygons"])
-                        state["attempts"] += 1
-                        attempt_number = state["attempts"]
-                        stage_retry_attempts += 1
-                        print(
-                            f"[PC-V3-RETRY] {pending_stage}/{pending_room}: "
-                            f"attempt {attempt_number}/{args.max_retries} "
-                            f"after {stage_dir.name}/{room} added "
-                            f"{len(new_resources)} VRAM bank(s); "
-                            f"{before} pending polygon texture(s)"
+                    try:
+                        retry_manifest = export_pc_room(
+                            root, pending_stage_dir, pending_room_dir,
+                            args.output, active_pool,
+                            args.rotation_x, args.face_direction,
                         )
-
-                        try:
-                            retry_manifest = export_pc_room(
-                                root, pending_stage_dir, pending_room_dir,
-                                args.output, active_pool,
-                                args.rotation_x, args.face_direction,
-                            )
-                        except (OSError, ValueError, struct.error) as exc:
-                            state["history"].append({
-                                "attempt": attempt_number,
-                                "triggered_after_room": room_key,
-                                "status": "retry_failed",
-                                "pending_polygon_count": before,
-                                "error": str(exc),
-                            })
-                            state["stopped_reason"] = None
-                            retry_failures.append({
-                                "stage": pending_stage,
-                                "room": pending_room,
-                                "attempt": attempt_number,
-                                "triggered_after_room": room_key,
-                                "error": str(exc),
-                            })
-                            persist_backtracking_manifest(
-                                args.output, state["manifest"],
-                                pending_stage, pending_room,
-                                state["attempts"], args.max_retries,
-                                state["history"], state["stopped_reason"],
-                            )
-                            continue
-
-                        after_records = retry_manifest["textures"].get(
-                            "pending_polygons", []
-                        )
-                        after = len(after_records)
-                        state["pending_polygons"] = after_records
-                        state["manifest"] = retry_manifest
+                    except (OSError, ValueError, struct.error) as exc:
                         state["history"].append({
                             "attempt": attempt_number,
                             "triggered_after_room": room_key,
-                            "status": "resolved" if after == 0 else "still_pending",
-                            "pending_before": before,
-                            "pending_after": after,
-                            "polygons_resolved_this_attempt": max(0, before - after),
-                            "new_vram_banks": len(new_resources),
+                            "status": "retry_failed",
+                            "pending_atlas_count": before_atlases,
+                            "pending_polygon_count": before_polygons,
+                            "error": str(exc),
                         })
-                        reports_by_room[pending_key] = retry_manifest
-                        stopped_reason = (
-                            "all_textures_resolved" if after == 0 else
-                            "retry_limit_reached"
-                            if state["attempts"] >= args.max_retries else None
-                        )
-                        state["stopped_reason"] = stopped_reason
-                        persist_backtracking_manifest(
-                            args.output, retry_manifest,
-                            pending_stage, pending_room,
-                            state["attempts"], args.max_retries,
-                            state["history"], stopped_reason,
-                        )
-                        retry_events.append({
+                        state["stopped_reason"] = None
+                        retry_failures.append({
                             "stage": pending_stage,
                             "room": pending_room,
                             "attempt": attempt_number,
                             "triggered_after_room": room_key,
-                            "pending_before": before,
-                            "pending_after": after,
-                            "polygons_resolved": max(0, before - after),
+                            "error": str(exc),
                         })
+                        persist_backtracking_manifest(
+                            args.output, state["manifest"],
+                            pending_stage, pending_room,
+                            state["attempts"], args.max_retries,
+                            state["history"], state["stopped_reason"],
+                        )
+                        continue
 
-                        if after == 0:
-                            pending_rooms.pop(pending_key, None)
-                            resolved_after_backtracking.append(pending_key)
-                            stage_resolved_after_backtracking += 1
-                            print(
-                                f"[PC-V3-RETRY-OK] {pending_stage}/{pending_room}: "
-                                f"all pending texture polygons resolved"
-                            )
-                        else:
-                            print(
-                                f"[PC-V3-RETRY-PENDING] {pending_stage}/{pending_room}: "
-                                f"{after} polygon texture(s) still pending"
-                            )
+                    after_atlases = retry_manifest["textures"].get(
+                        "pending_atlases", []
+                    )
+                    after_polygons = retry_manifest["textures"].get(
+                        "pending_polygons", []
+                    )
+                    after = len(after_atlases)
+                    state["pending_atlases"] = after_atlases
+                    state["pending_polygons"] = after_polygons
+                    state["manifest"] = retry_manifest
+                    atlas_registry_by_room[pending_key] = (
+                        retry_manifest["textures"].get("atlas_registry", [])
+                    )
+                    completed_this_attempt = max(0, before_atlases - after)
+                    state["history"].append({
+                        "attempt": attempt_number,
+                        "triggered_after_room": room_key,
+                        "status": "all_atlases_complete" if after == 0 else "still_pending",
+                        "pending_atlases_before": before_atlases,
+                        "pending_atlases_after": after,
+                        "atlases_completed_this_attempt": completed_this_attempt,
+                        "pending_polygons_before": before_polygons,
+                        "pending_polygons_after": len(after_polygons),
+                        "generated_atlas_count": retry_manifest["textures"].get(
+                            "generated_atlas_count", 0
+                        ),
+                        "complete_atlas_count": retry_manifest["textures"].get(
+                            "complete_atlas_count", 0
+                        ),
+                        "atlas_ids_written": [
+                            atlas.get("atlas_id")
+                            for atlas in retry_manifest["textures"].get("atlas_registry", [])
+                        ],
+                        "new_vram_banks": len(new_resources),
+                    })
+                    reports_by_room[pending_key] = retry_manifest
+                    stopped_reason = (
+                        "all_atlases_complete" if after == 0 else
+                        "retry_limit_reached"
+                        if state["attempts"] >= args.max_retries else None
+                    )
+                    state["stopped_reason"] = stopped_reason
+                    persist_backtracking_manifest(
+                        args.output, retry_manifest,
+                        pending_stage, pending_room,
+                        state["attempts"], args.max_retries,
+                        state["history"], stopped_reason,
+                    )
+                    retry_events.append({
+                        "stage": pending_stage,
+                        "room": pending_room,
+                        "attempt": attempt_number,
+                        "triggered_after_room": room_key,
+                        "pending_atlases_before": before_atlases,
+                        "pending_atlases_after": after,
+                        "atlases_completed": completed_this_attempt,
+                        "pending_polygons_after": len(after_polygons),
+                    })
+
+                    if after == 0:
+                        pending_rooms.pop(pending_key, None)
+                        resolved_after_backtracking.append(pending_key)
+                        stage_resolved_after_backtracking += 1
+                        print(
+                            f"[PC-V3-RETRY-OK] {pending_stage}/{pending_room}: "
+                            f"all previously generated atlases are complete"
+                        )
+                    else:
+                        print(
+                            f"[PC-V3-RETRY-PENDING] {pending_stage}/{pending_room}: "
+                            f"{after} incomplete atlas(es) still pending"
+                        )
 
 
             # No further room can contribute VRAM to pending entries in this
