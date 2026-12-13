@@ -10,7 +10,6 @@ on:
 
 permissions:
   contents: write
-  workflows: write
 
 jobs:
   assemble-and-validate:
@@ -88,7 +87,7 @@ jobs:
       - name: Commit validated V3 source
         run: |
           rm -rf .v3_staging
-          rm -f .github/workflows/v3-assemble-source.yml
+          rm -f .github/workflows/pc-stage-exporter-v3-test.yml
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
           git add -A
