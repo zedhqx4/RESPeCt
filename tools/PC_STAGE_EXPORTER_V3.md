@@ -10,9 +10,9 @@ The input directory is the PC stage tree. When its parent is `PSX_DATA`, the def
 py tools\export_pc_stage_rooms_v3.py "H:\Games\Resident Evil Survivor\PCDELETE\PSX_DATA\stage" --output "H:\Games\Resident Evil Survivor\extract\stage_export_pc_v3"
 ```
 
-No `--stage` or `--room` filter means every discovered stage and room is exported. One texture index is built per `STAGExx` directory and reused by every room in that stage.
+No `--stage` or `--room` filter means every discovered stage and room is exported. One metadata index is built per `STAGExx`; the active VRAM pool then grows as rooms complete successfully. Each room's own texture banks become available to earlier pending rooms only after that room has completed its first export.
 
-To use a different path root containing the stage tree, pass `--resource-root` explicitly. The scan itself remains restricted to each `STAGExx` directory:
+To use a different path root containing the stage tree, pass `--resource-root` explicitly. The metadata scan itself remains restricted to each `STAGExx` directory:
 
 ```bat
 py tools\export_pc_stage_rooms_v3.py "H:\Games\Resident Evil Survivor\PCDELETE\PSX_DATA\stage" --resource-root "H:\Games\Resident Evil Survivor\PCDELETE\PSX_DATA" --output "H:\Games\Resident Evil Survivor\extract\stage_export_pc_v3"
@@ -57,6 +57,21 @@ For each polygon that the local V2 resolver did not resolve:
 
 A texture resource may therefore be reused by different HMDs and rooms within the same stage without a manually maintained room-to-room sharing table. There is no hard-coded `1002 -> 1001` exception.
 
+## Sequential VRAM establishment and backtracking
+
+A full-stage run does not expose every room's texture banks to the first room immediately. It uses this sequence independently inside each `STAGExx`:
+
+1. Start with banks stored directly under the stage directory (stage-wide banks).
+2. Export the next room. Its V2 local resolution runs first; the active VRAM fallback can use only stage-wide banks and banks from rooms that completed before it.
+3. If geometry parsing/export succeeds, admit that room's texture banks into the active stage VRAM pool. A room may still have unresolved texture polygons; those polygons are deferred rather than treated as a fatal room failure.
+4. Retry every earlier room that still has unresolved polygon textures, using the newly enlarged VRAM pool. Only unresolved polygons are eligible for fallback; any local V2 material remains untouched.
+5. Keep the room pending if some polygons still fail. Every successful later room that adds new texture banks can trigger another retry.
+
+Each pending polygon is recorded by model/HMD, primitive-group index and kind, polygon index, TPAGE, CLUT, original UVs and unresolved reason. The room manifest retains the latest pending list and a retry history showing which later room contributed the new VRAM information, how many polygons were resolved, and how many remain.
+
+The retry ceiling is **20 retries per pending room** by default. Override it with `--max-retries N`. The loop also stops naturally when there are no more rooms that can contribute new VRAM. A room that fails geometry parsing or export is not admitted to the active VRAM pool.
+
+A deliberate `--room XXXX` diagnostic is a special case: because no other rooms are being processed, that one room gets one pass against the complete stage index. It cannot perform sequential look-back. To test cross-room backtracking, run the stage without `--room` (or use `--stage XX` to limit the run to one stage while processing all its rooms).
 ## UV preservation
 
 Original UVs are never discarded just because a texture lookup failed. Locally resolved polygons keep the image-relative UV mapping produced by V2. Only the VRAM fallback path uses normalized coordinates in the 256×256 UV address space:
@@ -84,9 +99,10 @@ The audit records both raw UVs and exported normalized UVs for every textured po
 
 The top-level `pc_stage_scan_report.json` records:
 - rooms discovered, exported and failed;
-- the shared-VRAM scope and per-stage pool summary;
-- files scanned in each stage;
-- texture resource banks and image records found.
+- the full per-stage metadata index and the room-by-room VRAM contributions;
+- the number of pending rooms and polygon textures left unresolved;
+- every retry, its triggering room, and the number of polygons resolved during that attempt;
+- retry failures and rooms that stopped because they reached the retry limit or ran out of later rooms.
 
 Each room contains:
 - combined geometry and textured OBJ/MTL;
@@ -94,7 +110,7 @@ Each room contains:
 - raw room HMDs and all other room resources;
 - `manifest.json` and `texture_resolution_audit.json`.
 
-The room audit records the V2 local result separately. The `stage_shared_vram_pool` section then marks locally resolved polygons as `local_resolved` and reports VRAM fallback candidates only for the unresolved remainder:
+The room audit records the V2 local result separately. The `stage_shared_vram_pool` section then marks locally resolved polygons as `local_resolved` and reports VRAM fallback candidates only for the unresolved remainder. Each room's `manifest.json` also contains `textures.pending_polygons` and a `texture_backtracking` retry ledger:
 - raw and normalized UVs;
 - TPAGE, CLUT and requested VRAM region;
 - contributing pixel uploads from rooms in the same stage and their coverage;
@@ -108,4 +124,4 @@ The room audit records the V2 local result separately. The `stage_shared_vram_po
 py tools\tests\pc_stage_exporter_v3_test.py
 ```
 
-Synthetic tests cover V2 local-first preservation, stage VRAM fallback for unresolved polygons, cross-room same-stage resource lookup, reconstruction from multiple image blocks in one resource, pixel data and CLUT data coming from different resources, bounded lazy payload reuse, equivalent candidates, conflicting candidates, and diagnostic UV preservation in OBJ.
+Synthetic tests cover V2 local-first preservation, stage VRAM fallback for unresolved polygons, retrying a previously unresolved polygon after a later room contributes the missing uploads, stage/room resource partitioning, exact pending-polygon tracking, cross-room same-stage resource lookup, reconstruction from multiple image blocks in one resource, pixel data and CLUT data coming from different resources, bounded lazy payload reuse, equivalent candidates, conflicting candidates, and diagnostic UV preservation in OBJ.
