@@ -300,7 +300,7 @@ class TexturePoolSession:
 
 
 class GameTexturePool:
-    """A game-wide metadata index with lazy payload loading."""
+    """A stage-scoped metadata index with lazy payload loading."""
 
     def __init__(
         self,
@@ -308,8 +308,10 @@ class GameTexturePool:
         resources: list[TexturePoolResource],
         scanned_files: int = 0,
         files_with_resources: int = 0,
+        scan_root: Optional[Path] = None,
     ):
         self.resource_root = resource_root.resolve()
+        self.scan_root = (scan_root or self.resource_root).resolve()
         self.resources = sorted(resources, key=lambda item: item.resource_id)
         self.scanned_files = scanned_files
         self.files_with_resources = files_with_resources
@@ -343,17 +345,31 @@ class GameTexturePool:
                         bucket.append(resource)
 
     @classmethod
-    def build(cls, resource_root: Path) -> "GameTexturePool":
+    def build(
+        cls,
+        resource_root: Path,
+        scan_root: Optional[Path] = None,
+    ) -> "GameTexturePool":
+        """Index one STAGExx directory using paths relative to resource_root."""
         root = resource_root.resolve()
+        scope = (scan_root or root).resolve()
         if not root.is_dir():
             raise ValueError(f"Game resource root is not a directory: {root}")
+        if not scope.is_dir():
+            raise ValueError(f"Texture scan scope is not a directory: {scope}")
+        try:
+            scope.relative_to(root)
+        except ValueError as exc:
+            raise ValueError(
+                f"Stage scan scope {scope} must be inside resource root {root}"
+            ) from exc
 
         resources: list[TexturePoolResource] = []
         scanned_files = 0
         files_with_resources = 0
 
         for path in sorted(
-            (item for item in root.rglob("*") if item.is_file()),
+            (item for item in scope.rglob("*") if item.is_file()),
             key=lambda item: item.as_posix().lower(),
         ):
             if path.suffix.upper() in SKIP_EXTENSIONS:
@@ -395,7 +411,10 @@ class GameTexturePool:
                 files_with_resources += 1
             del raw
 
-        return cls(root, resources, scanned_files, files_with_resources)
+        return cls(
+            root, resources, scanned_files, files_with_resources,
+            scan_root=scope,
+        )
 
     @classmethod
     def from_resources(
@@ -473,6 +492,7 @@ class GameTexturePool:
             image_count += len(resource.images)
         return {
             "resource_root": str(self.resource_root),
+            "scan_scope": str(self.scan_root),
             "scanned_file_count": self.scanned_files,
             "files_with_texture_resources": self.files_with_resources,
             "resource_bank_count": len(self.resources),
