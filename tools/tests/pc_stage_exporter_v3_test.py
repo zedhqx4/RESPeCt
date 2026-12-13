@@ -724,6 +724,19 @@ class GameTexturePoolTests(unittest.TestCase):
         self.assertEqual(resource.load_count, 0)
 
 
+    def test_backtracking_starts_after_room_three_then_runs_after_each_later_room(self):
+        # Rooms 1 and 2 are exported without a look-back. After room 3,
+        # rooms 1 and 2 are revisited. Every later room triggers another pass.
+        self.assertFalse(pc.should_backtrack_after_room(0, 4))
+        self.assertFalse(pc.should_backtrack_after_room(1, 4))
+        self.assertTrue(pc.should_backtrack_after_room(2, 4))
+        self.assertTrue(pc.should_backtrack_after_room(3, 4))
+
+    def test_two_room_stage_gets_one_final_lookback_after_room_two(self):
+        self.assertFalse(pc.should_backtrack_after_room(0, 2))
+        self.assertTrue(pc.should_backtrack_after_room(1, 2))
+
+
 class ExistingDiagnosticTests(unittest.TestCase):
     def test_sibling_hmd_match_is_reported_but_never_assigned_by_old_audit(self):
         model_a = make_model("0006_A.HMD")
