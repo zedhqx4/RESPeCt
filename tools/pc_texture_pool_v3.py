@@ -622,8 +622,17 @@ class GameTexturePool:
                         min_y = min(y for _x, y in word_coords)
                         max_y = max(y for _x, y in word_coords)
 
+                        # A V2 texture is a complete 256x256 VRAM page,
+                        # not a crop of the current polygon's UV rectangle.
+                        # Index every upload intersecting that page so the
+                        # generated atlas remains valid for other polygons
+                        # that use different UV regions of the same page.
                         pixel_uploads = self.pixel_uploads_for_region(
-                            depth, min_word_x, max_word_x, min_y, max_y
+                            depth,
+                            page_x,
+                            page_x + page_word_width - 1,
+                            page_y,
+                            page_y + 255,
                         )
                         pixel_resource_map = {
                             resource.resource_id: resource
@@ -962,11 +971,14 @@ def _build_composite_page(
     min_y: int,
     max_y: int,
 ) -> tuple[bytes, bytes, dict, list[TexturePoolResource]]:
-    """Compose a requested VRAM region from all matching file-level uploads.
+    """Build the complete V2-style 256x256 page from stage VRAM uploads.
 
-    Uploads inside one resource retain their parsed order (later image records
-    overwrite earlier ones). Across different resources there is no proven
-    runtime order, so differing overlapping bytes are reported as a conflict.
+    The UV bounds are used to verify coverage and detect conflicts relevant to
+    the current polygon. Pixel data from every upload intersecting the page is
+    retained in the atlas, including regions outside this polygon's UVs.
+    Uploads within one file retain record order; across files, stable
+    first-writer composition is used outside the requested UV region while
+    differing overlaps inside that region remain unresolved.
     """
     ppw_by_depth = {0: 4, 1: 2, 2: 1}
     bpp_by_depth = {0: 4, 1: 8, 2: 16}
@@ -989,20 +1001,21 @@ def _build_composite_page(
     used_word_count = 0
 
     for resource_id in sorted(grouped):
-        resource, images = grouped[resource_id]
+        resource, _intersecting_images = grouped[resource_id]
         raw = payload_cache.read(resource)
         local_page = bytearray(page_size)
         local_covered = bytearray(page_words)
 
-        # Resource-local upload order is meaningful and deterministic.
-        for image in sorted(images, key=lambda item: item.index):
+        # Match V2: once a bank contributes to this page, apply all its image
+        # records in source order, not only the record touching the target UVs.
+        for image in sorted(resource.images, key=lambda item: item.index):
             entry = image.entry
             if entry.bpp != bpp_by_depth[depth]:
                 continue
-            left = max(min_word_x, entry.x)
-            right = min(max_word_x + 1, entry.x + entry.w_words)
-            top = max(min_y, entry.y)
-            bottom = min(max_y + 1, entry.y + entry.h)
+            left = max(page_x, entry.x)
+            right = min(page_x + page_word_width, entry.x + entry.w_words)
+            top = max(page_y, entry.y)
+            bottom = min(page_y + 256, entry.y + entry.h)
             if left >= right or top >= bottom:
                 continue
 
@@ -1027,22 +1040,28 @@ def _build_composite_page(
                 ] = b"\x01" * (right - left)
 
         resource_used = False
-        for y in range(min_y, max_y + 1):
-            start_word = (y - page_y) * page_word_width + (min_word_x - page_x)
-            for offset in range(max_word_x - min_word_x + 1):
-                word_index = start_word + offset
+        for y in range(page_y, page_y + 256):
+            row_start = (y - page_y) * page_word_width
+            for x in range(page_x, page_x + page_word_width):
+                word_index = row_start + (x - page_x)
                 if not local_covered[word_index]:
                     continue
                 resource_used = True
                 local_byte = word_index * 2
+                in_requested_uvs = (
+                    min_word_x <= x <= max_word_x and
+                    min_y <= y <= max_y
+                )
                 if covered[word_index]:
-                    if page[local_byte:local_byte + 2] != (
+                    if (
+                        in_requested_uvs and
+                        page[local_byte:local_byte + 2] !=
                         local_page[local_byte:local_byte + 2]
                     ):
                         conflicting_words += 1
                         if conflict_sample is None:
                             conflict_sample = {
-                                "word_x": min_word_x + offset,
+                                "word_x": x,
                                 "y": y,
                                 "existing_source": covered_from[word_index],
                                 "conflicting_source": resource.relative_path,
@@ -1053,7 +1072,8 @@ def _build_composite_page(
                     )
                     covered[word_index] = 1
                     covered_from[word_index] = resource.relative_path
-                    used_word_count += 1
+                    if in_requested_uvs:
+                        used_word_count += 1
         if resource_used:
             contributors.append(resource)
 
