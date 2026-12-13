@@ -220,6 +220,57 @@ class GameTexturePoolTests(unittest.TestCase):
         )
 
 
+    def test_vram_atlas_keeps_page_uploads_outside_current_polygon_uvs(self):
+        donor = make_split_vram_model("donor_with_extra_atlas_region.HMD")
+        raw = bytearray(donor.raw)
+        extra_offset = 32000
+        extra_words = 4 * 16
+        raw[extra_offset:extra_offset + extra_words * 2] = (
+            struct.pack("<H", 0x4444) * extra_words
+        )
+        donor.raw = bytes(raw)
+        donor.images.append(
+            shared.ImageEntry(
+                3, 768, 200, 4, 16, extra_offset,
+                0, 0, 0, 0, 0, False, 4,
+            )
+        )
+
+        target = make_split_vram_model("atlas_target.HMD")
+        target.images = []
+        resource = pool_resource_from_model(
+            donor, "STAGE10/1001/atlas_donor.HMD"
+        )
+        pool = pool_v2.GameTexturePool.from_resources([resource])
+        session, audit = pool.resolve_models([target])
+
+        result = audit["polygons"][0]
+        self.assertEqual(result["status"], "resolved")
+        self.assertEqual(
+            result["pixel_upload_search"]["intersecting_image_count"],
+            4,
+        )
+
+        polygon = target.polygons_by_group[0][1][0]
+        atlas_source = next(
+            source for source in session.texture_sources()
+            if source.filename == polygon.material_owner
+        )
+        atlas_entry = atlas_source.images[polygon.material_index]
+        self.assertEqual(atlas_entry.width, 256)
+        self.assertEqual(atlas_entry.h, 256)
+
+        # This image sits at page row 200, outside the polygon's UV bounds.
+        # V2-style atlas output still retains the whole uploaded page region.
+        atlas_byte_offset = (200 * 64) * 2
+        self.assertEqual(
+            atlas_source.raw[
+                atlas_entry.pixels_offset + atlas_byte_offset:
+                atlas_entry.pixels_offset + atlas_byte_offset + 2
+            ],
+            b"\x44\x44",
+        )
+
     def test_shared_vram_composes_upload_fragments_across_rooms_in_same_stage(self):
         donor = make_split_vram_model("shared_source.HMD")
         target = make_split_vram_model("target.HMD")
