@@ -60,7 +60,7 @@ class DonorCatalogTests(unittest.TestCase):
             "resolve_room_textures_no_atlas",
             side_effect=fake_resolver,
         ):
-            result = resolver([], local, ["EXISTING_FALLBACK"])
+            result = resolver([], local, [make_source("EXISTING_FALLBACK", "TIM")])
 
         self.assertEqual(result, ["sentinel"])
         self.assertEqual(seen["sources"], ["LOCAL_1002"])
