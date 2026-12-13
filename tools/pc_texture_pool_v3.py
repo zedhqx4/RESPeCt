@@ -886,13 +886,7 @@ class GameTexturePool:
             model_reports.append({
                 "model": model.filename,
                 "resolved_polygons": model_resolved,
-                "locally_resolved_polygons": sum(
-                    1 for _group, polygons in model.polygons_by_group
-                    for polygon in polygons
-                    if getattr(polygon, "textured", True) and
-                       polygon.material_index is not None and
-                       polygon.texture_resolution_scope is not None
-                ),
+                "vram_atlas_resolved_polygons": model_resolved,
                 "unresolved_polygons": model_unresolved,
             })
 
