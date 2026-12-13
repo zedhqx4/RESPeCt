@@ -139,22 +139,33 @@ def partition_stage_texture_resources(
 
 
 def pending_texture_records(pool_audit: dict) -> list[dict]:
-    """Return stable polygon identities and reasons for all unresolved lookups."""
+    """Return polygon-level details for every incomplete generated atlas."""
     pending = []
     for result in pool_audit.get("polygons", []):
-        if result.get("status") != "unresolved":
+        if result.get("status") not in ("partial", "unresolved"):
             continue
         pending.append({
+            "atlas_id": result.get("atlas_id"),
             "model": result.get("model"),
             "group_index": result.get("group_index"),
             "group_kind": result.get("group_kind"),
             "polygon_index": result.get("polygon_index"),
             "reason": result.get("reason"),
+            "reasons": result.get("reasons", []),
             "clut_raw": result.get("clut_raw"),
             "tpage_raw": result.get("tpage_raw"),
             "raw_uvs": result.get("raw_uvs"),
+            "atlas_written": result.get("atlas_written", False),
         })
     return pending
+
+
+def pending_atlas_records(pool_audit: dict) -> list[dict]:
+    """Return one record per atlas that was written but is not complete yet."""
+    return [
+        atlas for atlas in pool_audit.get("atlases", [])
+        if atlas.get("generated") and atlas.get("status") != "complete"
+    ]
 
 
 def persist_backtracking_manifest(
@@ -168,15 +179,21 @@ def persist_backtracking_manifest(
     stopped_reason: Optional[str] = None,
 ) -> None:
     """Persist the retry ledger beside the room's latest export."""
-    pending = manifest.get("textures", {}).get("pending_polygons", [])
+    textures = manifest.get("textures", {})
+    pending_atlases = textures.get("pending_atlases", [])
+    pending_polygons = textures.get("pending_polygons", [])
     manifest["texture_backtracking"] = {
         "policy": (
-            "V2 local resolution first; retry only unresolved polygons after "
-            "a later completed room adds new stage VRAM resources"
+            "write every referenced page/CLUT atlas immediately, even when partial; "
+            "after each later room, revisit earlier rooms with incomplete atlases"
         ),
         "retry_attempts": attempts,
         "max_retries": max_retries,
-        "pending_polygon_count": len(pending),
+        "generated_atlas_count": textures.get("generated_atlas_count", 0),
+        "complete_atlas_count": textures.get("complete_atlas_count", 0),
+        "pending_atlas_count": len(pending_atlases),
+        "pending_atlases": pending_atlases,
+        "pending_polygon_count": len(pending_polygons),
         "stopped_reason": stopped_reason,
         "history": history,
     }
