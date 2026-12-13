@@ -745,46 +745,55 @@ def main(argv: Optional[list[str]] = None) -> int:
         )
         args.output.mkdir(parents=True, exist_ok=True)
 
-        # Each STAGExx owns one shared VRAM context. Index that stage once,
-        # then reuse its pool for every room discovered beneath that stage.
-        stage_texture_pools = {}
+        # Group rooms by their STAGExx directory. Process one stage at a time
+        # so only one 64 MiB payload cache and one stage metadata index remain
+        # live during export.
+        rooms_by_stage = {}
+        for stage_dir, room_dir in rooms:
+            key = stage_dir.resolve()
+            rooms_by_stage.setdefault(key, []).append((stage_dir, room_dir))
+
         stage_pool_summaries = {}
         reports = []
         failures = []
-        for stage_dir, room_dir in rooms:
-            stage_key = stage_dir.resolve()
-            if stage_key not in stage_texture_pools:
-                print(
-                    f"[PC-V3] Indexing shared VRAM for {stage_dir.name} "
-                    f"under {stage_dir}..."
-                )
-                pool = texture_pool_v3.GameTexturePool.build(
-                    resource_root, scan_root=stage_dir
-                )
-                stage_texture_pools[stage_key] = pool
-                stage_pool_summaries[stage_dir.name] = pool.summary()
-                summary = pool.summary()
-                print(
-                    f"[PC-V3] {stage_dir.name}: "
-                    f"{summary['resource_bank_count']} texture bank(s) from "
-                    f"{summary['scanned_file_count']} file(s); "
-                    f"{summary['image_record_count']} image record(s)"
-                )
+        for stage_rooms in rooms_by_stage.values():
+            stage_dir = stage_rooms[0][0]
+            print(
+                f"[PC-V3] Indexing shared VRAM for {stage_dir.name} "
+                f"under {stage_dir}..."
+            )
+            stage_pool = texture_pool_v3.GameTexturePool.build(
+                resource_root, scan_root=stage_dir
+            )
+            summary = stage_pool.summary()
+            stage_pool_summaries[stage_dir.name] = summary
+            print(
+                f"[PC-V3] {stage_dir.name}: "
+                f"{summary['resource_bank_count']} texture bank(s) from "
+                f"{summary['scanned_file_count']} file(s); "
+                f"{summary['image_record_count']} image record(s)"
+            )
 
-            try:
-                reports.append(export_pc_room(
-                    root, stage_dir, room_dir, args.output,
-                    stage_texture_pools[stage_key],
-                    args.rotation_x, args.face_direction,
-                ))
-            except (OSError, ValueError, struct.error) as exc:
-                failures.append({
-                    "stage": stage_dir.name,
-                    "room": room_dir.name,
-                    "error": str(exc),
-                })
-                print(f"[PC-SKIP] {stage_dir.name}/{room_dir.name}: {exc}",
-                      file=sys.stderr)
+            for _stage_dir, room_dir in stage_rooms:
+                try:
+                    reports.append(export_pc_room(
+                        root, stage_dir, room_dir, args.output,
+                        stage_pool, args.rotation_x, args.face_direction,
+                    ))
+                except (OSError, ValueError, struct.error) as exc:
+                    failures.append({
+                        "stage": stage_dir.name,
+                        "room": room_dir.name,
+                        "error": str(exc),
+                    })
+                    print(
+                        f"[PC-SKIP] {stage_dir.name}/{room_dir.name}: {exc}",
+                        file=sys.stderr,
+                    )
+
+            # Release this stage's indexed resources and payload cache before
+            # moving to the next STAGExx.
+            del stage_pool
 
         report = {
             "source_version": "PC loose files",
