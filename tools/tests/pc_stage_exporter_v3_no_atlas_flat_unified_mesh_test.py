@@ -153,6 +153,63 @@ class ExactWeldUnifiedMeshTests(unittest.TestCase):
             self.assertIn("s off", text)
             self.assertIn("s 1", text)
 
+    def test_untextured_primitive_is_kept_without_invented_uvs(self):
+        positions = [(0, 0, 0), (1, 0, 0), (0, 1, 0)]
+        raw = bytearray(160)
+        for index, position in enumerate(positions):
+            struct.pack_into("<3hH", raw, index * 8, *position, 0x5000 + index)
+
+        polygon = shared.Polygon(
+            "F3L", (0, 1, 2), (), 0, 0, textured=False,
+        )
+        group = shared.PrimitiveGroup(
+            kind="F3L", raw_type=0x08, count=1, start=64,
+            stride=12, descriptor_offset=32,
+        )
+        model = SimpleNamespace(
+            filename="ROOM_F3L.HMD",
+            raw=bytes(raw),
+            sections=[[0, 0, 24]],
+            groups=[group],
+            unsupported_groups=[],
+            vertices=positions,
+            images=[],
+            polygons_by_group=[(group, [polygon])],
+        )
+
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            source = root / "Room_0006_textured.obj"
+            output = root / "Room_0006_unified.obj"
+            source.write_text(
+                "mtllib Room_0006.mtl\n"
+                "o ROOM_F3L\n"
+                "v 0.000000 0.000000 0.000000\n"
+                "v 1.000000 0.000000 0.000000\n"
+                "v 0.000000 1.000000 0.000000\n"
+                "usemtl DIAG_NON_TEXTURED_GEOMETRY\n"
+                "f 1 3 2\n",
+                encoding="utf-8",
+            )
+
+            report = unified.build_unified_mesh_obj(
+                source, output, [model], "0006",
+                rotation_x=0, face_direction="inward",
+            )
+            output_text = output.read_text(encoding="utf-8")
+            face_line = next(
+                line for line in output_text.splitlines() if line.startswith("f ")
+            )
+            self.assertEqual(face_line, "f 1 3 2")
+            self.assertEqual(report["faces"], 1)
+            corners = report["face_corner_attributes"][0]["corners"]
+            self.assertEqual(len(corners), 3)
+            for corner in corners:
+                self.assertIsNone(corner["obj_uv_index"])
+                self.assertFalse(corner["uv_source_known"])
+                self.assertIsNone(corner["uv_raw_u8"])
+                self.assertIsNone(corner["uv_normalized"])
+
     def test_source_vertex_table_uses_original_integer_coordinates(self):
         model = self.make_model(
             "T",
