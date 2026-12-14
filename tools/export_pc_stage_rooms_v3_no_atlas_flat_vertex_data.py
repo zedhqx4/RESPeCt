@@ -120,6 +120,11 @@ def expected_obj_faces(
     """Mirror the no-atlas/V2 material-group and triangulation order."""
     inward = face_direction == "inward"
     sequence = no_atlas.build_polygon_export_sequence(models)
+    model_vertex_bases = []
+    vertex_base = 0
+    for model in models:
+        model_vertex_bases.append(vertex_base)
+        vertex_base += len(model.vertices)
     result = []
     for item in sequence:
         model_index = item["model"]
@@ -140,7 +145,10 @@ def expected_obj_faces(
                 "group": group_index,
                 "polygon": polygon_index,
                 "polygon_obj": polygon,
-                "vertex_indices": vertex_indices,
+                "vertex_indices": tuple(
+                    model_vertex_bases[model_index] + index
+                    for index in vertex_indices
+                ),
                 "corner_indices": corner_indices,
             })
     return result
