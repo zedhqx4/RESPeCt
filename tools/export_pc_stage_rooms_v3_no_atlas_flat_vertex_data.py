@@ -2,9 +2,8 @@
 """No-atlas, flat-texture PC stage exporter with HMD vertex-color metadata.
 
 The accepted no-atlas UV-repeat and flat sequential texture exporters remain
-unchanged. This companion adds a color-bearing OBJ, polygon normals when the
-normal section validates against the primitive count, and a loss-preserving JSON
-sidecar for primitive, vertex, texture, and raw source data.
+unchanged. This companion adds a color-bearing OBJ and a loss-preserving JSON
+sidecar for primitive, vertex, texture, and unclassified normal-pointer data.
 """
 from __future__ import annotations
 
@@ -96,7 +95,6 @@ def parse_polygons_with_vertex_data(
         data, groups, sections, primitive_specs
     )
     normal_info = inspect_normal_section(data, sections, groups)
-    normal_record_index = 0
     for group, polygons in polygons_by_group:
         raw_type = group.raw_type & 0xFFFF
         layout = ROOM_COLOR_LAYOUTS.get(raw_type)
@@ -115,14 +113,6 @@ def parse_polygons_with_vertex_data(
             polygon.normal_trailing_u16_raw = None
             polygon.normal_record_offset = None
             polygon.normal_decode_status = normal_info["status"]
-
-            if normal_info["status"] == "decoded_per_polygon_svector":
-                normal_record = normal_info["records"][normal_record_index]
-                polygon.normal_record_index = normal_record_index
-                polygon.normal_i16 = tuple(normal_record["xyz_i16"])
-                polygon.normal_trailing_u16_raw = normal_record["trailing_u16_raw"]
-                polygon.normal_record_offset = normal_record["record_offset"]
-            normal_record_index += 1
 
             if layout is None:
                 continue
@@ -230,11 +220,11 @@ def make_vertex_color_obj(
     face_direction: str = "inward",
     rotation_x: int = 180,
 ) -> dict:
-    """Clone the textured OBJ with per-corner RGB and verified polygon normals.
+    """Create a color-bearing diagnostic OBJ from per-corner RGB.
 
-    Positions are split at color seams. A verified per-polygon SVECTOR is
-    emitted as an OBJ vn on each resulting triangle. Unknown source colors and
-    normals remain explicitly counted; only the color fallback is neutral white.
+    This earlier diagnostic variant duplicates position indices at color seams.
+    The unified-mesh exporter is the preferred output when exact position
+    welding is required. Normal-pointer bytes are not assigned as OBJ normals.
     """
     lines = source_obj.read_text(encoding="utf-8").splitlines()
     source_vertices: list[str] = []
@@ -257,9 +247,7 @@ def make_vertex_color_obj(
     vertex_cache: dict[tuple[int, tuple[int, int, int], bool], int] = {}
     colored_corner_count = 0
     fallback_white_corner_count = 0
-    faces_with_source_normal = 0
     faces_without_source_normal = 0
-    normal_cache: dict[tuple[float, float, float], int] = {}
 
     def resolve_obj_index(raw_index: str, count: int, what: str) -> int:
         index = int(raw_index)
@@ -291,33 +279,8 @@ def make_vertex_color_obj(
                 f"expected {len(vertex_indices)}"
             )
 
-        normal_i16 = getattr(polygon, "normal_i16", None)
         normal_index = None
-        if normal_i16 is not None:
-            nx, ny, nz = transform_position(
-                tuple(int(value) for value in normal_i16), rotation_x
-            )
-            if face_direction == "outward":
-                nx, ny, nz = -nx, -ny, -nz
-            length = (nx * nx + ny * ny + nz * nz) ** 0.5
-            if length > 0:
-                normal_key = (
-                    round(nx / length, 8),
-                    round(ny / length, 8),
-                    round(nz / length, 8),
-                )
-                normal_index = normal_cache.get(normal_key)
-                if normal_index is None:
-                    normal_index = len(normal_cache) + 1
-                    normal_cache[normal_key] = normal_index
-                    out_lines.append(
-                        f"vn {normal_key[0]:.8f} {normal_key[1]:.8f} {normal_key[2]:.8f}"
-                    )
-                faces_with_source_normal += 1
-            else:
-                faces_without_source_normal += 1
-        else:
-            faces_without_source_normal += 1
+        faces_without_source_normal += 1
 
         new_tokens = []
         for token, corner_index, expected_vertex_index in zip(
@@ -382,9 +345,9 @@ def make_vertex_color_obj(
         "unique_position_color_pairs": len(vertex_cache),
         "corners_with_source_rgb": colored_corner_count,
         "corners_with_neutral_white_fallback": fallback_white_corner_count,
-        "faces_with_verified_source_normal": faces_with_source_normal,
-        "faces_without_verified_source_normal": faces_without_source_normal,
-        "unique_obj_normals": len(normal_cache),
+        "faces_with_source_normal": 0,
+        "faces_without_source_normal": faces_without_source_normal,
+        "unique_obj_normals": 0,
         "uv_face_indices_preserved": True,
         "source_obj_modified": False,
     }
@@ -765,18 +728,8 @@ def export_pc_room_with_vertex_data(
             if getattr(polygon, "vertex_color_decode_status", "") ==
                "raw_only_unrecognized_primitive_layout"
         ),
-        "decoded_polygon_normals": sum(
-            1 for model in models
-            for _group, polygons in model.polygons_by_group
-            for polygon in polygons
-            if getattr(polygon, "normal_i16", None) is not None
-        ),
-        "unverified_normal_polygons": sum(
-            1 for model in models
-            for _group, polygons in model.polygons_by_group
-            for polygon in polygons
-            if getattr(polygon, "normal_i16", None) is None
-        ),
+        "normal_pointer_records_assigned": 0,
+        "normal_pointer_data_policy": "raw_preserved_unclassified_not_assigned",
     }
     manifest["vertex_color_export"] = {
         **color_obj_report,
@@ -867,7 +820,7 @@ def main(argv: Optional[list[str]] = None) -> int:
             "decoded_color_polygons": 0,
             "flat_color_polygons": 0,
             "gouraud_color_polygons": 0,
-            "decoded_polygon_normals": 0,
+            "normal_pointer_records_assigned": 0,
         }
         for stage_dir, room_dir in rooms:
             room_key = f"{stage_dir.name}/{room_dir.name.upper()}"
@@ -884,7 +837,6 @@ def main(argv: Optional[list[str]] = None) -> int:
                 totals["decoded_color_polygons"] += summary["decoded_polygons"]
                 totals["flat_color_polygons"] += summary["flat_polygons"]
                 totals["gouraud_color_polygons"] += summary["gouraud_polygons"]
-                totals["decoded_polygon_normals"] += summary["decoded_polygon_normals"]
             except (OSError, ValueError, struct.error, KeyError, RuntimeError) as exc:
                 failures.append({"room": room_key, "error": str(exc)})
                 print(f"[NO-ATLAS-FLAT-VERTEX-DATA-ERROR] {room_key}: {exc}", file=sys.stderr)
@@ -900,9 +852,8 @@ def main(argv: Optional[list[str]] = None) -> int:
                 "Retain raw primitive records and unparsed bytes for other layouts."
             ),
             "normal_policy": (
-                "Decode one 8-byte signed XYZ plus trailing U16 normal per polygon "
-                "only when the bounded normal window is exactly polygon_count * 8 "
-                "bytes and every XYZ is in [-4096, 4096]; otherwise preserve raw-only."
+                "Preserve the bounded normal-pointer data raw-only; do not map it "
+                "to polygons or vertices until its indexing semantics are verified."
             ),
         }
         (args.output / "pc_stage_no_atlas_flat_vertex_data_report.json").write_text(
