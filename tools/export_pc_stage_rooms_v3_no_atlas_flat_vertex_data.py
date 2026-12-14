@@ -96,7 +96,7 @@ def inspect_normal_section(
         records.append({
             "index": index,
             "xyz_i16": [x, y, z],
-            "xyz_fixed_12_4": [x / 4096.0, y / 4096.0, z / 4096.0],
+            "xyz_normalized_q12": [x / 4096.0, y / 4096.0, z / 4096.0],
             "trailing_u16_raw": pad & 0xFFFF,
             "record_hex": chunk.hex(),
             "record_offset": normal_base + index * 8,
@@ -579,7 +579,7 @@ def build_geometry_attributes(
                             list(polygon.normal_i16)
                             if getattr(polygon, "normal_i16", None) is not None else None
                         ),
-                        "xyz_fixed_12_4": (
+                        "xyz_normalized_q12": (
                             [value / 4096.0 for value in polygon.normal_i16]
                             if getattr(polygon, "normal_i16", None) is not None else None
                         ),
@@ -651,7 +651,7 @@ def build_geometry_attributes(
                     "Decoded as one 8-byte signed XYZ + trailing U16 SVECTOR-like "
                     "normal per source polygon only when the bounded window is "
                     "exactly polygon_count * 8 bytes and XYZ values are within "
-                    "the signed fixed 12.4 range. Otherwise the window remains "
+                    "the signed Q12 normal range. Otherwise the window remains "
                     "raw-only and possible 8-byte vectors are diagnostic candidates."
                 ),
                 "records_or_candidates": candidate_vectors,
