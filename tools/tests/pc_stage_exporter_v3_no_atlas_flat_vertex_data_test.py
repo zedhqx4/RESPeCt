@@ -132,7 +132,7 @@ class HmdVertexColorTests(unittest.TestCase):
                 encoding="utf-8",
             )
             result = vertex_data.make_vertex_color_obj(
-                source, target, [model], "inward"
+                source, target, [model], "inward", rotation_x=0
             )
             output = target.read_text(encoding="utf-8")
             vertex_lines = [line for line in output.splitlines() if line.startswith("v ")]
