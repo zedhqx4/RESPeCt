@@ -88,7 +88,7 @@ class HmdVertexColorTests(unittest.TestCase):
 
     def test_unknown_primitive_keeps_exact_raw_record_without_guessing_color(self):
         _raw, polygon, _vertices, _group = self.parse_one(
-            0x15, "GT4L", 28, (14, 18, 22, 26), (), 4
+            0x15, "GT4L", 28, (14, 18, 22, 26), ()
         )
         self.assertIsNone(polygon.vertex_colors_rgb)
         self.assertEqual(
