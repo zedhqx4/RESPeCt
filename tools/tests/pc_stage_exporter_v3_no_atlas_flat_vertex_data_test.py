@@ -106,6 +106,7 @@ class HmdVertexColorTests(unittest.TestCase):
         polygon.vertex_colors_rgb = [
             [255, 0, 0], [0, 255, 0], [0, 0, 255]
         ]
+        polygon.normal_i16 = (0, 0, 4096)
         group = shared.PrimitiveGroup(
             kind="GT3", raw_type=0x4D, count=1, start=64,
             stride=28, descriptor_offset=32,
@@ -139,9 +140,82 @@ class HmdVertexColorTests(unittest.TestCase):
             self.assertIn("1.00000000 0.00000000 0.00000000", vertex_lines[0])
             self.assertIn("0.00000000 0.00000000 1.00000000", vertex_lines[1])
             self.assertIn("0.00000000 1.00000000 0.00000000", vertex_lines[2])
-            self.assertIn("f 1/1 2/2 3/3", output)
+            self.assertIn("vn 0.00000000 0.00000000 1.00000000", output)
+            self.assertIn("f 1/1/1 2/2/1 3/3/1", output)
             self.assertEqual(result["corners_with_source_rgb"], 3)
             self.assertEqual(result["corners_with_neutral_white_fallback"], 0)
+            self.assertEqual(result["faces_with_verified_source_normal"], 1)
+
+    def test_normal_section_is_decoded_as_one_svector_per_polygon(self):
+        vertex_base = 0x60
+        normal_base = 0x78
+        group_start = 0x20
+        stride = 20
+        data = bytearray(normal_base + 2 * 8)
+
+        import struct
+        for index, position in enumerate(((10, 20, 30), (40, 50, 60), (70, 80, 90))):
+            struct.pack_into(
+                "<3hH", data, vertex_base + index * 8, *position, 0
+            )
+
+        for polygon_index in range(2):
+            record_offset = group_start + polygon_index * stride
+            data[record_offset:record_offset + 4] = bytes((255, 255, 255, 0x24))
+            for corner, index_offset in enumerate((14, 16, 18)):
+                struct.pack_into("<H", data, record_offset + index_offset, corner)
+
+        struct.pack_into("<4h", data, normal_base, 0, 0, 4096, 0)
+        struct.pack_into("<4h", data, normal_base + 8, -4096, 0, 0, 0)
+
+        group = shared.PrimitiveGroup(
+            kind="FT3", raw_type=0x49, count=2, start=group_start,
+            stride=stride, descriptor_offset=0x10,
+        )
+        polygons_by_group, _vertices = vertex_data.parse_polygons_with_vertex_data(
+            bytes(data), [group], [[0x10, vertex_base, normal_base]]
+        )
+        polygons = polygons_by_group[0][1]
+
+        self.assertEqual(polygons[0].normal_i16, (0, 0, 4096))
+        self.assertEqual(polygons[0].normal_record_index, 0)
+        self.assertEqual(polygons[1].normal_i16, (-4096, 0, 0))
+        self.assertEqual(polygons[1].normal_record_index, 1)
+        self.assertEqual(
+            polygons[0].normal_decode_status, "decoded_per_polygon_svector"
+        )
+
+    def test_normal_section_size_mismatch_is_preserved_raw_only(self):
+        vertex_base = 0x60
+        normal_base = 0x78
+        data = bytearray(normal_base + 3 * 8)
+        import struct
+        for index, position in enumerate(((10, 20, 30), (40, 50, 60), (70, 80, 90))):
+            struct.pack_into(
+                "<3hH", data, vertex_base + index * 8, *position, 0
+            )
+        record_offset = 0x20
+        data[record_offset:record_offset + 4] = bytes((255, 255, 255, 0x24))
+        for corner, index_offset in enumerate((14, 16, 18)):
+            struct.pack_into("<H", data, record_offset + index_offset, corner)
+        struct.pack_into(
+            "<12h", data, normal_base,
+            0, 0, 4096, 0, 0, 0, 4096, 0, 0, 0, 4096, 0
+        )
+        group = shared.PrimitiveGroup(
+            kind="FT3", raw_type=0x49, count=1, start=0x20,
+            stride=20, descriptor_offset=0x10,
+        )
+        polygons_by_group, _vertices = vertex_data.parse_polygons_with_vertex_data(
+            bytes(data), [group], [[0x10, vertex_base, normal_base]]
+        )
+        polygon = polygons_by_group[0][1][0]
+
+        self.assertIsNone(polygon.normal_i16)
+        self.assertEqual(
+            polygon.normal_decode_status,
+            "normal_window_size_does_not_match_polygon_count",
+        )
 
     def test_colored_obj_uses_global_vertex_indices_across_models(self):
         def make_model(name, base):
