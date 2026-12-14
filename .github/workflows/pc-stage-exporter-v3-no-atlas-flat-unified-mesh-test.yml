@@ -13,6 +13,7 @@ on:
       - tools/export_pc_stage_rooms_v3_no_atlas_flat_vertex_data.py
       - tools/export_pc_stage_rooms_v3_no_atlas_flat_unified_mesh.py
       - tools/prepare_pc_room_unified_mesh_blender.py
+      - tools/tests/pc_stage_exporter_v3_no_atlas_flat_vertex_data_test.py
       - tools/tests/pc_stage_exporter_v3_no_atlas_flat_unified_mesh_test.py
       - .github/workflows/pc-stage-exporter-v3-no-atlas-flat-unified-mesh-test.yml
   workflow_dispatch:
