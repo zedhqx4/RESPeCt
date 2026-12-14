@@ -32,6 +32,8 @@ Vertices that are merely near each other remain distinct. The OBJ contains one p
 
 The sidecar keeps every source vertex record and maps it to its unified position. The trailing 16-bit word in each source vertex record is retained per original source vertex. If two exact-position records have different trailing metadata, the positions still weld as requested, and both original records remain in the sidecar.
 
+The sidecar `Room_NNNN_corner_attributes.json` includes the complete `welded_vertices` table. Each unified position lists every contributing HMD, source-vertex index, original record offset/bytes, and trailing 16-bit value. Face corners separately reference the welded index and retain their UV/color data.
+
 ## Corner attributes stay per corner
 
 Welding geometric positions must not erase discontinuous surface data. The exporter therefore does not split a welded position merely because one polygon uses different attributes.
@@ -48,6 +50,8 @@ The sidecar face list follows the exact triangle order emitted to the OBJ. Quads
 The HMD normal-pointer data is saved in `geometry/attributes_raw/` and described in `Room_NNNN_geometry_attributes.json`, but it is not blindly attached to polygons or vertices.
 
 A matching byte count of eight bytes per polygon and plausible signed values do not by themselves prove which primitive owns which normal record. The sample HMDs show that the records cannot safely be assigned merely by assuming directory order. The current output therefore recalculates geometric normals from the exact-welded topology in Blender, respecting flat/Gouraud smoothing state. The raw source normal data is preserved for later format-specific mapping.
+
+As a real-data check, the uploaded `0d03_A.HMD` and `0d03_B.HMD` samples contain 364 and 423 source vertex records (787 total). Exact XYZ matching yields 631 unique room positions, merging 156 records: 26 duplicates within A, 100 within B, and 30 positions shared between A and B. This is exact integer-coordinate matching, not a proximity weld.
 
 No Blender Merge by Distance operation is used. The positions are already welded by exact equality in the exporter.
 
