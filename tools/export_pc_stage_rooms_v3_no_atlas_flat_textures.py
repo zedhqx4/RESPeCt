@@ -50,8 +50,9 @@ def flatten_texture_exports(room_root: Path, manifest: dict) -> dict:
     room = str(manifest.get("room", room_root.name)).upper()
     mtl_path = geometry_root / f"Room_{room}.mtl"
 
-    if not textures_root.is_dir():
-        raise FileNotFoundError(f"Expected texture directory was not created: {textures_root}")
+    # A valid room can have no resolved PNGs. Keep the expected directory
+    # available without treating that as an export failure.
+    textures_root.mkdir(parents=True, exist_ok=True)
     if not mtl_path.is_file():
         raise FileNotFoundError(f"Expected no-atlas material library was not created: {mtl_path}")
 
@@ -95,22 +96,29 @@ def flatten_texture_exports(room_root: Path, manifest: dict) -> dict:
     old_to_new: dict[Path, str] = {}
     export_records = []
 
-    # Stage every source under a unique temporary name before assigning final
-    # names. This prevents A/tex_00.png from overwriting B/tex_00.png.
-    temporary_records = []
+    # Preflight every temp and destination before moving anything, then stage
+    # all sources under unique temporary names. This prevents both accidental
+    # overwrites and a predictable collision from leaving a half-flattened room.
+    planned_records = []
     for sequence, (_sort, source, owner, image_index, palette_row) in enumerate(records):
         temporary = textures_root / f".__flat_texture_tmp_{sequence:0{digit_width}d}.png"
+        destination = textures_root / f"tex_{sequence:0{digit_width}d}.png"
         if temporary.exists():
             raise FileExistsError(f"Temporary texture path already exists: {temporary}")
-        destination = textures_root / f"tex_{sequence:0{digit_width}d}.png"
+        if destination.exists():
+            raise FileExistsError(f"Refusing to overwrite existing texture: {destination}")
+        planned_records.append((
+            source, temporary, destination, owner, image_index, palette_row
+        ))
+
+    temporary_records = []
+    for source, temporary, destination, owner, image_index, palette_row in planned_records:
         source.replace(temporary)
         temporary_records.append((
             temporary, destination, source, owner, image_index, palette_row
         ))
 
     for temporary, destination, original, owner, image_index, palette_row in temporary_records:
-        if destination.exists():
-            raise FileExistsError(f"Refusing to overwrite existing texture: {destination}")
         temporary.replace(destination)
         old_to_new[original.resolve()] = f"../textures/{destination.name}"
         export_records.append({
