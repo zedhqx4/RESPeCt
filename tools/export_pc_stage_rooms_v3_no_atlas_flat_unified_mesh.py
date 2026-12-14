@@ -327,29 +327,36 @@ def build_unified_mesh_obj(
                     f"OBJ={obj_source_index - 1}, HMD={source_index}"
                 )
 
-            if len(parts) < 2 or not parts[1]:
+            uv_index = None
+            if len(parts) >= 2 and parts[1]:
+                uv_index = int(parts[1])
+                if uv_index <= 0 or uv_index > vt_count:
+                    raise ValueError(
+                        f"UV index {uv_index} is not available at face {face_cursor}"
+                    )
+            elif getattr(polygon, "textured", True) and polygon.uvs:
+                # Textured unresolved polygons should already have received
+                # repeat-capable vt entries from the no-atlas UV preservation
+                # pass. A textured face missing them indicates a broken mapping.
                 raise ValueError(
                     f"Textured room face has no UV index at face {face_cursor}: {token}"
                 )
-            uv_index = int(parts[1])
-            if uv_index <= 0 or uv_index > vt_count:
-                # Some readers place vt records ahead of their face, so vt_count
-                # at this point is a valid upper bound for the baseline layout.
-                raise ValueError(
-                    f"UV index {uv_index} is not available at face {face_cursor}"
-                )
 
             welded_index = source_to_welded[source_index]
-            unified_tokens.append(f"{welded_index + 1}/{uv_index}")
+            if uv_index is None:
+                # Explicitly non-textured geometry has no vt index by design.
+                unified_tokens.append(str(welded_index + 1))
+            else:
+                unified_tokens.append(f"{welded_index + 1}/{uv_index}")
 
             rgb = vertex_data.color_for_corner(polygon, corner_index)
             raw_uv = (
                 list(polygon.uvs[corner_index])
-                if corner_index < len(polygon.uvs) else None
+                if corner_index is not None and corner_index < len(polygon.uvs) else None
             )
             normalized_uv = (
                 list(polygon.normalized_uvs[corner_index])
-                if corner_index < len(polygon.normalized_uvs) else None
+                if corner_index is not None and corner_index < len(polygon.normalized_uvs) else None
             )
             source_record = source_records[source_index]
             face_corners.append({
@@ -359,6 +366,7 @@ def build_unified_mesh_obj(
                 "welded_vertex_index": welded_index,
                 "obj_vertex_index": welded_index + 1,
                 "obj_uv_index": uv_index,
+                "uv_source_known": uv_index is not None,
                 "position_i16": source_record["position_i16"],
                 "uv_raw_u8": raw_uv,
                 "uv_normalized": normalized_uv,
