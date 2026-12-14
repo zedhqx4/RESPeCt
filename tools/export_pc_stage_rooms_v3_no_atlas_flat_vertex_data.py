@@ -37,32 +37,31 @@ def inspect_normal_section(
     sections: list[list[int]],
     groups: list[shared.PrimitiveGroup],
 ) -> dict:
-    """Validate the normal pointer window against one 8-byte record per polygon.
+    """Preserve the HMD normal-pointer window without guessing its ownership.
 
-    In the examined PC room HMDs, the normal pointer follows the 8-byte vertex
-    records, and the remaining window is exactly polygon_count * 8 bytes.
-    The records decode as signed XYZ plus a retained U16 pad. A window with a
-    different size or out-of-range XYZ is preserved raw-only, never guessed.
+    A matching byte count or plausible signed XYZ values is not enough to prove
+    the relationship between this block and individual primitives/vertices.
+    Keep the bounded source bytes for later format-specific investigation.
     """
+    polygon_count = sum(group.count for group in groups)
     if not sections or len(sections[0]) < 3:
         return {
             "status": "missing_normal_pointer",
-            "start": None, "end_exclusive": None, "raw": b"",
-            "polygon_count": sum(group.count for group in groups),
+            "start": None,
+            "end_exclusive": None,
+            "raw": b"",
+            "polygon_count": polygon_count,
             "records": [],
+            "record_stride": None,
         }
 
     normal_base = int(sections[0][2])
-    polygon_count = sum(group.count for group in groups)
     boundaries = [
         int(offset)
         for section in sections
         for offset in section
         if int(offset) > normal_base
     ]
-
-    # HMD image payloads may follow the normal stream. Treat their first pixel
-    # or CLUT byte as a hard boundary rather than swallowing texture data.
     for image in shared.parse_hmd_images(data):
         for key in ("pixels_offset", "clut_offset"):
             offset = int(getattr(image, key, 0) or 0)
@@ -71,45 +70,20 @@ def inspect_normal_section(
 
     end = min(boundaries) if boundaries else len(data)
     end = max(normal_base, min(end, len(data)))
-    raw = data[normal_base:end]
-    result = {
-        "status": "normal_window_size_does_not_match_polygon_count",
+    return {
+        "status": "raw_preserved_unclassified_not_assigned",
         "start": normal_base,
         "end_exclusive": end,
-        "raw": raw,
+        "raw": data[normal_base:end],
         "polygon_count": polygon_count,
         "records": [],
-        "record_stride": 8,
+        "record_stride": None,
+        "interpretation": (
+            "Raw normal-pointer data is preserved. Its 8-byte grouping, size "
+            "or numeric range is not used to infer a per-polygon or per-vertex "
+            "mapping."
+        ),
     }
-
-    expected_size = polygon_count * 8
-    if len(raw) != expected_size:
-        return result
-
-    records = []
-    valid_range = True
-    for index in range(polygon_count):
-        chunk = raw[index * 8:(index + 1) * 8]
-        x, y, z, pad = struct.unpack("<4h", chunk)
-        if any(value < -4096 or value > 4096 for value in (x, y, z)):
-            valid_range = False
-        records.append({
-            "index": index,
-            "xyz_i16": [x, y, z],
-            "xyz_normalized_q12": [x / 4096.0, y / 4096.0, z / 4096.0],
-            "trailing_u16_raw": pad & 0xFFFF,
-            "record_hex": chunk.hex(),
-            "record_offset": normal_base + index * 8,
-        })
-
-    if not valid_range:
-        result["status"] = "normal_record_range_unverified"
-        return result
-
-    result["status"] = "decoded_per_polygon_svector"
-    result["records"] = records
-    return result
-
 
 def parse_polygons_with_vertex_data(
     data: bytes,
