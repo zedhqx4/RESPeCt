@@ -97,7 +97,7 @@ class HmdVertexColorTests(unittest.TestCase):
         )
         self.assertTrue(polygon.source_record_hex)
 
-    def test_colored_obj_splits_positions_at_per_corner_color_seams(self):
+    def test_diagnostic_color_obj_splits_positions_at_color_seams(self):
         polygon = shared.Polygon(
             "GT3", (0, 1, 2), ((0, 0), (64, 0), (0, 64)),
             0, 0, material_owner="TEST", material_index=0,
@@ -106,7 +106,6 @@ class HmdVertexColorTests(unittest.TestCase):
         polygon.vertex_colors_rgb = [
             [255, 0, 0], [0, 255, 0], [0, 0, 255]
         ]
-        polygon.normal_i16 = (0, 0, 4096)
         group = shared.PrimitiveGroup(
             kind="GT3", raw_type=0x4D, count=1, start=64,
             stride=28, descriptor_offset=32,
@@ -140,11 +139,11 @@ class HmdVertexColorTests(unittest.TestCase):
             self.assertIn("1.00000000 0.00000000 0.00000000", vertex_lines[0])
             self.assertIn("0.00000000 0.00000000 1.00000000", vertex_lines[1])
             self.assertIn("0.00000000 1.00000000 0.00000000", vertex_lines[2])
-            self.assertIn("vn 0.00000000 0.00000000 1.00000000", output)
-            self.assertIn("f 1/1/1 2/2/1 3/3/1", output)
+            self.assertFalse(any(line.startswith("vn ") for line in output.splitlines()))
+            self.assertIn("f 1/1 2/2 3/3", output)
             self.assertEqual(result["corners_with_source_rgb"], 3)
             self.assertEqual(result["corners_with_neutral_white_fallback"], 0)
-            self.assertEqual(result["faces_with_verified_source_normal"], 1)
+            self.assertEqual(result["faces_with_source_normal"], 0)
 
     def test_normal_section_is_preserved_without_assuming_polygon_mapping(self):
         vertex_base = 0x60
