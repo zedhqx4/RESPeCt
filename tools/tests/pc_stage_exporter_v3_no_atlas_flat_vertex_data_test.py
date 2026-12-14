@@ -146,7 +146,7 @@ class HmdVertexColorTests(unittest.TestCase):
             self.assertEqual(result["corners_with_neutral_white_fallback"], 0)
             self.assertEqual(result["faces_with_verified_source_normal"], 1)
 
-    def test_normal_section_is_decoded_as_one_svector_per_polygon(self):
+    def test_normal_section_is_preserved_without_assuming_polygon_mapping(self):
         vertex_base = 0x60
         normal_base = 0x78
         group_start = 0x20
@@ -172,18 +172,24 @@ class HmdVertexColorTests(unittest.TestCase):
             kind="FT3", raw_type=0x49, count=2, start=group_start,
             stride=stride, descriptor_offset=0x10,
         )
+        source = bytes(data)
         polygons_by_group, _vertices = vertex_data.parse_polygons_with_vertex_data(
-            bytes(data), [group], [[0x10, vertex_base, normal_base]]
+            source, [group], [[0x10, vertex_base, normal_base]]
         )
         polygons = polygons_by_group[0][1]
-
-        self.assertEqual(polygons[0].normal_i16, (0, 0, 4096))
-        self.assertEqual(polygons[0].normal_record_index, 0)
-        self.assertEqual(polygons[1].normal_i16, (-4096, 0, 0))
-        self.assertEqual(polygons[1].normal_record_index, 1)
-        self.assertEqual(
-            polygons[0].normal_decode_status, "decoded_per_polygon_svector"
+        info = vertex_data.inspect_normal_section(
+            source, [[0x10, vertex_base, normal_base]], [group]
         )
+
+        self.assertIsNone(polygons[0].normal_i16)
+        self.assertIsNone(polygons[1].normal_i16)
+        self.assertEqual(
+            polygons[0].normal_decode_status,
+            "raw_preserved_unclassified_not_assigned",
+        )
+        self.assertEqual(info["status"], "raw_preserved_unclassified_not_assigned")
+        self.assertEqual(info["raw"], source[normal_base:normal_base + 16])
+        self.assertEqual(info["records"], [])
 
     def test_normal_section_size_mismatch_is_preserved_raw_only(self):
         vertex_base = 0x60
@@ -214,7 +220,7 @@ class HmdVertexColorTests(unittest.TestCase):
         self.assertIsNone(polygon.normal_i16)
         self.assertEqual(
             polygon.normal_decode_status,
-            "normal_window_size_does_not_match_polygon_count",
+            "raw_preserved_unclassified_not_assigned",
         )
 
     def test_colored_obj_uses_global_vertex_indices_across_models(self):
