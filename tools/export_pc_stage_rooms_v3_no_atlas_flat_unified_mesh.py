@@ -222,12 +222,25 @@ def build_unified_mesh_obj(
     # Read the baseline OBJ only for its material directives and ordered vt
     # records. Its split v/o/g layout is not copied to the unified result.
     lines = source_obj.read_text(encoding="utf-8").splitlines()
-    source_v_count = sum(1 for line in lines if line.strip().startswith("v "))
-    if source_v_count != len(source_records):
+    source_obj_vertices = [
+        line.strip() for line in lines if line.strip().startswith("v ")
+    ]
+    if len(source_obj_vertices) != len(source_records):
         raise ValueError(
-            f"Baseline OBJ has {source_v_count} positions but HMD models provide "
+            f"Baseline OBJ has {len(source_obj_vertices)} positions but HMD models provide "
             f"{len(source_records)} source vertices"
         )
+    for source_record, obj_vertex_line in zip(source_records, source_obj_vertices):
+        x, y, z = vertex_data.transform_position(
+            tuple(source_record["position_i16"]), rotation_x
+        )
+        expected_line = f"v {x:.6f} {y:.6f} {z:.6f}"
+        if obj_vertex_line != expected_line:
+            raise ValueError(
+                "Baseline OBJ/HMD source position mismatch for "
+                f"{source_record['model']} vertex {source_record['source_vertex_index']}: "
+                f"OBJ={obj_vertex_line!r}, expected={expected_line!r}"
+            )
 
     first_object_line = next(
         (index for index, line in enumerate(lines) if line.lstrip().startswith("o ")),
@@ -522,6 +535,10 @@ def export_pc_room_unified(
             "welded_vertex_count": unified_report["welded_vertex_count"],
             "exact_duplicate_source_vertex_records_merged": (
                 unified_report["exact_duplicate_source_vertex_records_merged"]
+            ),
+            "welded_vertices": unified_report["welded_vertices"],
+            "exact_duplicate_position_groups": (
+                unified_report["exact_duplicate_position_groups_detail"]
             ),
             "faces": unified_report["face_corner_attributes"],
         }, indent=2), encoding="utf-8"
