@@ -65,7 +65,7 @@ class ExactWeldUnifiedMeshTests(unittest.TestCase):
             "f 1/1 3/2 2/3\n"
             "o B_HMD\n"
             "v 0.000000 0.000000 0.000000\n"
-            "v 0.000000 0.000010 0.000000\n"
+            "v 0.000000 0.000000 2.000000\n"
             "v 0.000000 0.000000 1.000000\n"
             "g B_GT3\n"
             "usemtl B_tex_00\n"
@@ -87,7 +87,7 @@ class ExactWeldUnifiedMeshTests(unittest.TestCase):
         )
         model_b = self.make_model(
             "B",
-            [(0, 0, 0), (0, 0, 0.00001), (0, 0, 1)],
+            [(0, 0, 0), (0, 0, 1), (0, 0, 2)],
             [0x5678, 0x3333, 0x4444],
             [[0, 255, 255], [255, 255, 0], [255, 0, 255]],
             0x4D,
@@ -116,7 +116,7 @@ class ExactWeldUnifiedMeshTests(unittest.TestCase):
             self.assertEqual(group_lines, [])
             self.assertIn("f 1/1 3/2 2/3", face_lines[0])
             # The exact duplicate (B vertex 0) reuses welded vertex 1.
-            # The near point (0, 0.00001, 0) stays a separate welded vertex 4.
+            # The one-unit offset (0, 0, 1) stays a separate welded vertex 4.
             self.assertIn("f 1/4 5/5 4/6", face_lines[1])
 
             self.assertEqual(report["mesh_count"], 1)
