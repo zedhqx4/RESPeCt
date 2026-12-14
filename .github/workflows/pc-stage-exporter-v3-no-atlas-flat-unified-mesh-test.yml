@@ -1,0 +1,48 @@
+name: PC no-atlas unified mesh tests
+
+on:
+  push:
+    branches:
+      - work/pc-stage-exporter-v3-no-atlas-flat-unified-mesh
+    paths:
+      - tools/pc_stage_shared.py
+      - tools/export_pc_stage_rooms_v2.py
+      - tools/pc_vram_recovery_v3.py
+      - tools/export_pc_stage_rooms_v3_no_atlas.py
+      - tools/export_pc_stage_rooms_v3_no_atlas_flat_textures.py
+      - tools/export_pc_stage_rooms_v3_no_atlas_flat_vertex_data.py
+      - tools/export_pc_stage_rooms_v3_no_atlas_flat_unified_mesh.py
+      - tools/prepare_pc_room_unified_mesh_blender.py
+      - tools/tests/pc_stage_exporter_v3_no_atlas_flat_unified_mesh_test.py
+      - .github/workflows/pc-stage-exporter-v3-no-atlas-flat-unified-mesh-test.yml
+  workflow_dispatch:
+
+jobs:
+  self-test:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+      - name: Compile exporters and Blender helper
+        run: |
+          python -m py_compile tools/pc_stage_shared.py
+          python -m py_compile tools/export_pc_stage_rooms_v2.py
+          python -m py_compile tools/pc_vram_recovery_v3.py
+          python -m py_compile tools/export_pc_stage_rooms_v3_no_atlas.py
+          python -m py_compile tools/export_pc_stage_rooms_v3_no_atlas_flat_textures.py
+          python -m py_compile tools/export_pc_stage_rooms_v3_no_atlas_flat_vertex_data.py
+          python -m py_compile tools/export_pc_stage_rooms_v3_no_atlas_flat_unified_mesh.py
+          python -m py_compile tools/prepare_pc_room_unified_mesh_blender.py
+          python -m py_compile tools/tests/pc_stage_exporter_v3_no_atlas_flat_unified_mesh_test.py
+      - name: Run baseline regressions
+        run: |
+          python tools/tests/pc_stage_exporter_v2_test.py
+          python tools/tests/pc_stage_exporter_v3_no_atlas_test.py
+          python tools/tests/pc_stage_exporter_v3_no_atlas_flat_textures_test.py
+          python tools/tests/pc_stage_exporter_v3_no_atlas_flat_vertex_data_test.py
+      - name: Run exact-welded unified mesh tests
+        run: python tools/tests/pc_stage_exporter_v3_no_atlas_flat_unified_mesh_test.py
