@@ -38,7 +38,7 @@ The sidecar `Room_NNNN_corner_attributes.json` includes the complete `welded_ver
 
 Welding geometric positions must not erase discontinuous surface data. The exporter therefore does not split a welded position merely because one polygon uses different attributes.
 
-- **UVs:** each face corner keeps its own OBJ `vt` index. Seams and repeat UVs outside 0..1 remain intact.
+- **UVs:** each textured face corner keeps its own OBJ `vt` index. Seams and repeat UVs outside 0..1 remain intact. Legitimately untextured primitive faces remain without UV references; the exporter does not invent placeholder UVs.
 - **RGB colors:** each triangle corner is written to `Room_NNNN_corner_attributes.json`. The Blender helper creates a `SourceColor` attribute on the mesh's **CORNER** domain. Two faces may therefore share one position but carry different colors at that corner.
 - **Flat/Gouraud mode:** the unified OBJ writes OBJ smoothing state from primitive family (`F*` flat, `G*` smooth); the sidecar also records the mode per output face.
 - **Materials:** `usemtl` assignments and the same room MTL/flat sequential PNGs remain in use. Material boundaries do not split the object.
