@@ -2,8 +2,9 @@
 """No-atlas, flat-texture PC stage exporter with HMD vertex-color metadata.
 
 The accepted no-atlas UV-repeat and flat sequential texture exporters remain
-unchanged. This companion adds a color-bearing OBJ and a loss-preserving JSON
-sidecar for primitive, vertex, texture, and candidate normal-section data.
+unchanged. This companion adds a color-bearing OBJ, polygon normals when the
+normal section validates against the primitive count, and a loss-preserving JSON
+sidecar for primitive, vertex, texture, and raw source data.
 """
 from __future__ import annotations
 
@@ -31,6 +32,85 @@ ROOM_COLOR_LAYOUTS = {
 }
 
 
+def inspect_normal_section(
+    data: bytes,
+    sections: list[list[int]],
+    groups: list[shared.PrimitiveGroup],
+) -> dict:
+    """Validate the normal pointer window against one 8-byte record per polygon.
+
+    In the examined PC room HMDs, the normal pointer follows the 8-byte vertex
+    records, and the remaining window is exactly polygon_count * 8 bytes.
+    The records decode as signed XYZ plus a retained U16 pad. A window with a
+    different size or out-of-range XYZ is preserved raw-only, never guessed.
+    """
+    if not sections or len(sections[0]) < 3:
+        return {
+            "status": "missing_normal_pointer",
+            "start": None, "end_exclusive": None, "raw": b"",
+            "polygon_count": sum(group.count for group in groups),
+            "records": [],
+        }
+
+    normal_base = int(sections[0][2])
+    polygon_count = sum(group.count for group in groups)
+    boundaries = [
+        int(offset)
+        for section in sections
+        for offset in section
+        if int(offset) > normal_base
+    ]
+
+    # HMD image payloads may follow the normal stream. Treat their first pixel
+    # or CLUT byte as a hard boundary rather than swallowing texture data.
+    for image in shared.parse_hmd_images(data):
+        for key in ("pixels_offset", "clut_offset"):
+            offset = int(getattr(image, key, 0) or 0)
+            if offset > normal_base:
+                boundaries.append(offset)
+
+    end = min(boundaries) if boundaries else len(data)
+    end = max(normal_base, min(end, len(data)))
+    raw = data[normal_base:end]
+    result = {
+        "status": "normal_window_size_does_not_match_polygon_count",
+        "start": normal_base,
+        "end_exclusive": end,
+        "raw": raw,
+        "polygon_count": polygon_count,
+        "records": [],
+        "record_stride": 8,
+    }
+
+    expected_size = polygon_count * 8
+    if len(raw) != expected_size:
+        return result
+
+    records = []
+    valid_range = True
+    for index in range(polygon_count):
+        chunk = raw[index * 8:(index + 1) * 8]
+        x, y, z, pad = struct.unpack("<4h", chunk)
+        if any(value < -4096 or value > 4096 for value in (x, y, z)):
+            valid_range = False
+        records.append({
+            "index": index,
+            "xyz_i16": [x, y, z],
+            "xyz_fixed_12_4": [x / 4096.0, y / 4096.0, z / 4096.0],
+            "trailing_u16_raw": pad & 0xFFFF,
+            "record_hex": chunk.hex(),
+            "record_offset": normal_base + index * 8,
+        })
+
+    if not valid_range:
+        result["status"] = "normal_record_range_unverified"
+        return result
+
+    result["status"] = "decoded_per_polygon_svector"
+    result["records"] = records
+    return result
+
+
 def parse_polygons_with_vertex_data(
     data: bytes,
     groups: list[shared.PrimitiveGroup],
@@ -41,6 +121,8 @@ def parse_polygons_with_vertex_data(
     polygons_by_group, vertices = ORIGINAL_PARSE_POLYGONS(
         data, groups, sections, primitive_specs
     )
+    normal_info = inspect_normal_section(data, sections, groups)
+    normal_record_index = 0
     for group, polygons in polygons_by_group:
         raw_type = group.raw_type & 0xFFFF
         layout = ROOM_COLOR_LAYOUTS.get(raw_type)
@@ -54,6 +136,19 @@ def parse_polygons_with_vertex_data(
             polygon.vertex_color_mode = None
             polygon.vertex_color_decode_status = "raw_only_unrecognized_primitive_layout"
             polygon.color_packets = []
+            polygon.normal_record_index = None
+            polygon.normal_i16 = None
+            polygon.normal_trailing_u16_raw = None
+            polygon.normal_record_offset = None
+            polygon.normal_decode_status = normal_info["status"]
+
+            if normal_info["status"] == "decoded_per_polygon_svector":
+                normal_record = normal_info["records"][normal_record_index]
+                polygon.normal_record_index = normal_record_index
+                polygon.normal_i16 = tuple(normal_record["xyz_i16"])
+                polygon.normal_trailing_u16_raw = normal_record["trailing_u16_raw"]
+                polygon.normal_record_offset = normal_record["record_offset"]
+            normal_record_index += 1
 
             if layout is None:
                 continue
@@ -159,12 +254,13 @@ def make_vertex_color_obj(
     destination_obj: Path,
     models: list[shared.HmdModel],
     face_direction: str = "inward",
+    rotation_x: int = 180,
 ) -> dict:
-    """Clone the textured OBJ but split position indices at RGB color seams.
+    """Clone the textured OBJ with per-corner RGB and verified polygon normals.
 
-    Texture-coordinate and normal indices are preserved exactly. A vertex with
-    no decoded source color receives neutral white in this companion OBJ, while
-    its missing-color status remains explicit in the attributes sidecar.
+    Positions are split at color seams. A verified per-polygon SVECTOR is
+    emitted as an OBJ vn on each resulting triangle. Unknown source colors and
+    normals remain explicitly counted; only the color fallback is neutral white.
     """
     lines = source_obj.read_text(encoding="utf-8").splitlines()
     source_vertices: list[str] = []
@@ -187,6 +283,9 @@ def make_vertex_color_obj(
     vertex_cache: dict[tuple[int, tuple[int, int, int], bool], int] = {}
     colored_corner_count = 0
     fallback_white_corner_count = 0
+    faces_with_source_normal = 0
+    faces_without_source_normal = 0
+    normal_cache: dict[tuple[float, float, float], int] = {}
 
     def resolve_obj_index(raw_index: str, count: int, what: str) -> int:
         index = int(raw_index)
@@ -217,6 +316,34 @@ def make_vertex_color_obj(
                 f"OBJ face {source_face_cursor} has {len(source_tokens)} corners; "
                 f"expected {len(vertex_indices)}"
             )
+
+        normal_i16 = getattr(polygon, "normal_i16", None)
+        normal_index = None
+        if normal_i16 is not None:
+            nx, ny, nz = transform_position(
+                tuple(int(value) for value in normal_i16), rotation_x
+            )
+            if face_direction == "outward":
+                nx, ny, nz = -nx, -ny, -nz
+            length = (nx * nx + ny * ny + nz * nz) ** 0.5
+            if length > 0:
+                normal_key = (
+                    round(nx / length, 8),
+                    round(ny / length, 8),
+                    round(nz / length, 8),
+                )
+                normal_index = normal_cache.get(normal_key)
+                if normal_index is None:
+                    normal_index = len(normal_cache) + 1
+                    normal_cache[normal_key] = normal_index
+                    out_lines.append(
+                        f"vn {normal_key[0]:.8f} {normal_key[1]:.8f} {normal_key[2]:.8f}"
+                    )
+                faces_with_source_normal += 1
+            else:
+                faces_without_source_normal += 1
+        else:
+            faces_without_source_normal += 1
 
         new_tokens = []
         for token, corner_index, expected_vertex_index in zip(
@@ -251,9 +378,18 @@ def make_vertex_color_obj(
                 color = " ".join(f"{channel / 255.0:.8f}" for channel in rgb)
                 out_lines.append(f"v {position} {color}")
 
-            # Keep the original vt/vn references. Only position indices change.
-            new_parts = [str(new_index)] + parts[1:]
-            new_tokens.append("/".join(new_parts))
+            # Preserve the original vt reference and attach our verified
+            # per-polygon vn. The current base OBJ does not emit vn indices.
+            if normal_index is not None:
+                texture_index = parts[1] if len(parts) > 1 else ""
+                new_token = (
+                    f"{new_index}/{texture_index}/{normal_index}"
+                    if texture_index else f"{new_index}//{normal_index}"
+                )
+            else:
+                new_parts = [str(new_index)] + parts[1:]
+                new_token = "/".join(new_parts)
+            new_tokens.append(new_token)
         out_lines.append("f " + " ".join(new_tokens))
 
     if source_face_cursor != len(face_specs):
@@ -272,7 +408,10 @@ def make_vertex_color_obj(
         "unique_position_color_pairs": len(vertex_cache),
         "corners_with_source_rgb": colored_corner_count,
         "corners_with_neutral_white_fallback": fallback_white_corner_count,
-        "uv_and_normal_face_indices_preserved": True,
+        "faces_with_verified_source_normal": faces_with_source_normal,
+        "faces_without_verified_source_normal": faces_without_source_normal,
+        "unique_obj_normals": len(normal_cache),
+        "uv_face_indices_preserved": True,
         "source_obj_modified": False,
     }
 
@@ -348,18 +487,22 @@ def build_geometry_attributes(
                 "trailing_u16_raw": pad,
             })
 
-        next_offsets = [offset for offset in section_offsets if offset > normal_base]
-        normal_window_end = min(next_offsets) if next_offsets else len(raw)
-        normal_window_end = max(normal_base, min(normal_window_end, len(raw)))
-        normal_window = raw[normal_base:normal_window_end]
+        normal_info = inspect_normal_section(raw, model.sections, model.groups)
+        next_offsets = [
+            offset for offset in section_offsets if offset > normal_base
+        ]
+        normal_window_end = normal_info["end_exclusive"]
+        normal_window = normal_info["raw"]
         normal_raw_file = None
         candidate_vectors = []
         if normal_window:
             raw_section_dir.mkdir(parents=True, exist_ok=True)
             safe_stem = Path(model.filename).stem.replace("/", "_").replace("\\", "_")
-            normal_raw_file = f"{safe_stem}_normal_window.bin"
+            normal_raw_file = f"{model_index:02d}_{safe_stem}_normal_window.bin"
             (raw_section_dir / normal_raw_file).write_bytes(normal_window)
-            if len(normal_window) % 8 == 0:
+            if normal_info["status"] == "decoded_per_polygon_svector":
+                candidate_vectors = normal_info["records"]
+            elif len(normal_window) % 8 == 0:
                 for vector_index in range(len(normal_window) // 8):
                     chunk = normal_window[vector_index * 8:(vector_index + 1) * 8]
                     x, y, z = struct.unpack_from("<3h", chunk, 0)
@@ -428,6 +571,22 @@ def build_geometry_attributes(
                     "color_layout_offsets": (
                         list(layout["offsets"]) if layout is not None else None
                     ),
+                    "normal_data": {
+                        "status": getattr(polygon, "normal_decode_status", normal_info["status"]),
+                        "record_index": getattr(polygon, "normal_record_index", None),
+                        "record_offset": getattr(polygon, "normal_record_offset", None),
+                        "xyz_i16": (
+                            list(polygon.normal_i16)
+                            if getattr(polygon, "normal_i16", None) is not None else None
+                        ),
+                        "xyz_fixed_12_4": (
+                            [value / 4096.0 for value in polygon.normal_i16]
+                            if getattr(polygon, "normal_i16", None) is not None else None
+                        ),
+                        "trailing_u16_raw": getattr(
+                            polygon, "normal_trailing_u16_raw", None
+                        ),
+                    },
                     "unparsed_record_ranges": [
                         {
                             "offset": item["offset"],
@@ -484,13 +643,18 @@ def build_geometry_attributes(
                 "raw_file": (
                     f"attributes_raw/{normal_raw_file}" if normal_raw_file else None
                 ),
+                "status": normal_info["status"],
+                "polygon_count": normal_info["polygon_count"],
+                "record_stride": normal_info.get("record_stride"),
+                "decoded_record_count": len(normal_info["records"]),
                 "interpretation": (
-                    "Unclassified byte window beginning at the HMD normal pointer. "
-                    "Eight-byte XYZ candidates are listed only when the window "
-                    "length is divisible by eight; they are not treated as a "
-                    "verified normal array or assigned to polygons."
+                    "Decoded as one 8-byte signed XYZ + trailing U16 SVECTOR-like "
+                    "normal per source polygon only when the bounded window is "
+                    "exactly polygon_count * 8 bytes and XYZ values are within "
+                    "the signed fixed 12.4 range. Otherwise the window remains "
+                    "raw-only and possible 8-byte vectors are diagnostic candidates."
                 ),
-                "candidate_8byte_vectors": candidate_vectors,
+                "records_or_candidates": candidate_vectors,
             },
             "groups": group_records,
             "unsupported_groups": model.unsupported_groups,
@@ -591,7 +755,7 @@ def export_pc_room_with_vertex_data(
         source_obj.stem + "_vertex_color" + source_obj.suffix
     )
     color_obj_report = make_vertex_color_obj(
-        source_obj, colored_obj_path, models, face_direction
+        source_obj, colored_obj_path, models, face_direction, rotation_x
     )
     attribute_report = build_geometry_attributes(
         models, room_root, room, rotation_x, face_direction
@@ -627,6 +791,18 @@ def export_pc_room_with_vertex_data(
             if getattr(polygon, "vertex_color_decode_status", "") ==
                "raw_only_unrecognized_primitive_layout"
         ),
+        "decoded_polygon_normals": sum(
+            1 for model in models
+            for _group, polygons in model.polygons_by_group
+            for polygon in polygons
+            if getattr(polygon, "normal_i16", None) is not None
+        ),
+        "unverified_normal_polygons": sum(
+            1 for model in models
+            for _group, polygons in model.polygons_by_group
+            for polygon in polygons
+            if getattr(polygon, "normal_i16", None) is None
+        ),
     }
     manifest["vertex_color_export"] = {
         **color_obj_report,
@@ -642,6 +818,9 @@ def export_pc_room_with_vertex_data(
                 "model": model["file"],
                 "size_bytes": model["normal_data_window"]["size_bytes"],
                 "raw_file": model["normal_data_window"]["raw_file"],
+                "status": model["normal_data_window"]["status"],
+                "polygon_count": model["normal_data_window"]["polygon_count"],
+                "decoded_record_count": model["normal_data_window"]["decoded_record_count"],
                 "interpretation": model["normal_data_window"]["interpretation"],
             }
             for model in attribute_report["models"]
@@ -649,7 +828,7 @@ def export_pc_room_with_vertex_data(
         "retains": [
             "source HMD hash and pointer sections",
             "vertex positions and raw 8-byte vertex records",
-            "raw candidate normal-section data",
+            "raw normal-section data and decoded per-polygon normals when validated",
             "primitive group descriptors and raw primitive records",
             "per-corner RGB color and fourth color-packet control byte",
             "UV, CLUT, TPAGE, texture resolution and material assignment",
@@ -714,6 +893,7 @@ def main(argv: Optional[list[str]] = None) -> int:
             "decoded_color_polygons": 0,
             "flat_color_polygons": 0,
             "gouraud_color_polygons": 0,
+            "decoded_polygon_normals": 0,
         }
         for stage_dir, room_dir in rooms:
             room_key = f"{stage_dir.name}/{room_dir.name.upper()}"
@@ -730,6 +910,7 @@ def main(argv: Optional[list[str]] = None) -> int:
                 totals["decoded_color_polygons"] += summary["decoded_polygons"]
                 totals["flat_color_polygons"] += summary["flat_polygons"]
                 totals["gouraud_color_polygons"] += summary["gouraud_polygons"]
+                totals["decoded_polygon_normals"] += summary["decoded_polygon_normals"]
             except (OSError, ValueError, struct.error, KeyError, RuntimeError) as exc:
                 failures.append({"room": room_key, "error": str(exc)})
                 print(f"[NO-ATLAS-FLAT-VERTEX-DATA-ERROR] {room_key}: {exc}", file=sys.stderr)
@@ -745,8 +926,9 @@ def main(argv: Optional[list[str]] = None) -> int:
                 "Retain raw primitive records and unparsed bytes for other layouts."
             ),
             "normal_policy": (
-                "Export the bounded raw byte window at the HMD normal pointer; "
-                "do not claim a normal array or assign normals without a verified layout."
+                "Decode one 8-byte signed XYZ plus trailing U16 normal per polygon "
+                "only when the bounded normal window is exactly polygon_count * 8 "
+                "bytes and every XYZ is in [-4096, 4096]; otherwise preserve raw-only."
             ),
         }
         (args.output / "pc_stage_no_atlas_flat_vertex_data_report.json").write_text(
