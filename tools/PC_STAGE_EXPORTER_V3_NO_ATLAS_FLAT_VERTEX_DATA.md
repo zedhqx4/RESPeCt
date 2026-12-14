@@ -14,10 +14,9 @@ It runs the no-atlas UV-repeat exporter first, then uses the flat sequential tex
 
 1. A second textured OBJ, `Room_NNNN_textured_vertex_color.obj`, with HMD RGB values emitted as the Wavefront vertex-color extension:
    `v x y z r g b`, with RGB normalized to 0..1.
-2. Verified per-polygon normals emitted as OBJ `vn` values when the HMD normal section passes validation.
-3. A per-room `Room_NNNN_geometry_attributes.json` containing decoded colors, normals, and the other parsed geometry/texture metadata.
-4. Byte-exact raw primitive records in the JSON sidecar, including byte ranges not yet interpreted by the current parser.
-5. A binary copy of the bounded data window beginning at each HMD normal pointer, including raw-only data when its layout does not validate.
+2. A per-room `Room_NNNN_geometry_attributes.json` containing decoded colors and the other parsed geometry/texture metadata.
+3. Byte-exact raw primitive records in the JSON sidecar, including byte ranges not yet interpreted by the current parser.
+4. A binary copy of the bounded data window beginning at each HMD normal pointer, preserved raw until its ownership/mapping is proven.
 
 The original textured OBJ, geometry OBJ, MTL, UVs, and flat texture files are retained.
 
@@ -53,26 +52,17 @@ The sidecar records:
 - HMD file size and SHA-256.
 - All parsed pointer-section offsets and the primary primitive, vertex, and normal pointers.
 - Every 8-byte vertex record: signed XYZ, trailing raw 16-bit word, source offset, and exported transformed position.
-- Every validated 8-byte per-polygon normal record: signed fixed-point XYZ, trailing raw 16-bit word, source offset, and polygon index.
+- The bounded raw byte window beginning at the HMD normal pointer, plus its source offset and size. It is not assigned to polygons or vertices.
 - Primitive-group descriptors: full raw type, kind, record count/stride, descriptor bytes, and record start.
-- Per polygon: source record offset and full raw hex, vertex indices and positions, raw UVs, normalized UVs, CLUT and decoded coordinates, TPAGE and decoded page/depth, selected texture source/image/palette row, resolution scope/error, per-corner RGB packets, and normal mapping/status.
+- Per polygon: source record offset and full raw hex, vertex indices and positions, raw UVs, normalized UVs, CLUT and decoded coordinates, TPAGE and decoded page/depth, selected texture source/image/palette row, resolution scope/error, and per-corner RGB packets.
 - Every unclaimed byte range in each primitive record.
 - The HMD data window beginning at the normal pointer, bounded by the next known section pointer or embedded image payload.
 
-### Per-polygon normal decoding
+### Normal data is preserved, not guessed
 
-The HMD normal pointer is inspected rather than treated as an anonymous byte range. In the two real PC room HMD samples above, the bounded data after that pointer is exactly one 8-byte record per source primitive:
+In the examined samples, the byte window after the normal pointer happens to equal eight bytes per source polygon (`0d03_A.HMD`: 204 polygons / 1,632 bytes; `0d03_B.HMD`: 300 polygons / 2,400 bytes). That arithmetic alone does not prove that record *n* belongs to polygon *n*, nor whether the values are polygon normals, vertex normals, or another HMD structure. A comparison against the sample geometry also showed that blindly mapping these vectors in primitive-directory order does not consistently match the corresponding face planes.
 
-| Source HMD | Normal pointer | Bytes to end of file | Source polygons | Normal records |
-|---|---:|---:|---:|---:|
-| `0d03_A.HMD` | `0x266C` | 1,632 | 204 | 204 |
-| `0d03_B.HMD` | `0x3550` | 2,400 | 300 | 300 |
-
-Each record decodes as three signed 16-bit XYZ values plus a retained trailing 16-bit word. In both samples all XYZ values fall within [-4096, 4096], and every trailing word is zero. The exporter maps these records to polygons in primitive-directory order and records the mapping and source offsets in the JSON sidecar.
-
-When the bounded window is exactly `polygon_count * 8` bytes and every XYZ value passes the range check, the color OBJ emits the normal as a per-face OBJ `vn`. For the default inward winding, the stored normal is transformed by the same coordinate rotation as vertices; outward winding reverses it. The original fixed-point vector and trailing word remain in JSON.
-
-For any HMD where the length or range check fails, no normal is attached to the mesh. The bounded bytes are still saved as raw data, and any 8-byte groupings are labelled diagnostic candidates only. This avoids misrepresenting a different HMD layout or embedded payload as normals.
+Therefore the exporter saves the bounded bytes verbatim, records their pointer and range, and leaves all normal-index and record ownership fields unassigned. It does not emit those values as OBJ `vn`. This is intentional: the single-mesh Blender companion recalculates geometric normals after exact-position welding and applies the primitive's flat/Gouraud smoothing state. A later format-specific pass can map the original normal block once its indexing semantics are established.
 
 Likewise, the complete source HMD remains in the existing `raw_hmd/` output. Animation/hierarchy and any primitive layouts not yet understood are therefore not discarded.
 
@@ -94,7 +84,7 @@ py tools\tests\pc_stage_exporter_v3_no_atlas_flat_textures_test.py
 py tools\tests\pc_stage_exporter_v3_no_atlas_flat_vertex_data_test.py
 ```
 
-The new tests cover FT/GT triangle and quad RGB decoding, preservation of each color packet's fourth byte, raw-only handling for unrecognized primitive types, normal-section size validation, OBJ `vn` emission, vertex splitting at color seams, and global OBJ position indices across multiple HMD objects.
+The new tests cover FT/GT triangle and quad RGB decoding, preservation of each color packet's fourth byte, raw-only handling for unrecognized primitive types, preservation of the normal-pointer block without assigning it, vertex color export, and global OBJ position indices.
 
 ## Format references
 
